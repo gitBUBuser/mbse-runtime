@@ -1,0 +1,55 @@
+{
+  "python": "3.13.14",
+  "system": "Windows",
+  "median_of": 30,
+  "scenarios": {
+    "plain reply": {
+      "ms": 1.73,
+      "steps": 9
+    },
+    "elevated command approved": {
+      "ms": 2.44,
+      "steps": 16
+    },
+    "elevated command denied": {
+      "ms": 2.56,
+      "steps": 16
+    },
+    "spawn three sub-tasks": {
+      "ms": 5.02,
+      "steps": 14
+    },
+    "sub-agents stop at exec approval": {
+      "ms": 12.99,
+      "steps": 14
+    },
+    "sub-agent spawns again": {
+      "ms": 4.15,
+      "steps": 14
+    },
+    "model failover": {
+      "ms": 2.02,
+      "steps": 10
+    },
+    "compaction succeeds": {
+      "ms": 2.29,
+      "steps": 11
+    },
+    "compaction fails": {
+      "ms": 2.63,
+      "steps": 11
+    },
+    "approved command fails": {
+      "ms": 2.5,
+      "steps": 17
+    },
+    "sub-agent fails": {
+      "ms": 3.19,
+      "steps": 15
+    },
+    "approvals until the round cap": {
+      "ms": 6.77,
+      "steps": 58
+    }
+  }
+}

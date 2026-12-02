@@ -1,0 +1,6 @@
+mbse-runtime
+Copyright 2026 Alexander Jansson
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+It includes no third-party code; its dependencies (jsonschema, tomli, and the
+optional litellm and mcp) are installed separately under their own licenses.

@@ -1,0 +1,3250 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mbse-runtime:ir:1",
+  "title": "mbse_runtime model (IR), version 1",
+  "description": "model.json of an exported package: the model as data that mbse_runtime interprets. Written by a producer such as an IDE's IR compiler, pretty-printed with this schema's key order and LF line ends; validated by mbse_runtime.ir.load. Executable expressions live in the package's generated expressions.py (ExprRef), user code in steps/ and capabilities/ (UserCode), agent instructions in prompts/. What the loader can derive (askers, signal waits, placeholder lists, append flags) is never stored. Every reference is an id.",
+  "type": "object",
+  "properties": {
+    "generated_by": {
+      "type": "string"
+    },
+    "ir_version": {
+      "const": 1
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+      "description": "The package name (python -m <name>)."
+    },
+    "project": {
+      "type": "string"
+    },
+    "plain": {
+      "type": "boolean",
+      "description": "One unannounced run of the only activity (ignored by IDE runs)."
+    },
+    "single": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "requirement_line": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "default_model": {
+      "oneOf": [
+        {
+          "type": "string",
+          "description": "The model's default LLM as typed; null = no agents."
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "mcp": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/McpServer"
+      },
+      "description": "MCP servers by key."
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Capability"
+      }
+    },
+    "data_types": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object"
+      },
+      "description": "«dataType»s as JSON Schema 2020-12, by name; types.py and key checks. An output schema is self-contained: the compiler copies the data types it uses into its own $defs."
+    },
+    "blocks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Block"
+      }
+    },
+    "block_checks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/BlockCheck"
+      }
+    },
+    "activities": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Activity"
+      },
+      "description": "Its activities with steps; none for a model without steps (nothing runs)."
+    }
+  },
+  "required": [
+    "generated_by",
+    "ir_version",
+    "name",
+    "project",
+    "plain",
+    "single",
+    "requirement_line",
+    "default_model",
+    "mcp",
+    "capabilities",
+    "data_types",
+    "blocks",
+    "block_checks",
+    "activities"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "ValueRef": {
+      "description": "Where a binding slot gets its value (decided 2026-12-01). Compiled once at load (ir/values.py).",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/KeyRef"
+        },
+        {
+          "$ref": "#/$defs/LitRef"
+        },
+        {
+          "$ref": "#/$defs/ExprRef"
+        }
+      ]
+    },
+    "KeyRef": {
+      "type": "object",
+      "description": "A state read.",
+      "properties": {
+        "kind": {
+          "const": "key"
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A key of the activity (checked at load)."
+        },
+        "path": {
+          "type": "array",
+          "items": {
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
+          "description": "Walks nested «dataType» dicts / lists."
+        },
+        "optional": {
+          "type": "boolean",
+          "description": "true = a missing key or path yields null instead of failing."
+        }
+      },
+      "required": [
+        "kind",
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "LitRef": {
+      "type": "object",
+      "description": "A JSON constant; dicts and lists are copied on every read.",
+      "properties": {
+        "kind": {
+          "const": "lit"
+        },
+        "value": {
+          "description": "Any JSON value."
+        }
+      },
+      "required": [
+        "kind",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "ExprRef": {
+      "type": "object",
+      "description": "A function `def <id>(s)` in the package's generated expressions.py; `s` is one read-only mapping (the slot says what is in it).",
+      "properties": {
+        "kind": {
+          "const": "expr"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^e_[0-9]+$"
+        },
+        "reads": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Keys the expression reads (static analysis; not used at run time)."
+        },
+        "source": {
+          "type": "string",
+          "description": "The expression as written in the model (readable diffs; not used at run time)."
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "Binding": {
+      "type": "object",
+      "description": "One named argument.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "$ref": "#/$defs/ValueRef"
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "Retry": {
+      "type": "object",
+      "description": "graph.Retry: attempts in total (>1), the first wait and its growth in model seconds, the failure categories it retries.",
+      "properties": {
+        "attempts": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "interval": {
+          "type": "number",
+          "minimum": 0
+        },
+        "backoff": {
+          "type": "number",
+          "minimum": 0
+        },
+        "on": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "attempts",
+        "interval",
+        "backoff",
+        "on"
+      ],
+      "additionalProperties": false
+    },
+    "Catch": {
+      "type": "object",
+      "description": "graph.Catch: one clause, tried in list order (own exception flows first, then regions innermost first).",
+      "properties": {
+        "types": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "\"any\", a category or an exception class name."
+        },
+        "goto": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A node id in the same activity, or \"__end__\" (ends that token)."
+        },
+        "key": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "region": {
+          "oneOf": [
+            {
+              "type": "string",
+              "description": "The id of the region this clause cancels."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "types",
+        "goto",
+        "key",
+        "region"
+      ],
+      "additionalProperties": false
+    },
+    "RequirementCheck": {
+      "type": "object",
+      "description": "A «satisfy» requirement checked by the pipeline's requirement layer after the step's work, inside its retry attempt.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The requirement's id (REQ-...)."
+        },
+        "text": {
+          "type": "string"
+        },
+        "rule": {
+          "$ref": "#/$defs/ValueRef"
+        },
+        "strict": {
+          "type": "boolean",
+          "description": "true = a violation fails the step (RequirementViolation); false = warn."
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "rule",
+        "strict"
+      ],
+      "additionalProperties": false
+    },
+    "Key": {
+      "type": "object",
+      "description": "keys.Key: one state key of an activity.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "default": {
+          "description": "Any JSON value."
+        },
+        "reducer": {
+          "enum": [
+            "last",
+            "append",
+            "merge"
+          ]
+        },
+        "window": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "per_run": {
+          "type": "boolean"
+        },
+        "shared": {
+          "type": "boolean"
+        },
+        "type": {
+          "type": "string",
+          "description": "IDE data: the declared type (str, int, list, a «dataType» name ...)."
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "default",
+        "reducer",
+        "window",
+        "per_run",
+        "shared"
+      ],
+      "additionalProperties": false
+    },
+    "Edge": {
+      "type": "object",
+      "description": "A control flow, as drawn. Order matters: a fork's edges are its branch order; a router takes the first edge whose guard is truthy, else its first unguarded edge, else ends.",
+      "properties": {
+        "from": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "to": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A node id in the same activity, or \"__end__\" (ends that token)."
+        },
+        "guard": {
+          "$ref": "#/$defs/ValueRef"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "additionalProperties": false
+    },
+    "Region": {
+      "type": "object",
+      "description": "graph.Region: a try region.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "title": {
+          "type": "string"
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          }
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "title",
+        "nodes"
+      ],
+      "additionalProperties": false
+    },
+    "UserCode": {
+      "type": "object",
+      "description": "A user function: `<package>.<module>.<function>`, resolved through the code provider (live import or scripted answers).",
+      "properties": {
+        "module": {
+          "type": "string",
+          "pattern": "^(steps|capabilities)\\.[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "function": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        }
+      },
+      "required": [
+        "module",
+        "function"
+      ],
+      "additionalProperties": false
+    },
+    "ApprovalRule": {
+      "type": "object",
+      "description": "A tool approval rule (llm/gate.py).",
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "memory_key": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "mode",
+        "allow",
+        "memory_key"
+      ],
+      "additionalProperties": false
+    },
+    "Capability": {
+      "type": "object",
+      "description": "A tool, resource or prompt function in capabilities/ (or a «code»-bound tool body).",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "kind": {
+          "enum": [
+            "tool",
+            "resource",
+            "prompt"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "description": "What the model / an MCP client sees (the function name)."
+        },
+        "code": {
+          "$ref": "#/$defs/UserCode"
+        },
+        "description": {
+          "type": "string"
+        },
+        "parameters": {
+          "type": "object",
+          "description": "JSON Schema of its arguments, precomputed (decision 6)."
+        },
+        "uri": {
+          "type": "string",
+          "description": "A resource's URI template."
+        },
+        "approval": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ApprovalRule"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fails_step": {
+          "type": "boolean",
+          "description": "Its failure fails the calling agent's step."
+        },
+        "answers": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The node whose dry-run answers this capability gives (its own id when omitted; a tool whose body is a «code» step: the body's id)."
+        },
+        "source": {
+          "type": "string",
+          "description": "A tool whose body is a «code» step: that code as in the model (a failure reports it)."
+        },
+        "patch": {
+          "$ref": "#/$defs/CodePatch",
+          "description": "A tool whose body is a pinned «code» step taking its code from data: the body's patch (the arguments are its inputs)."
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "name",
+        "code"
+      ],
+      "additionalProperties": false
+    },
+    "McpServer": {
+      "type": "object",
+      "description": "An MCP connection (mcp.McpManager.configure). mbse.toml may override command, args, url, env, headers.",
+      "properties": {
+        "transport": {
+          "enum": [
+            "stdio",
+            "sse",
+            "streamable_http"
+          ]
+        },
+        "script": {
+          "type": "string",
+          "description": "A custom FastMCP server under servers/: command = the runtime's own interpreter, args = [<root>/<script>]."
+        },
+        "command": {
+          "type": "string"
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "url": {
+          "type": "string"
+        },
+        "local_script": {
+          "type": "string",
+          "description": "A custom server on SSE that the runtime starts in a live MCP run (servers/<f>.py)."
+        },
+        "approval": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ApprovalRule"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Tool names it exposes (offline answers, approvals)."
+        },
+        "tool_approvals": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ApprovalRule"
+          },
+          "description": "A custom server's own tools with an approval rule, by the tool name the model sees."
+        },
+        "failing_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "A custom server's own tools whose failure fails the calling agent's step, by the tool name the model sees."
+        }
+      },
+      "required": [
+        "transport"
+      ],
+      "additionalProperties": false
+    },
+    "CapabilitySource": {
+      "description": "Where a tool / resource / prompt step's primitive comes from: an MCP server by key, or a capability by id.",
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "An MCP server.",
+          "properties": {
+            "server": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "server"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "A capability function.",
+          "properties": {
+            "capability": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+            }
+          },
+          "required": [
+            "capability"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Persona": {
+      "type": "object",
+      "description": "Role / goal / backstory; blank parts are skipped.",
+      "properties": {
+        "role": {
+          "type": "string"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "backstory": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "goal",
+        "backstory"
+      ],
+      "additionalProperties": false
+    },
+    "Fallbacks": {
+      "type": "object",
+      "description": "Fallback models and the failures that move to them.",
+      "properties": {
+        "models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "on": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "rate-limit",
+              "overloaded",
+              "server-error",
+              "timeout",
+              "any"
+            ]
+          }
+        }
+      },
+      "required": [
+        "models",
+        "on"
+      ],
+      "additionalProperties": false
+    },
+    "ContextEntry": {
+      "type": "object",
+      "description": "One part of an agent's context, in order. Every agent has an explicit list (decision 5): system = the non-data entries with role system; user = role user plus data; data splits user parts into before / after. Several MCP fetches are gathered first (system, before, after). Empty parts are skipped; parts join with a blank line. A resource part is '# Resource <uri template>\\n<text>'.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "persona",
+            "instructions",
+            "data",
+            "prompt",
+            "resource"
+          ]
+        },
+        "role": {
+          "enum": [
+            "system",
+            "user"
+          ]
+        },
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "data: the keys that go to the model, in the activity's key order; absent = all keys."
+        },
+        "source": {
+          "$ref": "#/$defs/CapabilitySource"
+        },
+        "uri": {
+          "type": "string",
+          "description": "resource: its URI template ({p} filled from args)."
+        },
+        "name": {
+          "type": "string",
+          "description": "prompt: the prompt's name."
+        },
+        "args": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ValueRef"
+          },
+          "description": "prompt / resource arguments by parameter name; a missing one is \"\"."
+        }
+      },
+      "required": [
+        "kind",
+        "role"
+      ],
+      "additionalProperties": false
+    },
+    "ActivityTool": {
+      "type": "object",
+      "description": "An activity an agent can call as a tool.",
+      "properties": {
+        "kind": {
+          "const": "activity"
+        },
+        "name": {
+          "type": "string",
+          "description": "The tool name the model sees."
+        },
+        "activity": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "description": {
+          "type": "string",
+          "description": "What the model reads."
+        },
+        "parameters": {
+          "type": "object",
+          "description": "JSON Schema of its inputs (precomputed)."
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Parameter names in signature order."
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "One: the tool returns str(value); otherwise a JSON object of them."
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "recursive": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "activity",
+        "description",
+        "parameters",
+        "inputs",
+        "outputs"
+      ],
+      "additionalProperties": false
+    },
+    "CapabilityTool": {
+      "type": "object",
+      "description": "A capability tool by id.",
+      "properties": {
+        "kind": {
+          "const": "capability"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "ToolRef": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/CapabilityTool"
+        },
+        {
+          "$ref": "#/$defs/ActivityTool"
+        }
+      ]
+    },
+    "PinWrite": {
+      "type": "object",
+      "description": "An output pin and the key it writes (an append key gets one item).",
+      "properties": {
+        "pin": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pin",
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "AgentOutput": {
+      "type": "object",
+      "description": "What an agent writes: plain = its answer text to `key` (null = nothing stored); structured = one field per pin, validated against output_schema with jsonschema (defaults filled after validation; a mismatch goes through the structured-output retry / error path).",
+      "properties": {
+        "mode": {
+          "enum": [
+            "plain",
+            "structured"
+          ]
+        },
+        "key": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PinWrite"
+          }
+        },
+        "schema": {
+          "type": "object",
+          "description": "structured: JSON Schema 2020-12 of the answer; property order = pin order."
+        }
+      },
+      "required": [
+        "mode",
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "AgentConfig": {
+      "type": "object",
+      "description": "An agent turn: shared by agent steps, team leads and agent workers.",
+      "properties": {
+        "instructions": {
+          "oneOf": [
+            {
+              "type": "string",
+              "description": "prompts/<activity>/<step>.md (generated): the raw instructions; {{key}} / {{Block.prop}} tokens are filled at run time."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "instructions_from": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ValueRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "persona": {
+          "$ref": "#/$defs/Persona"
+        },
+        "blocks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "The ids of the blocks allocated to the agent: its {{Block.prop}} tokens resolve only these (absent = none)."
+        },
+        "model": {
+          "oneOf": [
+            {
+              "type": "string",
+              "description": "The model as typed; null = the default."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model_from": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ValueRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fallbacks": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Fallbacks"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "context": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ContextEntry"
+          }
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ToolRef"
+          }
+        },
+        "mcp_servers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Server keys whose tools are loaded (after the other tools)."
+        },
+        "output": {
+          "$ref": "#/$defs/AgentOutput"
+        }
+      },
+      "required": [
+        "instructions",
+        "instructions_from",
+        "persona",
+        "model",
+        "model_from",
+        "fallbacks",
+        "context",
+        "tools",
+        "mcp_servers",
+        "output"
+      ],
+      "additionalProperties": false
+    },
+    "ForkNode": {
+      "type": "object",
+      "description": "▬ fork: one token per outgoing edge, in edge order; each branch gets a deep copy of the state.",
+      "properties": {
+        "kind": {
+          "const": "fork"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "JoinNode": {
+      "type": "object",
+      "description": "▬ join: waits for a token on every incoming edge from one fork; branch writes apply in fork-edge order.",
+      "properties": {
+        "kind": {
+          "const": "join"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "MergeNode": {
+      "type": "object",
+      "description": "◇ merge: passes every arriving token on.",
+      "properties": {
+        "kind": {
+          "const": "merge"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "FlowFinalNode": {
+      "type": "object",
+      "description": "⊗ flow final: ends the token that reaches it.",
+      "properties": {
+        "kind": {
+          "const": "flow_final"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "ActivityFinalNode": {
+      "type": "object",
+      "description": "◉ activity final: ends the run and cancels every other token.",
+      "properties": {
+        "kind": {
+          "const": "activity_final"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "RouterNode": {
+      "type": "object",
+      "description": "«router»: writes nothing; its outgoing edges carry the guards.",
+      "properties": {
+        "kind": {
+          "const": "router"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard"
+      ],
+      "additionalProperties": false
+    },
+    "PassNode": {
+      "type": "object",
+      "description": "A step that writes nothing (a data store, a step with nothing wired).",
+      "properties": {
+        "kind": {
+          "const": "pass"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard"
+      ],
+      "additionalProperties": false
+    },
+    "AgentNode": {
+      "type": "object",
+      "description": "«agent»: one LLM turn.",
+      "properties": {
+        "kind": {
+          "const": "agent"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentConfig"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard",
+        "agent"
+      ],
+      "additionalProperties": false
+    },
+    "AssignNode": {
+      "type": "object",
+      "description": "«assign»: lines in order; each line's expression sees the values assigned above it; writes the distinct keys in first-assigned order.",
+      "properties": {
+        "kind": {
+          "const": "assign"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "key = value",
+            "properties": {
+              "key": {
+                "type": "string",
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+              },
+              "value": {
+                "$ref": "#/$defs/ValueRef"
+              },
+              "text": {
+                "type": "string",
+                "description": "The line as written."
+              }
+            },
+            "required": [
+              "key",
+              "value",
+              "text"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard",
+        "lines"
+      ],
+      "additionalProperties": false
+    },
+    "CodeNode": {
+      "type": "object",
+      "description": "«code»: a user function in steps/.",
+      "properties": {
+        "kind": {
+          "const": "code"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        },
+        "code": {
+          "$ref": "#/$defs/UserCode"
+        },
+        "form": {
+          "enum": [
+            "pins",
+            "state"
+          ],
+          "description": "pins: called with its inputs, returns its outputs; state: called with a copy of the state, returns a dict of keys."
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Binding"
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PinWrite"
+          }
+        },
+        "source": {
+          "type": "string",
+          "description": "The function's code as in the model (error dicts, the patch comparison)."
+        },
+        "patch": {
+          "$ref": "#/$defs/CodePatch",
+          "description": "Its code from data (pinned steps only)."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard",
+        "code",
+        "form",
+        "inputs",
+        "outputs",
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    "CodePatch": {
+      "type": "object",
+      "description": "Code from data: a key holding replacement code, run only after the safety gate, in a separate process.",
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/ValueRef"
+        },
+        "signature": {
+          "type": "string"
+        },
+        "pins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "examples": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "An example the gate checks.",
+            "properties": {
+              "inputs": {
+                "type": "object"
+              },
+              "expected": {}
+            },
+            "required": [
+              "inputs",
+              "expected"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "value",
+        "signature",
+        "pins",
+        "examples"
+      ],
+      "additionalProperties": false
+    },
+    "RaiseNode": {
+      "type": "object",
+      "description": "«raise»: fails with the value (an error dict or a message).",
+      "properties": {
+        "kind": {
+          "const": "raise"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        },
+        "value": {
+          "$ref": "#/$defs/ValueRef"
+        },
+        "error_type": {
+          "type": "string",
+          "description": "The failure category or exception class; \"\" = from the value."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard",
+        "value",
+        "error_type"
+      ],
+      "additionalProperties": false
+    },
+    "ApprovalNode": {
+      "type": "object",
+      "description": "«approval»: asks a person; {{key}} tokens of the question are filled with str(value) for keys of the activity.",
+      "properties": {
+        "kind": {
+          "const": "approval"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        },
+        "question": {
+          "type": "string"
+        },
+        "key": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "default": {
+          "oneOf": [
+            {
+              "type": "object",
+              "description": "The answer when nobody answers in time (present only when the model gives one).",
+              "properties": {
+                "value": {}
+              },
+              "required": [
+                "value"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timeout": {
+          "oneOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fail_on_timeout": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard",
+        "question",
+        "key",
+        "options",
+        "default",
+        "timeout",
+        "channels",
+        "fail_on_timeout"
+      ],
+      "additionalProperties": false
+    },
+    "ReadResourceNode": {
+      "type": "object",
+      "description": "«read»: reads a resource (server: mcp_read_resource; capability: str(fn(**params))). An unbound {p} stays in a server URI.",
+      "properties": {
+        "kind": {
+          "const": "read_resource"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        },
+        "source": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/CapabilitySource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "uri": {
+          "type": "string"
+        },
+        "bindings": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ValueRef"
+          }
+        },
+        "key": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard",
+        "source",
+        "uri",
+        "bindings",
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "CallToolNode": {
+      "type": "object",
+      "description": "«call»: calls a tool without an LLM.",
+      "properties": {
+        "kind": {
+          "const": "call_tool"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        },
+        "source": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/CapabilitySource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tool": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Binding"
+          }
+        },
+        "key": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard",
+        "source",
+        "tool",
+        "arguments",
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "GetPromptNode": {
+      "type": "object",
+      "description": "«getPrompt»: renders an MCP prompt.",
+      "properties": {
+        "kind": {
+          "const": "get_prompt"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        },
+        "source": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/CapabilitySource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Binding"
+          }
+        },
+        "key": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard",
+        "source",
+        "prompt",
+        "arguments",
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "SendSignalNode": {
+      "type": "object",
+      "description": "Send Signal: broadcasts a signal with a payload.",
+      "properties": {
+        "kind": {
+          "const": "send_signal"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        },
+        "signal": {
+          "type": "string",
+          "minLength": 1
+        },
+        "payload": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ValueRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard",
+        "signal",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    "WaitNode": {
+      "type": "object",
+      "description": "An accept event inside a flow: waits for a signal (its payload to `key`) or a time (model seconds); `none` does not wait.",
+      "properties": {
+        "kind": {
+          "const": "wait"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        },
+        "event": {
+          "enum": [
+            "signal",
+            "time",
+            "none"
+          ]
+        },
+        "signal": {
+          "type": "string"
+        },
+        "seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "key": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard",
+        "event"
+      ],
+      "additionalProperties": false
+    },
+    "CallNode": {
+      "type": "object",
+      "description": "«callActivity»: runs another activity and waits (compose.call).",
+      "properties": {
+        "kind": {
+          "const": "call"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        },
+        "activity": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "description": "A model id (the called activity); null = nothing to call (the callee is missing, has no steps, or recurses without a limit): the step writes nothing."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "A parameter of the called activity and its value.",
+            "properties": {
+              "param": {
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/$defs/ValueRef"
+              }
+            },
+            "required": [
+              "param",
+              "value"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "A result: the caller's key gets the callee's final value of param.",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "param": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "param"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "0 = not set."
+        },
+        "recursive": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard",
+        "activity",
+        "args",
+        "results",
+        "max_depth",
+        "recursive"
+      ],
+      "additionalProperties": false
+    },
+    "Worker": {
+      "description": "A team worker: an agent turn, a called activity or a nested team, run by the team (not a step of the flow).",
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "An agent worker.",
+          "properties": {
+            "kind": {
+              "const": "agent"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+            },
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+              "description": "Unique in the program: run paths, the command line."
+            },
+            "title": {
+              "type": "string",
+              "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+            },
+            "agent": {
+              "$ref": "#/$defs/AgentConfig"
+            },
+            "intro": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "name",
+            "title",
+            "agent"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "An activity worker.",
+          "properties": {
+            "kind": {
+              "const": "call"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+            },
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+              "description": "Unique in the program: run paths, the command line."
+            },
+            "title": {
+              "type": "string",
+              "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+            },
+            "activity": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "A model id (the called activity); null = nothing to call: the worker answers its lead with an empty output."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "description": "A parameter of the called activity and its value.",
+                "properties": {
+                  "param": {
+                    "type": "string"
+                  },
+                  "value": {
+                    "$ref": "#/$defs/ValueRef"
+                  }
+                },
+                "required": [
+                  "param",
+                  "value"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "results": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "description": "A result: the caller's key gets the callee's final value of param.",
+                "properties": {
+                  "key": {
+                    "type": "string"
+                  },
+                  "param": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "key",
+                  "param"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "max_depth": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "0 = not set."
+            },
+            "recursive": {
+              "type": "boolean"
+            },
+            "output": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "description": "The key the worker reports to its lead (its writes-to key); null = it reports an empty output."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "intro": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "name",
+            "title",
+            "activity",
+            "args",
+            "results",
+            "max_depth",
+            "recursive"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "A worker that leads a team of its own (a nested team): it reports its lead's output key like an agent worker.",
+          "properties": {
+            "kind": {
+              "const": "team"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+            },
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+              "description": "Unique in the program: run paths, the command line."
+            },
+            "title": {
+              "type": "string",
+              "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+            },
+            "intro": {
+              "type": "string"
+            },
+            "process": {
+              "enum": [
+                "map",
+                "sequential",
+                "hierarchical"
+              ]
+            },
+            "lead": {
+              "$ref": "#/$defs/AgentConfig"
+            },
+            "workers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Worker"
+              },
+              "minItems": 1
+            },
+            "over": {
+              "type": "string",
+              "description": "map: the list key."
+            },
+            "item_key": {
+              "type": "string",
+              "description": "map: the key that gets each item."
+            },
+            "max_rounds": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 50
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max_steps": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The team's step limit (a map: 10 today, now visible here)."
+            },
+            "pins": {
+              "type": "boolean"
+            },
+            "tool_run": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "name",
+            "title",
+            "process",
+            "lead",
+            "workers",
+            "max_steps",
+            "pins",
+            "tool_run"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "TeamNode": {
+      "type": "object",
+      "description": "A lead with «delegate» workers (compose.run_team).",
+      "properties": {
+        "kind": {
+          "const": "team"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        },
+        "process": {
+          "enum": [
+            "map",
+            "sequential",
+            "hierarchical"
+          ]
+        },
+        "lead": {
+          "$ref": "#/$defs/AgentConfig"
+        },
+        "workers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Worker"
+          },
+          "minItems": 1
+        },
+        "over": {
+          "type": "string",
+          "description": "map: the list key."
+        },
+        "item_key": {
+          "type": "string",
+          "description": "map: the key that gets each item."
+        },
+        "max_rounds": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The team's step limit (a map: 10 today, now visible here)."
+        },
+        "pins": {
+          "type": "boolean"
+        },
+        "tool_run": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard",
+        "process",
+        "lead",
+        "workers",
+        "max_steps",
+        "pins",
+        "tool_run"
+      ],
+      "additionalProperties": false
+    },
+    "Node": {
+      "description": "A node of an activity: a closed hierarchy discriminated by `kind`; one runtime handler per step kind (mbse_runtime.handlers).",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ForkNode"
+        },
+        {
+          "$ref": "#/$defs/JoinNode"
+        },
+        {
+          "$ref": "#/$defs/MergeNode"
+        },
+        {
+          "$ref": "#/$defs/FlowFinalNode"
+        },
+        {
+          "$ref": "#/$defs/ActivityFinalNode"
+        },
+        {
+          "$ref": "#/$defs/RouterNode"
+        },
+        {
+          "$ref": "#/$defs/PassNode"
+        },
+        {
+          "$ref": "#/$defs/AgentNode"
+        },
+        {
+          "$ref": "#/$defs/AssignNode"
+        },
+        {
+          "$ref": "#/$defs/CodeNode"
+        },
+        {
+          "$ref": "#/$defs/RaiseNode"
+        },
+        {
+          "$ref": "#/$defs/ApprovalNode"
+        },
+        {
+          "$ref": "#/$defs/ReadResourceNode"
+        },
+        {
+          "$ref": "#/$defs/CallToolNode"
+        },
+        {
+          "$ref": "#/$defs/GetPromptNode"
+        },
+        {
+          "$ref": "#/$defs/SendSignalNode"
+        },
+        {
+          "$ref": "#/$defs/WaitNode"
+        },
+        {
+          "$ref": "#/$defs/CallNode"
+        },
+        {
+          "$ref": "#/$defs/TeamNode"
+        }
+      ]
+    },
+    "EveryTrigger": {
+      "type": "object",
+      "description": "A every trigger (program.py).",
+      "properties": {
+        "kind": {
+          "const": "every"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "label": {
+          "type": "string",
+          "description": "What the model calls it (\"Proactive check: every 30 min\")."
+        },
+        "payload_key": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entry": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+              },
+              "description": "The trigger's own start nodes; null = the activity's entries."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "label",
+        "payload_key",
+        "entry",
+        "seconds"
+      ],
+      "additionalProperties": false
+    },
+    "AfterTrigger": {
+      "type": "object",
+      "description": "A after trigger (program.py).",
+      "properties": {
+        "kind": {
+          "const": "after"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "label": {
+          "type": "string",
+          "description": "What the model calls it (\"Proactive check: every 30 min\")."
+        },
+        "payload_key": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entry": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+              },
+              "description": "The trigger's own start nodes; null = the activity's entries."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "label",
+        "payload_key",
+        "entry",
+        "seconds"
+      ],
+      "additionalProperties": false
+    },
+    "WebhookTrigger": {
+      "type": "object",
+      "description": "A webhook trigger (program.py).",
+      "properties": {
+        "kind": {
+          "const": "webhook"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "label": {
+          "type": "string",
+          "description": "What the model calls it (\"Proactive check: every 30 min\")."
+        },
+        "payload_key": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entry": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+              },
+              "description": "The trigger's own start nodes; null = the activity's entries."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "skip": {
+          "type": "boolean",
+          "description": "Events during a run are dropped (else they queue)."
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "label",
+        "payload_key",
+        "entry",
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "SignalTrigger": {
+      "type": "object",
+      "description": "A signal trigger (program.py).",
+      "properties": {
+        "kind": {
+          "const": "signal"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "label": {
+          "type": "string",
+          "description": "What the model calls it (\"Proactive check: every 30 min\")."
+        },
+        "payload_key": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entry": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+              },
+              "description": "The trigger's own start nodes; null = the activity's entries."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "skip": {
+          "type": "boolean",
+          "description": "Events during a run are dropped (else they queue)."
+        },
+        "signal": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "label",
+        "payload_key",
+        "entry",
+        "signal"
+      ],
+      "additionalProperties": false
+    },
+    "FileTrigger": {
+      "type": "object",
+      "description": "A file trigger (program.py).",
+      "properties": {
+        "kind": {
+          "const": "file"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "label": {
+          "type": "string",
+          "description": "What the model calls it (\"Proactive check: every 30 min\")."
+        },
+        "payload_key": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entry": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+              },
+              "description": "The trigger's own start nodes; null = the activity's entries."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "skip": {
+          "type": "boolean",
+          "description": "Events during a run are dropped (else they queue)."
+        },
+        "pattern": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "label",
+        "payload_key",
+        "entry",
+        "pattern"
+      ],
+      "additionalProperties": false
+    },
+    "ResourceTrigger": {
+      "type": "object",
+      "description": "A resource trigger (program.py).",
+      "properties": {
+        "kind": {
+          "const": "resource"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "label": {
+          "type": "string",
+          "description": "What the model calls it (\"Proactive check: every 30 min\")."
+        },
+        "payload_key": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entry": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+              },
+              "description": "The trigger's own start nodes; null = the activity's entries."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "skip": {
+          "type": "boolean",
+          "description": "Events during a run are dropped (else they queue)."
+        },
+        "uri": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/CapabilitySource"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "label",
+        "payload_key",
+        "entry",
+        "uri",
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    "Trigger": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/EveryTrigger"
+        },
+        {
+          "$ref": "#/$defs/AfterTrigger"
+        },
+        {
+          "$ref": "#/$defs/WebhookTrigger"
+        },
+        {
+          "$ref": "#/$defs/SignalTrigger"
+        },
+        {
+          "$ref": "#/$defs/FileTrigger"
+        },
+        {
+          "$ref": "#/$defs/ResourceTrigger"
+        }
+      ]
+    },
+    "Activity": {
+      "type": "object",
+      "description": "«activity»: its keys, nodes, flows and how it starts.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "description": "The model's name (events, run paths, messages)."
+        },
+        "module": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Its short name on the command line."
+        },
+        "description": {
+          "type": "string"
+        },
+        "start": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+              },
+              "minItems": 1
+            }
+          ],
+          "description": "true = one run at startup; ids = a run at startup from these nodes; false = only triggers or calls."
+        },
+        "max_steps": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "keys": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Key"
+          }
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          }
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Node"
+          }
+        },
+        "edges": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Edge"
+          }
+        },
+        "regions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Region"
+          }
+        },
+        "triggers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Trigger"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "module",
+        "start",
+        "max_steps",
+        "keys",
+        "entries",
+        "nodes",
+        "edges",
+        "regions",
+        "triggers"
+      ],
+      "additionalProperties": false
+    },
+    "Block": {
+      "type": "object",
+      "description": "A SysML «block» with its values (agent {{Block.prop}} tokens, requirement rules).",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string"
+        },
+        "fields": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "fields"
+      ],
+      "additionalProperties": false
+    },
+    "BlockCheck": {
+      "type": "object",
+      "description": "A requirement on a block, checked once before the first run.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "rule": {
+          "$ref": "#/$defs/ValueRef"
+        },
+        "block": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "rule",
+        "block"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

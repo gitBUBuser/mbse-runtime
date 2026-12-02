@@ -1,0 +1,1 @@
+The changes are for {{milestone}}, but these of its items are still open: {{open_items}}. Write a short Markdown warning that lists them, so nothing is committed as done too early.

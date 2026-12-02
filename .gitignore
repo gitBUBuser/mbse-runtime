@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Windows: a subprocess started without SystemDrive in its environment writes shell caches here
+%SystemDrive%/

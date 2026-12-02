@@ -1,0 +1,542 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The token-flow scheduler: runs an `Activity` description by moving tokens along its edges.
+
+A run starts one token per entry. A token sits at a node and carries its own state (the branch state), its lineage (which
+forks it came out of, and which branch of each) and its history (the ids of every write its state contains). Steps run
+as tasks as soon as a token reaches them; one slow step never holds another branch back (`_Run._loop`). Control nodes
+(fork, join, merge, finals) are passed synchronously when a token reaches them.
+
+The rules (the spec is the contract suite, `contracts/`):
+- A fork replaces its token by one per outgoing edge, each with a deep copy of the state. A merge passes every token on.
+  A join keeps one queue per incoming edge and fires when each has a token that came out of one fork: it continues as one
+  token whose state is the replay of the branches' writes. A flow final ends its token; an activity final ends the run,
+  cancels the other tokens and keeps only what the reaching token and the tokens that ended before wrote.
+- Every write a step makes is a record `(id, lineage, key, value, step)`. The state of a joined token, and the end state
+  of a run, are `replay(input, records)`: the records applied through the keys' reducers in the scope-tree order (writes
+  before a fork, then branch 0, then branch 1 ..., then the writes after the join), never in timing order, so a run is
+  repeatable. Two records in parallel branches on a "last" key raise ParallelWriteError, whatever their values.
+- A step's task: the step limit (`activity.max_steps`, counted per run, a retry does not count), the debug gate,
+  `node_started`, the attempts (retries as `Retry` says), then the update is applied to the token, then the route (a
+  failing route is a failure of category `routing`, never retried). A failure after the last attempt goes to the first
+  clause that catches it: the error dict is written, a region clause cancels every other flow in its region, and the
+  token continues at the clause's goto. No clause: the run fails and every other task is cancelled.
+- A run ends when no step runs and no token can move. Tokens left in join queues (a join that never fired) count as
+  ended, with a warning in the log.
+- Events (protocol/PROTOCOL.md), each with the run's path, nested runs (calls) included: `node_started`,
+  `node_finished` (keys written, error, duration, and `next`: the nodes the token goes on to, by node id, "__end__" for
+  its end), `state` (the keys written, with their new values: after the input of a top-level run, after each step that
+  wrote something and after a join), `flow` (a token passes a control node). A nested run also emits `run_started`
+  (its input) and `run_finished` (its end state, or its error; `cancelled` after an activity final); a top-level run's
+  are its runner's. A retry emits `step_retrying`, a clause that catches `error_caught` (and `region_cancelled`).
+- Breakpoints and stepping are the runtime's debug controller (`debug`): while it may hold a step, every step passes
+  its gate right before it starts, and `node_started` goes out once it passed.
+
+The runner calls `run_activity` and `compose` reuses the helpers below; keep their signatures.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import inspect
+import logging
+import time
+from collections import deque
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Mapping, Sequence
+
+from mbse_runtime import context, failures, pipeline
+from mbse_runtime import keys as keys_mod
+from mbse_runtime.context import RUN, NodeInfo, RunInfo
+from mbse_runtime.errors import ParallelWriteError
+from mbse_runtime.graph import END, Activity, Catch, Control, Node
+from mbse_runtime.keys import Key
+
+if TYPE_CHECKING:
+    from mbse_runtime.runtime import Runtime
+
+log = logging.getLogger("mbse_runtime.scheduler")
+
+ACTIVITY: context.FrameField[Activity | None] = context.FrameField("activity")
+"""The activity whose run is current (its key table: the reducers a team or call helper writes through)."""
+
+
+async def run_activity(
+    rt: Runtime,
+    activity: Activity,
+    state: Mapping[str, Any],
+    *,
+    entry: Sequence[str] | None = None,
+    path: str | None = None,
+    info: RunInfo | None = None,
+) -> dict[str, Any]:
+    """Runs one run of `activity` on the runtime `rt` and returns its final state (every key of the activity).
+
+    state: the run's starting values, applied through the reducers; keys of the activity that are missing take their
+        defaults, keys it does not have are ignored.
+    entry: the start nodes (a trigger's own targets); None = `activity.entries`.
+    path: the run path of a top-level run (default "<activity>#1"). A call with a path, or without a current run, is a
+        top-level run: it sets a new `RunInfo` with fresh `RunResources` and closes them when it ends, failed runs
+        included. Without a path inside a run it is a nested run of the current one ("<path>/<activity>", sharing its
+        resources, its events under its own path); `compose.call` / `compose.run_team` are the usual way to start those.
+        Every run counts its own steps against its own activity's `max_steps`.
+    info: the `RunInfo` of a top-level run, when the caller wants to read what the run leaves on it (`cancelled`).
+    """
+    parent = RUN.get()
+    if parent is None or path is not None:
+        run = info or RunInfo(path=path or f"{activity.name}#1", activity=activity.name)
+        try:
+            return await execute(rt, activity, state, run=run, entry=entry, top=True)
+        finally:
+            await run.resources.aclose()
+    run = RunInfo(path=f"{parent.path}/{activity.name}", activity=activity.name, depth=parent.depth + 1, resources=parent.resources,
+                  calls=parent.calls)
+    return await execute(rt, activity, state, run=run, entry=entry)
+
+
+async def execute(
+    rt: Runtime,
+    activity: Activity,
+    state: Mapping[str, Any],
+    *,
+    run: RunInfo,
+    entry: Sequence[str] | None = None,
+    top: bool = False,
+) -> dict[str, Any]:
+    """Runs `activity` as the run `run` (set as `RUN` while it runs; its resources are not closed here)."""
+    tokens = (RUN.set(run), ACTIVITY.set(activity))
+    try:
+        return await _Run(rt, activity, run, top).go(state, entry)
+    finally:
+        ACTIVITY.reset(tokens[1])
+        RUN.reset(tokens[0])
+
+
+# --- helpers shared with `compose` -------------------------------------------------------------------------------
+
+
+def input_state(keys: Mapping[str, Key], state: Mapping[str, Any]) -> dict[str, Any]:
+    """A run's starting state: each given value through its key's reducer (an append key starts empty, a merge key
+    at {}), every other key of the table at a fresh copy of its default; keys outside the table are dropped."""
+    values: dict[str, Any] = {}
+    for name, key in keys.items():
+        if name not in state:
+            values[name] = copy.deepcopy(key.default)
+        elif key.reducer == "append":
+            values[name] = keys_mod.apply_write(key, [], state[name])
+        elif key.reducer == "merge":
+            values[name] = keys_mod.apply_write(key, {}, state[name])
+        else:
+            values[name] = state[name]
+    return values
+
+
+def is_async(fn: Callable[..., Any]) -> bool:
+    return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None))
+
+
+async def call_fn(fn: Callable[..., Any], *args: Any) -> Any:
+    """Calls a node or team function: a coroutine function is awaited, a sync one runs in the runtime's step executor
+    (`context.run_sync`) with the current context copied, so it sees the run and node. A sync function cannot be cancelled once it runs: a
+    cancelled task stops waiting for it, but the thread finishes. A sync function that returns an awaitable (a
+    wrapper around an async one) has it awaited here."""
+    if is_async(fn):
+        return await fn(*args)
+    result = await context.run_sync(fn, *args)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+def node_info(node: Node, state: Mapping[str, Any]) -> NodeInfo:
+    return NodeInfo(name=node.name, title=node.label, id=node.id or node.name, state=MappingProxyType(dict(state)))
+
+
+def normalize_update(node: Node, result: Any, keys: Mapping[str, Key], extra: Mapping[str, Any]) -> dict[str, Any]:
+    """A node's return value as an update: None = nothing; keys outside the table dropped; helper updates merged."""
+    if result is None:
+        result = {}
+    if not isinstance(result, Mapping):
+        raise TypeError(f"step {node.label!r} returned {type(result).__name__}, expected a dict of keys to update (or None)")
+    update = {name: value for name, value in result.items() if name in keys}
+    update.update({name: value for name, value in extra.items() if name in keys})
+    return update
+
+
+async def gather_or_cancel(coros: Iterable[Awaitable[Any]]) -> list[Any]:
+    """Runs coroutines concurrently and returns their results in order. The first failure cancels the others, waits
+    until they have stopped, and is raised (as for a superstep's tasks)."""
+    tasks = [asyncio.ensure_future(coro) for coro in coros]
+    try:
+        pending = set(tasks)
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            ended = [task for task in tasks if task in done]
+            failed = [error for task in ended if not task.cancelled() and (error := task.exception()) is not None]
+            if failed:  # a stop (BudgetExceeded) wins over a failure, which a caller's clause could catch
+                raise next((error for error in failed if not isinstance(error, Exception)), failed[0])
+            if any(task.cancelled() for task in ended):
+                raise asyncio.CancelledError()
+        return [task.result() for task in tasks]
+    finally:
+        unfinished = [task for task in tasks if not task.done()]
+        for task in unfinished:
+            task.cancel()
+        if unfinished:
+            await asyncio.gather(*unfinished, return_exceptions=True)
+
+
+def _targets(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    return list(value)
+
+
+# --- one run ------------------------------------------------------------------------------------------------------
+
+Lineage = tuple[tuple[int, frozenset[int]], ...]
+
+
+@dataclass(eq=False)
+class _Token:
+    """A flow of control: where it is, its own state, which forks it came out of and every write its state holds."""
+
+    node: str
+    state: dict[str, Any]
+    lineage: Lineage = ()
+    history: tuple[int, ...] = ()
+
+
+@dataclass
+class _Outcome:
+    """What a step's task hands the loop: its token has been written to; the loop moves it on."""
+
+    token: _Token
+    node: Node
+    targets: list[str]
+    region: str | None = None
+
+
+class _Run:
+    def __init__(self, rt: Runtime, activity: Activity, run: RunInfo, top: bool) -> None:
+        self.rt = rt
+        self.events = rt.events
+        self.hooks = rt.hooks
+        self.activity = activity
+        self.keys = activity.keys
+        self.run = run
+        self.top = top
+        self.input: dict[str, Any] = {}
+        self.records: list[tuple[int, Lineage, str, Any, str]] = []
+        self.frames = 0  # fork firings so far (frame 0 is the entries' virtual fork)
+        self.steps = 0  # steps started: the step limit counts these
+        self.running: dict[asyncio.Future[_Outcome], _Token] = {}
+        self.queues: dict[str, dict[str, deque[_Token]]] = {}  # join -> incoming source -> its flows, first in first out
+        self.ended: list[_Token] = []
+        self.final: _Token | None = None  # the token that reached an activity final
+        self.cancelled: list[str] = []  # the node ids an activity final dropped
+
+    # events -----------------------------------------------------------------------------------------------------
+
+    def _emit(self, kind: str, /, **data: Any) -> None:
+        self.events.emit(kind, run_path=self.run.path, activity=self.activity.name, **data)
+
+    def _emit_state(self, values: Mapping[str, Any], written: Iterable[str]) -> None:
+        self._emit("state", values={name: values[name] for name in sorted(written) if name in values})
+
+    def _id(self, name: str) -> str:
+        if name == END:
+            return END
+        node = self.activity.by_name.get(name)
+        return (node.id or name) if node is not None else name
+
+    # one run ----------------------------------------------------------------------------------------------------
+
+    async def go(self, state: Mapping[str, Any], entry: Sequence[str] | None) -> dict[str, Any]:
+        values = input_state(self.keys, state)
+        self.input = copy.deepcopy(values)
+        if self.top:
+            given = [name for name in state if name in self.keys]
+            if given:
+                self._emit_state(values, given)
+            return await self._flow(entry)
+        self._emit("run_started", calls=list(self.run.calls), state=values)
+        self.rt.debug.began(self.run.path)
+        try:
+            final = await self._flow(entry)
+        except asyncio.CancelledError:
+            self._emit("run_finished", state=values, error="cancelled")
+            raise
+        except BaseException as error:
+            self._emit("run_finished", state=values, error=str(error))
+            raise
+        finally:
+            self.rt.debug.ended(self.run.path)
+        extra: dict[str, Any] = {"cancelled": self.cancelled} if self.final is not None else {}
+        self._emit("run_finished", state=final, error=None, **extra)
+        return final
+
+    async def _flow(self, entry: Sequence[str] | None) -> dict[str, Any]:
+        activity = self.activity
+        start = tuple(dict.fromkeys(activity.entries if entry is None else entry))
+        for name in start:
+            if name not in activity.by_name:
+                raise ValueError(f"«activity» {activity.name} has no node {name!r} to start at")
+        try:
+            for index, name in enumerate(start):
+                lineage: Lineage = ((0, frozenset({index})),) if len(start) > 1 else ()
+                self._arrive(_Token(name, copy.deepcopy(self.input), lineage), name)
+            await self._loop()
+            return self._finish()
+        finally:
+            await self._stop_tasks(list(self.running))
+
+    async def _loop(self) -> None:
+        """Waits for the first step task to finish and moves its token on, until nothing runs or an activity final."""
+        while self.running and self.final is None:
+            done, _ = await asyncio.wait(list(self.running), return_when=asyncio.FIRST_COMPLETED)
+            finished = [task for task in self.running if task in done]
+            failed = [error for task in finished if not task.cancelled() and (error := task.exception()) is not None]
+            if failed:  # a stop (BudgetExceeded) wins over a failure, which a caller's clause could catch
+                raise next((error for error in failed if not isinstance(error, Exception)), failed[0])
+            if any(task.cancelled() for task in finished):
+                raise asyncio.CancelledError()
+            for task in finished:
+                if task not in self.running:  # a region cancelled it meanwhile
+                    continue
+                del self.running[task]
+                outcome = task.result()
+                if outcome.region is not None:
+                    await self._cancel_region(outcome)
+                self._move(outcome.token, outcome.node.name, outcome.targets)
+                if self.final is not None:
+                    break
+
+    async def _stop_tasks(self, tasks: list[asyncio.Future[_Outcome]]) -> None:
+        for task in tasks:
+            self.running.pop(task, None)
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _cancel_region(self, outcome: _Outcome) -> None:
+        region = next(r for r in self.activity.regions if r.name == outcome.region)
+        dropped: set[str] = set()
+        stopped = []
+        for task, token in list(self.running.items()):
+            if token is not outcome.token and token.node in region.nodes:
+                dropped.add(self._id(token.node))
+                stopped.append(task)
+        await self._stop_tasks(stopped)
+        for join, queues in self.queues.items():
+            if join in region.nodes:
+                for queue in queues.values():
+                    if queue:
+                        dropped.add(self._id(join))
+                    queue.clear()
+        self._emit("region_cancelled", node=self._id(outcome.node.name), region=region.name, cancelled=sorted(dropped))
+
+    # moving tokens ----------------------------------------------------------------------------------------------
+
+    def _move(self, token: _Token, source: str, targets: Sequence[str]) -> None:
+        self._arrive(token, targets[0] if targets else END, source)
+
+    def _arrive(self, token: _Token, name: str, source: str | None = None) -> None:
+        """The token reaches node `name` (from `source`): a step starts its task; a control node is passed at once."""
+        if self.final is not None:
+            return  # the run is over: nothing else starts
+        if name == END:
+            self.ended.append(token)
+            return
+        node = self.activity.by_name[name]
+        token.node = name
+        if isinstance(node, Node):
+            task = asyncio.ensure_future(self._task(token, node))
+            self.running[task] = token
+            return
+        out = self.activity.out.get(name, ())
+        if node.kind == "fork":
+            self._flow_event(node, out)
+            self.frames += 1
+            frame = self.frames
+            for index, target in enumerate(out):
+                branch = _Token(target, copy.deepcopy(token.state), (*token.lineage, (frame, frozenset({index}))), token.history)
+                self._arrive(branch, target, name)
+        elif node.kind == "merge":
+            self._flow_event(node, out)
+            self._arrive(token, out[0], name)
+        elif node.kind == "join":
+            self._join(token, node, source)
+        elif node.kind == "flow_final":
+            self._flow_event(node, ())
+            self.ended.append(token)
+        else:  # activity_final
+            self._flow_event(node, ())
+            self.final = token
+
+    def _flow_event(self, node: Control, targets: Iterable[str]) -> None:
+        self._emit("flow", node=node.id or node.name, kind=node.kind, next=[self._id(target) for target in targets])
+
+    def _join(self, token: _Token, node: Control, source: str | None) -> None:
+        sources = tuple(dict.fromkeys(self.activity.incoming.get(node.name, ())))
+        queues = self.queues.setdefault(node.name, {name: deque() for name in sources})
+        queues[source if source in queues else sources[0]].append(token)
+        target = self.activity.out[node.name][0]
+        while all(queues.values()):
+            heads = [queue[0] for queue in queues.values()]
+            if len(heads) == 1 and not heads[0].lineage:  # nothing was forked: the join only passes it on
+                queues[sources[0]].popleft()
+                self._flow_event(node, [target])
+                self._arrive(heads[0], target, node.name)
+                continue
+            shared = self._shared_frame(heads)
+            if shared is None:
+                return  # these flows did not come out of one fork: the join does not fire
+            for queue in queues.values():
+                queue.popleft()
+            frame, branches = shared
+            first = heads[0]
+            cut = next(index for index, (number, _) in enumerate(first.lineage) if number == frame)
+            history = tuple(sorted({i for head in heads for i in head.history}, key=self._order))
+            self._check(history)
+            joined = _Token(target, self._replay(history), (*first.lineage[:cut], (frame, branches)), history)
+            changed = [name for name in self.keys if joined.state.get(name) != first.state.get(name)]
+            self._flow_event(node, [target])
+            if changed:
+                self._emit_state(joined.state, changed)
+            self._arrive(joined, target, node.name)
+            if self.final is not None:
+                return
+
+    @staticmethod
+    def _shared_frame(heads: Sequence[_Token]) -> tuple[int, frozenset[int]] | None:
+        """The frame (searching from the innermost) that every head's lineage has with pairwise disjoint branches, and the
+        union of its branches."""
+        maps = [dict(head.lineage) for head in heads]
+        for frame, _ in reversed(heads[0].lineage):
+            if not all(frame in found for found in maps):
+                continue
+            sets = [found[frame] for found in maps]
+            total = frozenset().union(*sets)
+            if len(total) == sum(len(branches) for branches in sets):
+                return frame, total
+        return None
+
+    # records ----------------------------------------------------------------------------------------------------
+
+    def _write(self, token: _Token, label: str, update: Mapping[str, Any]) -> None:
+        """Applies a step's update to its token's state as records."""
+        for name, value in update.items():
+            self.records.append((len(self.records), token.lineage, name, value, label))
+            token.state[name] = keys_mod.apply_write(self.keys.get(name), token.state.get(name), value)
+            token.history = (*token.history, len(self.records) - 1)
+
+    def _order(self, record: int) -> tuple[list[tuple[int, int, int]], int]:
+        """Where a record sorts: its place in the scope tree, never when it was made."""
+        lineage = self.records[record][1]
+        return [(frame, max(branches), len(branches)) for frame, branches in lineage], record
+
+    def _replay(self, history: Iterable[int]) -> dict[str, Any]:
+        state = copy.deepcopy(self.input)
+        for record in sorted(set(history), key=self._order):
+            _, _, name, value, _ = self.records[record]
+            state[name] = keys_mod.apply_write(self.keys.get(name), state.get(name), value)
+        return state
+
+    def _check(self, history: Iterable[int]) -> None:
+        """Raises ParallelWriteError for the first two records of one "last" key that were written in parallel branches."""
+        ordered = sorted(set(history), key=self._order)
+        by_key: dict[str, list[int]] = {}
+        for record in ordered:
+            name = self.records[record][2]
+            key = self.keys.get(name)
+            if key is None or key.reducer == "last":
+                by_key.setdefault(name, []).append(record)
+        position = {record: index for index, record in enumerate(ordered)}
+        first: tuple[int, int] | None = None
+        for found in by_key.values():
+            pair = next(((a, b) for index, a in enumerate(found) for b in found[index + 1:] if self._parallel(a, b)), None)
+            if pair is not None and (first is None or (position[pair[0]], position[pair[1]]) < (position[first[0]], position[first[1]])):
+                first = pair
+        if first is not None:
+            a, b = first
+            raise ParallelWriteError(
+                f"'{self.records[a][4]}' and '{self.records[b][4]}' both wrote '{self.records[a][2]}' in parallel branches. "
+                "Give the key a reducer (append or merge), or let one step run after the other."
+            )
+
+    def _parallel(self, a: int, b: int) -> bool:
+        first, second = dict(self.records[a][1]), dict(self.records[b][1])
+        return any(frame in second and branches.isdisjoint(second[frame]) for frame, branches in first.items())
+
+    # the end ----------------------------------------------------------------------------------------------------
+
+    def _finish(self) -> dict[str, Any]:
+        history: set[int] = {i for token in self.ended for i in token.history}
+        if self.final is not None:
+            history.update(self.final.history)
+            dropped = {self._id(token.node) for token in self.running.values()}
+            for join, queues in self.queues.items():
+                if any(queues.values()):
+                    dropped.add(self._id(join))
+            self.cancelled = self.run.cancelled = sorted(dropped)
+        else:
+            for join, queues in self.queues.items():
+                waiting = [queue for queue in queues.values() if queue]
+                if waiting:
+                    node = self.activity.by_name[join]
+                    message = f"join '{node.label}' never fired: {len(waiting)} of {len(queues)} flows arrived"
+                    log.warning(message)
+                    self.events.emit("log", run_path=self.run.path, level="warning", message=message)
+                    for queue in waiting:
+                        history.update(i for token in queue for i in token.history)
+        self._check(history)
+        return self._replay(history)
+
+    # one step ---------------------------------------------------------------------------------------------------
+
+    async def _task(self, token: _Token, node: Node) -> _Outcome:
+        """One step of one token, through the step pipeline (`pipeline.LAYERS`): the scheduler only moves tokens."""
+        step = await pipeline.run_step(self, pipeline.Step(token, node))
+        return _Outcome(token, node, step.targets, step.clause.region if step.clause is not None else None)
+
+    def _error_update(self, node: Node, clause: Catch, error: BaseException, attempts: int) -> dict[str, Any]:
+        update: dict[str, Any] = {}
+        if clause.key and clause.key in self.keys:
+            value = failures.error_info(error, node.kind, node.label, attempts)
+            update[clause.key] = [value] if self.keys[clause.key].reducer == "append" else value
+        return update
+
+    def _finished(self, node: Node, keys: list[str], error: BaseException | None, started: float, after: Sequence[str] = ()) -> None:
+        """`node_finished`; `next`: where the token goes on to (the IDE lights the edges taken), "__end__" for its end."""
+        goes = [self._id(target) for target in dict.fromkeys(after)] or ([END] if error is None else [])
+        self._emit("node_finished", node=node.id or node.name, keys=keys, error=str(error) if error is not None else None,
+                   duration=time.perf_counter() - started, next=goes)
+
+    async def _route(self, node: Node, token: _Token) -> list[str]:
+        """Where the step's token goes on: its edge, or its route's choice on the token's new state."""
+        activity = self.activity
+        route = activity.routes.get(node.name)
+        if route is None:
+            return list(activity.out.get(node.name, ()))
+        chosen = await call_route(route, copy.deepcopy(token.state))
+        if chosen[0] != END and chosen[0] not in activity.out.get(node.name, ()):
+            raise ValueError(f"the route after {node.label!r} chose {chosen[0]!r}, "
+                             f"which is not one of its ways out in «activity» {activity.name}")
+        return chosen
+
+
+async def call_route(route: Any, state: Mapping[str, Any]) -> list[str]:
+    """A route's choice: one node name or END, as a list of that one name (a constant route is its own choice). A sync
+    route runs on the event loop, not in a thread like node functions: it must be quick."""
+    chosen = route(state) if callable(route) else route
+    if inspect.isawaitable(chosen):
+        chosen = await chosen
+    if chosen is None:
+        raise ValueError("a route chose nothing (None); return a node name or END")
+    if not isinstance(chosen, str):
+        raise ValueError(f"a route chooses one node name or END, not a {type(chosen).__name__}; use a fork to run several flows")
+    return [chosen]

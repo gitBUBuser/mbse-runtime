@@ -1,0 +1,1364 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "mbse_runtime events, protocol 1",
+  "description": "One event of a running mbse_runtime program: the params of an IDE channel 'event' notification, or one line of the events file. PROTOCOL.md next to this file explains each one. The schema is strict (every field is named) so that the runtime's tests catch an event it does not describe; readers should still ignore what they do not know. An event whose values were cut down ({\"$truncated\", \"preview\"}, see truncated) is not described.",
+  "type": "object",
+  "required": [
+    "type",
+    "seq",
+    "run_path"
+  ],
+  "properties": {
+    "type": {
+      "enum": [
+        "answered",
+        "approval_answered",
+        "approval_expired",
+        "approval_rejected",
+        "approval_requested",
+        "approval_settled",
+        "error",
+        "error_caught",
+        "finished",
+        "flow",
+        "idle",
+        "llm_usage",
+        "log",
+        "node_finished",
+        "node_started",
+        "overrides",
+        "paused",
+        "region_cancelled",
+        "requirement_checked",
+        "run_finished",
+        "run_started",
+        "signal_sent",
+        "state",
+        "step_retrying",
+        "stopped",
+        "waiting",
+        "webhook_listening"
+      ]
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Counts the runtime's events from 1."
+    },
+    "run_path": {
+      "type": "string",
+      "description": "The run the event belongs to: 'Main#1', 'Main#1/outer' (a call), 'Main#1/lead[0]/worker' (a team worker's map item); '' for the program's own events."
+    },
+    "clock": {
+      "type": "number",
+      "minimum": 0,
+      "description": "On the virtual clock (MBSE_CLOCK=virtual, the dry run) only: the model time in seconds since the program started."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "approval_answered"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/approval_answered"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "approval_expired"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/approval_expired"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "approval_rejected"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/approval_rejected"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "approval_requested"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/approval_requested"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "approval_settled"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/approval_settled"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "error"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/error"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "error_caught"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/error_caught"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "llm_usage"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/llm_usage"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "log"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/log"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "node_finished"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/node_finished"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "node_started"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/node_started"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "overrides"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/overrides"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "finished"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/finished"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "flow"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/flow"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "answered"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/answered"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "idle"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/idle"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "paused"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/paused"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "region_cancelled"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/region_cancelled"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "requirement_checked"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/requirement_checked"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "run_finished"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/run_finished"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "run_started"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/run_started"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "signal_sent"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/signal_sent"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "state"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/state"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "step_retrying"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/step_retrying"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "stopped"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/stopped"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "waiting"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/waiting"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "webhook_listening"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/webhook_listening"
+      }
+    }
+  ],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "answered": {
+      "description": "A node gave one of its dry-run answers (offline.json): an agent, a «code» step, a tool, resource or prompt.",
+      "required": [
+        "node",
+        "line",
+        "lines",
+        "uses"
+      ],
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "The node whose answers they are."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Which line it gave (the last one repeats)."
+        },
+        "lines": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "uses": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How often the node has answered in this program, this time included."
+        }
+      }
+    },
+    "approval_answered": {
+      "description": "A question was answered (audit). waited: seconds.",
+      "required": [
+        "request",
+        "key",
+        "node",
+        "name",
+        "answer",
+        "by",
+        "channel",
+        "waited"
+      ],
+      "properties": {
+        "request": {
+          "type": "string"
+        },
+        "key": {
+          "$ref": "#/$defs/approvalKey"
+        },
+        "node": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "answer": {},
+        "by": {
+          "type": "string"
+        },
+        "channel": {
+          "type": "string"
+        },
+        "waited": {
+          "type": "number"
+        }
+      }
+    },
+    "approval_expired": {
+      "description": "No answer in time (audit): default is the answer it got, fail whether expiry fails the step.",
+      "required": [
+        "request",
+        "key",
+        "node",
+        "name",
+        "waited",
+        "default",
+        "fail"
+      ],
+      "properties": {
+        "request": {
+          "type": "string"
+        },
+        "key": {
+          "$ref": "#/$defs/approvalKey"
+        },
+        "node": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "waited": {
+          "type": "number"
+        },
+        "default": {},
+        "fail": {
+          "type": "boolean"
+        }
+      }
+    },
+    "approval_rejected": {
+      "description": "An answer did not count.",
+      "required": [
+        "request",
+        "key",
+        "node",
+        "name",
+        "reason",
+        "channel",
+        "by"
+      ],
+      "properties": {
+        "request": {
+          "type": "string"
+        },
+        "key": {
+          "$ref": "#/$defs/approvalKey"
+        },
+        "node": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "not-an-option",
+            "bad-token",
+            "expired",
+            "settled"
+          ]
+        },
+        "channel": {
+          "type": "string"
+        },
+        "by": {
+          "type": "string"
+        }
+      }
+    },
+    "approval_requested": {
+      "description": "A question was asked (audit). expires: ISO 8601 UTC, or null.",
+      "required": [
+        "request",
+        "key",
+        "node",
+        "name",
+        "question",
+        "options",
+        "channels",
+        "expires",
+        "default"
+      ],
+      "properties": {
+        "request": {
+          "type": "string"
+        },
+        "key": {
+          "$ref": "#/$defs/approvalKey"
+        },
+        "node": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "expires": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "default": {}
+      }
+    },
+    "approval_settled": {
+      "description": "A question is off the list, wherever it was answered.",
+      "required": [
+        "request",
+        "node",
+        "state",
+        "answer",
+        "by",
+        "channel"
+      ],
+      "properties": {
+        "request": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "answered",
+            "expired"
+          ]
+        },
+        "answer": {},
+        "by": {
+          "type": "string"
+        },
+        "channel": {
+          "type": "string"
+        },
+        "then": {
+          "description": "Expired only: what the step does now. default = it answers `default`; fail = it fails with ApprovalTimeout (a retry or a handler may take it).",
+          "enum": [
+            "default",
+            "fail"
+          ]
+        },
+        "default": {
+          "description": "Expired with then = default: the answer the step takes."
+        }
+      }
+    },
+    "error": {
+      "description": "A budget stopped a run or the program.",
+      "required": [
+        "message"
+      ],
+      "properties": {
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "error_caught": {
+      "description": "A step's exception flow caught its failure.",
+      "required": [
+        "activity",
+        "node",
+        "error",
+        "error_type",
+        "attempts",
+        "goto",
+        "key",
+        "region"
+      ],
+      "properties": {
+        "activity": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "error_type": {
+          "type": "string"
+        },
+        "attempts": {
+          "type": "integer"
+        },
+        "goto": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "region": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "llm_usage": {
+      "description": "A model call finished: the program's totals so far, this call's usage (call), the model and what it was given (context: messages, or an agent's parts by source). node: the running step's id; step: the agent's name.",
+      "required": [
+        "node",
+        "step",
+        "calls",
+        "input_tokens",
+        "output_tokens",
+        "cached_tokens",
+        "cost",
+        "call",
+        "model",
+        "context"
+      ],
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "step": {
+          "type": "string"
+        },
+        "calls": {
+          "type": "integer"
+        },
+        "input_tokens": {
+          "type": "integer"
+        },
+        "output_tokens": {
+          "type": "integer"
+        },
+        "cached_tokens": {
+          "type": "integer"
+        },
+        "cost": {
+          "type": "number"
+        },
+        "call": {
+          "type": "object",
+          "required": [
+            "input_tokens",
+            "output_tokens",
+            "cached_tokens",
+            "cost"
+          ],
+          "properties": {
+            "input_tokens": {
+              "type": "integer"
+            },
+            "output_tokens": {
+              "type": "integer"
+            },
+            "cached_tokens": {
+              "type": "integer"
+            },
+            "cost": {
+              "type": "number"
+            }
+          },
+          "additionalProperties": false
+        },
+        "model": {
+          "type": "string"
+        },
+        "context": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "role",
+              "text"
+            ],
+            "properties": {
+              "role": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string",
+                "description": "Where the part came from (an agent of model.json): persona, instructions, «prompt» name(args), «resource» uri, in: <keys>, draft. Absent: a whole message."
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    "log": {
+      "description": "Something for the Run Log (dropped or cut events, ...).",
+      "required": [
+        "level",
+        "message"
+      ],
+      "properties": {
+        "level": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "node_finished": {
+      "description": "A step ends: the keys it wrote, its error (null or the message) and its duration in seconds.",
+      "required": [
+        "activity",
+        "node",
+        "keys",
+        "error",
+        "duration"
+      ],
+      "properties": {
+        "activity": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "duration": {
+          "type": "number"
+        },
+        "team": {
+          "type": "string"
+        },
+        "next": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The steps the flow goes on to (node ids; '__end__' for the end of the run); a caught failure's: its handler's. Not on a team worker's turn."
+        }
+      }
+    },
+    "node_started": {
+      "description": "A step starts. team: the team step's name, for a team worker's turn.",
+      "required": [
+        "activity",
+        "node"
+      ],
+      "properties": {
+        "activity": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "team": {
+          "type": "string"
+        }
+      }
+    },
+    "overrides": {
+      "description": "Settings that differ from the model, one line each with where it came from.",
+      "required": [
+        "lines"
+      ],
+      "properties": {
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "finished": {
+      "description": "The warm process (python -m mbse_runtime --ide): the loaded program has ended; its last event.",
+      "required": [
+        "code",
+        "states",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "integer",
+          "description": "The exit code python -m <package> would have: 0, 1 (a failure), 3 (a budget stopped it or a run)."
+        },
+        "states": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Each activity's end state by name; null when the program did not end normally."
+        },
+        "message": {
+          "type": "string",
+          "description": "How it ended, for the Run Log: '' normally, 'Stopped.', 'Stopped: <budget>', or the failure."
+        }
+      }
+    },
+    "flow": {
+      "description": "A token passes a control node (a fork, join, merge or final). A join sends it when it fires.",
+      "required": [
+        "activity",
+        "node",
+        "kind",
+        "next"
+      ],
+      "properties": {
+        "activity": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string",
+          "description": "The control node's id."
+        },
+        "kind": {
+          "enum": [
+            "fork",
+            "join",
+            "merge",
+            "flow_final",
+            "activity_final"
+          ]
+        },
+        "next": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The nodes the flows go on to (node ids; '__end__' for the end of the run); empty for a final."
+        }
+      }
+    },
+    "idle": {
+      "description": "The dry run (virtual clock): after a step, step_into, resume or a load, the program is quiet with nothing held, nothing running and no wait due; it waits for an event (a fire, an answer, a webhook).",
+      "properties": {}
+    },
+    "paused": {
+      "description": "A step is held before it starts: at a breakpoint, or while stepping. step, step_into and resume go on. held: every step held right now, of every run (the IDE's run switcher; focus picks one).",
+      "required": [
+        "activity",
+        "node",
+        "reason"
+      ],
+      "properties": {
+        "activity": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "breakpoint",
+            "step"
+          ],
+          "description": "breakpoint: the step has one; step: the program is stepping (after pause, step or step_into)."
+        },
+        "held": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "run_path",
+              "activity",
+              "node"
+            ],
+            "properties": {
+              "run_path": {
+                "type": "string"
+              },
+              "activity": {
+                "type": "string"
+              },
+              "node": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    "region_cancelled": {
+      "description": "A caught failure cancelled a try region: every other flow in it stopped.",
+      "required": [
+        "activity",
+        "node",
+        "region"
+      ],
+      "properties": {
+        "activity": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        },
+        "cancelled": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The ids of the nodes whose flows were dropped or whose running steps were cancelled, sorted."
+        }
+      }
+    },
+    "requirement_checked": {
+      "description": "A requirement check ran.",
+      "required": [
+        "requirement",
+        "satisfied"
+      ],
+      "properties": {
+        "requirement": {
+          "type": "string"
+        },
+        "satisfied": {
+          "type": "boolean"
+        },
+        "node": {
+          "type": "string",
+          "description": "The step whose output it checked (absent for a check outside a step)."
+        }
+      }
+    },
+    "run_finished": {
+      "description": "A run ends, also when it failed or was stopped. error: null, 'stopped', 'cancelled' (a nested run cut short by its caller) or the failure's message. A run of an activity's runner also has run.",
+      "required": [
+        "activity",
+        "state",
+        "error"
+      ],
+      "properties": {
+        "activity": {
+          "type": "string"
+        },
+        "state": {
+          "type": "object"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run": {
+          "type": "integer"
+        },
+        "cancelled": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "After an activity final: the ids of the nodes whose flows it dropped or whose running steps it cancelled, sorted."
+        }
+      },
+      "if": {
+        "properties": {
+          "run_path": {
+            "pattern": "/"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "run"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "run_started": {
+      "description": "A run starts. calls: the call steps on the way, outermost first ([] for a top-level run); state: its input. A run of an activity's runner (each top-level run of a program) also has run (its number) and trigger (the trigger's node id, or ''); a nested run never has them. A run a signal started also has signal (its name) and sent_by: the Send Signal step that sent it ({run_path, node}), or null when it was not a step (⚡ Fire).",
+      "required": [
+        "activity",
+        "calls",
+        "state"
+      ],
+      "properties": {
+        "activity": {
+          "type": "string"
+        },
+        "calls": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "state": {
+          "type": "object"
+        },
+        "run": {
+          "type": "integer"
+        },
+        "trigger": {
+          "type": "string"
+        },
+        "signal": {
+          "type": "string"
+        },
+        "sent_by": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "run_path",
+                "node"
+              ],
+              "properties": {
+                "run_path": {
+                  "type": "string"
+                },
+                "node": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "run_path": {
+            "pattern": "/"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "run"
+              ]
+            },
+            {
+              "required": [
+                "trigger"
+              ]
+            },
+            {
+              "required": [
+                "signal"
+              ]
+            },
+            {
+              "required": [
+                "sent_by"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "signal_sent": {
+      "description": "A signal was sent to the triggers and waits listening for it right now (listeners: how many).",
+      "required": [
+        "signal",
+        "payload",
+        "listeners"
+      ],
+      "properties": {
+        "signal": {
+          "type": "string"
+        },
+        "payload": {},
+        "listeners": {
+          "type": "integer"
+        }
+      }
+    },
+    "state": {
+      "description": "The keys a run wrote, with their new values (after a top-level run's input and after each step that wrote something, and after a join).",
+      "required": [
+        "activity",
+        "values"
+      ],
+      "properties": {
+        "activity": {
+          "type": "string"
+        },
+        "values": {
+          "type": "object"
+        }
+      }
+    },
+    "step_retrying": {
+      "description": "A retry is about to wait and run the step again. error_type is the class name only.",
+      "required": [
+        "activity",
+        "node",
+        "attempt",
+        "attempts",
+        "error_type"
+      ],
+      "properties": {
+        "activity": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "attempt": {
+          "type": "integer"
+        },
+        "attempts": {
+          "type": "integer"
+        },
+        "error_type": {
+          "type": "string"
+        }
+      }
+    },
+    "stopped": {
+      "description": "The program was stopped: the IDE's stop command, a signal (Ctrl+C, SIGTERM, Ctrl+Break) or a lost IDE. The last event.",
+      "required": [
+        "reason"
+      ],
+      "properties": {
+        "reason": {
+          "enum": [
+            "stop",
+            "signal",
+            "disconnected"
+          ]
+        }
+      }
+    },
+    "waiting": {
+      "description": "A step waits: for a signal, or for the answer to a question (expires: epoch seconds, or null).",
+      "required": [
+        "node"
+      ],
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "signal": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        },
+        "request": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "expires": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "calls": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "signal"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "question"
+                ]
+              },
+              {
+                "required": [
+                  "request"
+                ]
+              },
+              {
+                "required": [
+                  "options"
+                ]
+              },
+              {
+                "required": [
+                  "expires"
+                ]
+              },
+              {
+                "required": [
+                  "calls"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "question",
+            "request",
+            "options",
+            "expires",
+            "calls"
+          ],
+          "not": {
+            "required": [
+              "signal"
+            ]
+          }
+        }
+      ]
+    },
+    "webhook_listening": {
+      "description": "The webhook server is up.",
+      "required": [
+        "host",
+        "port",
+        "paths"
+      ],
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "approvalKey": {
+      "description": "[run_path, node, n]: the question's place; n counts the questions of that step in that run.",
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ],
+      "items": false,
+      "minItems": 3
+    },
+    "truncated": {
+      "description": "What stands in for a value that would make an event longer than 16 MiB.",
+      "type": "object",
+      "required": [
+        "$truncated",
+        "preview"
+      ],
+      "properties": {
+        "$truncated": {
+          "type": "integer"
+        },
+        "preview": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

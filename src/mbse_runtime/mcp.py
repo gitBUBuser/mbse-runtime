@@ -1,0 +1,471 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MCP servers through the official `mcp` SDK: tools for agents, resource reads, prompts and direct tool calls.
+
+Each runtime has its own `McpManager` (`Runtime.mcp`): the servers the description names (`Manifest.mcp`, with
+mbse.toml's overrides). The module functions are the thin helpers generated steps call; they find it through the running
+step's runtime.
+
+Offline stubs and gating: `load_mcp_tools` needs MBSE_LLM=live (`claude` is an alias), the
+other three need MBSE_MCP=live; otherwise they answer from the server's modelled primitives' dry-run answers
+(`offline.json`), else with the strings the dry run returns, and an agent offline gets the server's modelled tools as
+stubs that answer the same way. The two switches are odd but kept: a live LLM run starts its agents' MCP servers even
+without MBSE_MCP=live, and generated comments say so.
+
+Sessions: inside a run there is one session per server per top-level run (nested calls and maps share it), opened on
+first use and closed when the run ends, failed runs included. Outside a run every call opens, uses and closes its own.
+The SDK's stdio / HTTP clients and `ClientSession` are anyio context managers whose cancel scopes must be exited by
+the task that entered them, but nodes run in many tasks and the run ends in yet another. So each server has an
+*owner task* that enters the contexts, initializes, signals ready, waits for the close event and exits the contexts
+itself; callers just use the session object from any task. A lock per server makes parallel first use open one session.
+
+Caching: tool listings are cached per run (a server's tools do not change within a run). Resource reads are NOT cached:
+a resource such as MEMORY.md can legitimately change between two reads of one run (an earlier step wrote it).
+
+Stateful servers: there is one session per run, so a server
+keeps its in-memory state for the rest of the run (and a server that crashes mid-run stays failed for that run).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import os
+import socket
+import subprocess
+import sys
+import time
+from contextlib import AsyncExitStack
+from typing import TYPE_CHECKING, Any, Mapping
+from urllib.parse import urlparse
+
+from mbse_runtime import context, offline
+from mbse_runtime.toolspec import ToolSpec
+
+if TYPE_CHECKING:
+    from mbse_runtime.clock import Clock
+    from mbse_runtime.runtime import Runtime
+
+log = logging.getLogger("mbse_runtime.mcp")
+
+_RUN_KEY = "mbse_runtime.mcp"
+_OVERRIDABLE = ("command", "args", "url", "env", "headers", "cwd")
+
+
+class McpError(RuntimeError):
+    """An MCP server could not be started or used: a `tool` failure, whichever step kind it happens under (a server that
+    fails to start under an agent step is a `tool` failure, not an `llm` one)."""
+
+    mbse_category = "tool"
+
+
+class McpManager:
+    """The MCP servers of one runtime."""
+
+    def __init__(self, rt: Runtime) -> None:
+        self._rt = rt
+        self.connections: dict[str, dict[str, Any]] = {}
+
+    def configure(self, connections: Mapping[str, Mapping[str, Any]]) -> None:
+        """Registers the description's MCP servers (`{key: {"transport": "stdio"|"sse"|"streamable_http", ...}}`;
+        stdio: command, args, env, cwd; sse / streamable_http: url, headers). mbse.toml's `mcp.servers.<key>` table
+        (command, args, url, env, headers) overrides single fields; each one is recorded as an override."""
+        settings = self._rt.settings
+        self.connections.clear()
+        overrides = settings.table("mcp.servers") or {}
+        for key, connection in connections.items():
+            merged = dict(connection)
+            for field, value in (overrides.get(key) or {}).items():
+                if field in _OVERRIDABLE and merged.get(field) != value:
+                    merged[field] = value
+                    # the value is left out: commands, arguments, URLs and environments can carry credentials
+                    settings.record(f"mcp.servers.{key}.{field}", "<changed>", "mbse.toml")
+                    log.info("MCP server %s: %s taken from mbse.toml", key, field)
+            self.connections[key] = merged
+
+    def connection(self, server: str) -> dict[str, Any]:
+        try:
+            return self.connections[server]
+        except KeyError:
+            raise McpError(f"unknown MCP server {server!r}") from None
+
+    def server(self, key: str, message_handler: Any = None) -> _Server:
+        """A new, private session holder for `key` (the caller closes it)."""
+        return _Server(key, self.connection(key), self._rt.config.mcp_start_timeout, message_handler)
+
+    def use(self, key: str) -> _Use:
+        """`async with manager.use(key) as server`: the run's shared session, or a private one outside a run."""
+        return _Use(self, key)
+
+    @property
+    def tools_live(self) -> bool:
+        """Agents get their servers' tools only in a live LLM run (MBSE_LLM=live)."""
+        return self._rt.config.llm_mode == "live"
+
+    @property
+    def live(self) -> bool:
+        """Read Resource, Call Tool and prompts reach the servers only with MBSE_MCP=live."""
+        return self._rt.config.mcp_live
+
+
+def _import_sdk() -> None:
+    """The SDK's modules. Their first import takes a third of a second, so it runs in a worker thread."""
+    import mcp.client.sse  # noqa: F401
+    import mcp.client.stdio  # noqa: F401
+    import mcp.client.streamable_http  # noqa: F401
+
+
+class _Server:
+    """One server's session, owned by one task for its whole life."""
+
+    def __init__(self, key: str, connection: dict[str, Any], start_timeout: float, message_handler: Any = None) -> None:
+        self.key = key
+        self.connection = connection
+        self.start_timeout = start_timeout
+        self.message_handler = message_handler
+        self.session: Any = None
+        self.error: BaseException | None = None
+        self.tools: list[Any] | None = None
+        self._lock = asyncio.Lock()
+        self._closing = asyncio.Event()
+        self._task: asyncio.Task[None] | None = None
+
+    async def ensure(self) -> Any:
+        async with self._lock:
+            if self.session is not None:
+                return self.session
+            if self.error is not None:  # not retried within this run
+                raise McpError(f"MCP server {self.key!r} failed to start: {self.error}") from self.error
+            ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._task = asyncio.create_task(self._own(ready), name=f"mcp-{self.key}")
+            try:
+                await asyncio.wait_for(asyncio.shield(ready), self.start_timeout)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                self._closing.set()
+                self.error = exc
+                message = str(exc) or type(exc).__name__
+                raise McpError(f"MCP server {self.key!r} failed to start: {message}") from exc
+            return self.session
+
+    async def _own(self, ready: asyncio.Future[None]) -> None:
+        try:
+            await asyncio.to_thread(_import_sdk)
+            async with AsyncExitStack() as stack:
+                from mcp import ClientSession
+
+                read, write = await self._transport(stack)
+                session = await stack.enter_async_context(ClientSession(read, write, message_handler=self.message_handler))
+                await session.initialize()
+                self.session = session
+                if not ready.done():
+                    ready.set_result(None)
+                await self._closing.wait()
+        except BaseException as exc:  # noqa: BLE001 - handed to the waiting caller, then the task ends
+            if not ready.done():
+                ready.set_exception(exc if isinstance(exc, Exception) else McpError(repr(exc)))
+            elif not isinstance(exc, asyncio.CancelledError):
+                log.warning("MCP server %s ended with %r", self.key, exc)
+        finally:
+            self.session = None
+            if self.error is None and not self._closing.is_set():
+                self.error = McpError("the session ended")
+
+    async def _transport(self, stack: AsyncExitStack) -> tuple[Any, Any]:
+        conn = self.connection
+        kind = str(conn.get("transport", "stdio")).replace("-", "_")
+        if kind == "stdio":
+            from mcp import StdioServerParameters
+            from mcp.client.stdio import stdio_client
+
+            params = StdioServerParameters(
+                command=conn["command"], args=list(conn.get("args") or []), env=conn.get("env"), cwd=conn.get("cwd")
+            )
+            read, write = await stack.enter_async_context(stdio_client(params))
+            return read, write
+        if kind == "sse":
+            from mcp.client.sse import sse_client
+
+            read, write = await stack.enter_async_context(sse_client(conn["url"], headers=conn.get("headers")))
+            return read, write
+        if kind in ("streamable_http", "http"):
+            from mcp.client.streamable_http import streamable_http_client
+            from mcp.shared._httpx_utils import create_mcp_http_client
+
+            http = await stack.enter_async_context(create_mcp_http_client(headers=conn.get("headers")))
+            read, write, _ = await stack.enter_async_context(streamable_http_client(conn["url"], http_client=http))
+            return read, write
+        raise McpError(f"MCP server {self.key!r}: unknown transport {kind!r}")
+
+    async def close(self) -> None:
+        self._closing.set()
+        task = self._task
+        if task is None:
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(task), 10)
+        except asyncio.TimeoutError:
+            task.cancel()
+        except Exception:  # the owner logged its own end
+            pass
+
+
+class _RunServers:
+    """The servers of one top-level run (kept in `RunResources.values`)."""
+
+    def __init__(self, manager: McpManager) -> None:
+        self.manager = manager
+        self.servers: dict[str, _Server] = {}
+
+    def get(self, key: str) -> _Server:
+        if key not in self.servers:
+            self.servers[key] = self.manager.server(key)
+        return self.servers[key]
+
+    async def aclose(self) -> None:
+        servers, self.servers = list(self.servers.values()), {}
+        await asyncio.gather(*(s.close() for s in servers), return_exceptions=True)
+
+
+class _Use:
+    """`async with manager.use(key) as server`: the run's shared server, or a private one closed on exit (outside a run).
+    A run's sessions are its runtime's: their slot in `RunResources.values` names the manager."""
+
+    def __init__(self, manager: McpManager, key: str) -> None:
+        self.manager = manager
+        self.key = key
+        self.private: _Server | None = None
+
+    async def __aenter__(self) -> _Server:
+        res = context.resources()
+        if res is None:
+            self.private = server = self.manager.server(self.key)
+        else:
+            slot = (_RUN_KEY, id(self.manager))
+            run = res.values.get(slot)
+            if run is None:
+                run = res.values[slot] = _RunServers(self.manager)
+                res.on_close(run.aclose)
+            server = run.get(self.key)
+        try:
+            await server.ensure()
+        except BaseException:
+            await self.__aexit__()
+            raise
+        return server
+
+    async def __aexit__(self, *exc: object) -> None:
+        if self.private is not None:
+            await self.private.close()
+
+
+def _text_of(blocks: Any) -> str:
+    """Text blocks joined by newlines; other blocks (image, audio, links, blobs) as short placeholders."""
+    parts: list[str] = []
+    for block in blocks or []:
+        kind = getattr(block, "type", "")
+        if kind == "text":
+            parts.append(block.text)
+        elif kind == "resource":
+            res = block.resource
+            parts.append(getattr(res, "text", None) or f"[{getattr(res, 'mimeType', None) or 'file'}: {res.uri}]")
+        elif kind == "resource_link":
+            parts.append(f"[resource {block.uri}]")
+        else:
+            parts.append(f"[{kind} {getattr(block, 'mimeType', '')}]".replace(" ]", "]"))
+    return "\n".join(parts)
+
+
+def _result_text(result: Any) -> str:
+    """A tool result as the model sees it. An `isError` result is returned as text too: the adapters surfaced it to
+    the model as a failed tool output instead of failing the run; an error with no content gets a placeholder."""
+    text = _text_of(result.content)
+    if getattr(result, "isError", False) and not text:
+        return "MCP tool returned an error with empty content."
+    return text
+
+
+async def _call(manager: McpManager, server: str, tool: str, arguments: dict[str, Any]) -> str:
+    async with manager.use(server) as srv:
+        return _result_text(await srv.session.call_tool(tool, arguments))
+
+
+def _spec(manager: McpManager, server: str, tool: Any) -> ToolSpec:
+    async def run(args: dict[str, Any]) -> str:
+        return await _call(manager, server, tool.name, args)
+
+    annotations = tool.annotations.model_dump() if getattr(tool, "annotations", None) is not None else {}
+    return ToolSpec(
+        name=tool.name,
+        description=tool.description or "",
+        parameters=dict(tool.inputSchema or {"type": "object", "properties": {}}),
+        run=run,
+        metadata={**annotations, "mbse_server": server},
+    )
+
+
+async def load_mcp_tools(server_names: list[str]) -> list[ToolSpec]:
+    """The agent's MCP tools as ToolSpecs (tagged `metadata["mbse_server"]`). Unless MBSE_LLM=claude|live no server is
+    started: the servers' modelled tools are stubs (`offline.ScriptedTool`), none for a server without any."""
+    rt = context.runtime()
+    manager = rt.mcp
+    if not manager.tools_live:
+        return [
+            offline.ScriptedTool(tool, rt.offline.server_tool(name, tool)[1], {"mbse_server": name})
+            for name in server_names
+            for tool in rt.offline.server_tools(name)
+        ]
+    specs: list[ToolSpec] = []
+    for name in server_names:
+        async with manager.use(name) as srv:
+            if srv.tools is None:  # cached per run
+                srv.tools = list((await srv.session.list_tools()).tools)
+            specs.extend(_spec(manager, name, tool) for tool in srv.tools)
+    return specs
+
+
+async def mcp_read_resource(server: str, uri: str) -> str:
+    """Read Resource step: reads a resource from an MCP server (a stub unless MBSE_MCP=live). Never cached."""
+    rt = context.runtime()
+    manager = rt.mcp
+    if not manager.live:  # the resource's dry-run answer, else the stub (identical to the IDE's dry run)
+        return rt.offline.answer(rt.offline.server_resource(server, uri), offline.stub_read(uri), text=True)
+    async with manager.use(server) as srv:
+        result = await srv.session.read_resource(uri)
+    return "\n".join(getattr(c, "text", None) or "" for c in result.contents)
+
+
+async def mcp_call_tool(server: str, tool: str, arguments: dict[str, Any]) -> str:
+    """Call Tool step: calls an MCP tool directly, no LLM (a stub unless MBSE_MCP=live)."""
+    rt = context.runtime()
+    manager = rt.mcp
+    if not manager.live:  # the tool's dry-run answer, else the stub (identical to the IDE's dry run)
+        return rt.offline.answer(rt.offline.server_tool(server, tool)[1], offline.stub_call(tool), text=True)
+    return await _call(manager, server, tool, arguments)
+
+
+async def mcp_get_prompt(server: str, name: str, arguments: dict[str, str]) -> str:
+    """Fetches a prompt (a stub unless MBSE_MCP=live). All-user messages come back as their text joined by blank
+    lines, any other mix as "role: text" paragraphs."""
+    rt = context.runtime()
+    manager = rt.mcp
+    if not manager.live:  # the prompt's dry-run answer, else the stub (identical to the IDE's dry run)
+        return rt.offline.answer(rt.offline.server_prompt(server, name), offline.stub_prompt(name, arguments), text=True)
+    async with manager.use(server) as srv:
+        result = await srv.session.get_prompt(name, arguments)
+    messages = [(str(m.role), getattr(m.content, "text", None) or "") for m in result.messages]
+    if all(role == "user" for role, _ in messages):
+        return "\n\n".join(text for _, text in messages)
+    return "\n\n".join(f"{role}: {text}" for role, text in messages)
+
+
+def _join_text(contents: Any) -> str:
+    return "\n".join(getattr(c, "text", None) or "" for c in contents)
+
+
+async def watch_resource(clock: Clock, name: str, read: Any, events: asyncio.Queue, poll_seconds: float = 1.0) -> None:
+    """Resource trigger without a server push: polls `read()` (sync or async) and queues its new contents whenever
+    they change. Runs until cancelled."""
+
+    async def current() -> str:
+        value = read()
+        return str(await value if inspect.isawaitable(value) else value)
+
+    last = await current()
+    print(f"[resource] watching {name}", file=sys.stderr)
+    while True:
+        await asyncio.sleep(max(clock.scaled(poll_seconds), 0.05))
+        now = await current()
+        if now != last:
+            last = now
+            events.put_nowait(now)
+
+
+async def subscribe_resource(
+    rt: Runtime, server: str, uri: str, read: Any, events: asyncio.Queue, poll_seconds: float = 1.0
+) -> None:
+    """Resource trigger on an MCP server: subscribes to `uri` (resources/subscribe) and, on every
+    notifications/resources/updated for it, re-reads the resource and queues its text on `events`. Offline
+    (MBSE_MCP != live), or when the server does not support subscriptions, it polls `read` instead.
+
+    Long-lived: the runner runs it as a task across runs and cancels it to stop. It owns a private session (not in
+    any run's resources) whose owner task is closed in `finally`, cancellation included."""
+    if not rt.mcp.live:
+        await watch_resource(rt.clock, uri, read, events, poll_seconds)
+        return
+    from mcp.types import ResourceUpdatedNotification
+    from pydantic import AnyUrl  # safe: live MCP only, where `mcp` (which requires pydantic) is installed
+
+    updated = asyncio.Event()
+
+    async def on_message(message: Any) -> None:
+        notification = getattr(message, "root", None)
+        if isinstance(notification, ResourceUpdatedNotification) and str(notification.params.uri) == uri:
+            updated.set()
+
+    srv = rt.mcp.server(server, on_message)
+    try:
+        session = await srv.ensure()
+        try:
+            await session.subscribe_resource(AnyUrl(uri))
+        except Exception as error:  # noqa: BLE001 - any refusal means: poll
+            print(f"[resource] {uri}: {server} does not support subscriptions ({error}); polling", file=sys.stderr)
+            fallback = True
+        else:
+            fallback = False
+            print(f"[resource] subscribed to {uri} on {server}", file=sys.stderr)
+        if fallback:
+            await srv.close()
+            await watch_resource(rt.clock, uri, read, events, poll_seconds)
+            return
+        while True:
+            await updated.wait()
+            updated.clear()
+            result = await session.read_resource(AnyUrl(uri))
+            events.put_nowait(_join_text(result.contents))
+    finally:
+        await asyncio.shield(srv.close())
+
+
+# --- the package's own servers -------------------------------------------------------------------------------------
+
+
+def server_environment() -> dict[str, str]:
+    """The environment of a server script of the package: it imports `mbse_runtime.fastmcp`, so it must find the very
+    runtime that started it (a client's stdio environment is minimal and carries no PYTHONPATH)."""
+    source = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return {"PYTHONPATH": os.pathsep.join(p for p in (source, os.environ.get("PYTHONPATH")) if p)}
+
+
+def _listening(host: str, port: int) -> bool:
+    try:
+        socket.create_connection((host, port), timeout=0.5).close()
+        return True
+    except OSError:
+        return False
+
+
+async def start_local_servers(rt: Runtime, scripts: Mapping[str, str], start_timeout: float = 30.0) -> None:
+    """With MBSE_MCP=live, starts the package's custom SSE servers (`{key: script path}`) that are not running yet
+    and waits until they listen on the URL of their connection (mbse.toml's override included). A server that is
+    already listening (started by hand) is left alone; the ones started here end with the process."""
+    if not rt.config.mcp_live:
+        return
+    import atexit
+
+    for key, script in scripts.items():
+        url = urlparse(rt.mcp.connection(key)["url"])
+        host, port = url.hostname or "127.0.0.1", url.port or 80
+        if _listening(host, port):
+            continue
+        process = subprocess.Popen(
+            [sys.executable, script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, **server_environment()}
+        )
+        atexit.register(process.terminate)
+        deadline = time.monotonic() + start_timeout
+        while not _listening(host, port):
+            if process.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError(f"MCP server {script} did not start listening on {url.netloc}")
+            await asyncio.sleep(0.1)
+        print(f"[mcp] started {script} at {url.geturl()}", file=sys.stderr)

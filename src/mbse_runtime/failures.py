@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Failures: the category a handler sees, which clause catches what, the error dict, and retry waits.
+
+The dry run has the same rules: the category names are part of the model
+(clauses name them), so they cannot change here alone. A failure is tagged where it is first raised (`mbse_type`,
+`mbse_step` on the exception object), so it keeps its category and step when it leaves a called activity. Only
+`Exception`s are failures: BaseExceptions (BudgetExceeded, asyncio.CancelledError, KeyboardInterrupt) pass through
+every retry and clause untouched.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from mbse_runtime.clock import Clock
+
+CATEGORIES: tuple[str, ...] = ("any", "timeout", "tool", "llm", "python", "recursion-limit", "requirement-violated", "routing")
+
+MAX_RETRY_WAIT = 128.0  # real seconds: the longest wait between two tries
+
+
+def _names(error: BaseException) -> set[str]:
+    return {cls.__name__ for cls in type(error).__mro__}
+
+
+def category(error: BaseException, kind: str) -> str:
+    """The exception type a handler sees: a recursion limit, a violated requirement or a timeout, else the category
+    the exception's class names (`mbse_category`, e.g. McpError's `tool`), else the step's own kind - unless the
+    failure was tagged where it was first raised."""
+    tagged = getattr(error, "mbse_type", None)
+    if tagged:
+        return tagged
+    names = _names(error)
+    if "RecursionLimitError" in names:
+        return "recursion-limit"
+    if "RequirementViolation" in names:
+        return "requirement-violated"
+    if isinstance(error, TimeoutError) or any("Timeout" in name for name in names):
+        return "timeout"
+    own = getattr(type(error), "mbse_category", None)
+    if own in CATEGORIES and own != "any":
+        return own
+    return kind
+
+
+def catches(error: BaseException, kind: str, types: tuple[str, ...] | list[str]) -> bool:
+    """Whether a clause (or retry) for these types takes the failure: "any", its category, or one of its classes by
+    name (`ValueError`, `builtins.ValueError`; a dotted name also matches its last part)."""
+    found = category(error, kind)
+    mro = type(error).__mro__
+    classes = {cls.__name__ for cls in mro} | {f"{cls.__module__}.{cls.__qualname__}" for cls in mro}
+    return any(
+        t in ("any", found) or (t not in CATEGORIES and (t in classes or t.rsplit(".", 1)[-1] in classes))
+        for t in types
+    )
+
+
+def tag(error: BaseException, kind: str, step: str) -> None:
+    """Marks a failure with its category and step. The first tag wins, so the step that raised it stays named on the
+    way out of every call around it (an untaggable one stays as it is)."""
+    if getattr(error, "mbse_type", None) is None:
+        try:
+            error.mbse_type = category(error, kind)  # type: ignore[attr-defined]
+            error.mbse_step = step  # type: ignore[attr-defined]
+        except AttributeError:
+            pass
+
+
+def error_info(error: BaseException, kind: str, step: str, attempts: int = 1) -> dict[str, Any]:
+    """What a handler finds in its error key: the type, the message, the step that raised it and how often the
+    catching step was tried; a failure of a <<code>> step's code adds that code, its inputs and the traceback."""
+    info: dict[str, Any] = {
+        "type": category(error, kind),
+        "message": str(error),
+        "step": getattr(error, "mbse_step", step),
+        "attempts": max(attempts, 1),
+    }
+    if getattr(error, "mbse_code", None) is not None:
+        info["code"] = error.mbse_code  # type: ignore[attr-defined]
+        info["inputs"] = getattr(error, "mbse_inputs", {})
+        info["traceback"] = getattr(error, "mbse_traceback", "")
+    return info
+
+
+def retry_wait(interval: float, backoff: float, failed: int) -> float:
+    """The model seconds to wait after failed try `failed` (1-based): interval x backoff^(failed - 1)."""
+    return max(0.0, interval) * (max(1.0, backoff) ** max(0, failed - 1))
+
+
+async def wait_before_retry(clock: Clock, interval: float, backoff: float, failed: int) -> None:
+    """Waits before the next try, scaled by the runtime's time scale and capped at 128 real seconds (the longest wait
+    between two tries)."""
+    seconds = retry_wait(interval, backoff, failed)
+    if clock.scaled(seconds) > MAX_RETRY_WAIT:
+        await asyncio.sleep(MAX_RETRY_WAIT)
+        return
+    await clock.sleep(seconds, own=True)  # the step is running: Step need not allow this jump

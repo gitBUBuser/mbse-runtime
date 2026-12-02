@@ -1,0 +1,1 @@
+Write a detailed paragraph for the ledger about the booking of {{amount}}, with the context and the totals.

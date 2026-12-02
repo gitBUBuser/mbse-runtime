@@ -1,0 +1,4 @@
+# The IR golden and the IR schema are byte-exact: they are compared with what a producer writes, with LF line ends.
+tests/fixtures/ir/** text eol=lf
+src/mbse_runtime/ir/schema.json text eol=lf
+*.png binary

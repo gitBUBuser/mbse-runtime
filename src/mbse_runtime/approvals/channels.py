@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The built-in channels besides the console: "ide" (the `waiting` event; answers come back through the runner's control
+channel) and "webhook" (POSTs the request to `approvals.webhook.url`, with an answer link to the runtime's own server);
+and which channels a request goes to."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import TYPE_CHECKING, Any, Sequence
+
+from mbse_runtime.approvals.request import ApprovalRequest, iso
+
+if TYPE_CHECKING:
+    from mbse_runtime.runtime import Runtime
+
+log = logging.getLogger("mbse_runtime.approvals")
+
+
+class IdeChannel:
+    name = "ide"
+
+    def __init__(self, rt: Runtime) -> None:
+        self._rt = rt
+
+    async def send(self, request: ApprovalRequest) -> bool:
+        events = self._rt.events
+        if not events.live:
+            return False
+        events.emit(
+            "waiting",
+            run_path=request.key[0],
+            node=request.node,
+            question=request.question,
+            request=request.id,
+            options=list(request.options),
+            expires=request.expires_at,
+            calls=list(request.calls),
+        )
+        return True
+
+    async def settled(self, request: ApprovalRequest, outcome: dict[str, Any]) -> None:
+        self._rt.events.emit(
+            "approval_settled",
+            run_path=request.key[0],
+            request=request.id,
+            node=request.node,
+            state=outcome.get("state"),
+            answer=outcome.get("answer"),
+            by=outcome.get("by", ""),
+            channel=outcome.get("channel", ""),
+            **({"then": outcome["then"]} if "then" in outcome else {}),
+            **({"default": outcome["default"]} if "default" in outcome else {}),
+        )
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:  # the body carries a token: never follow
+        return None
+
+
+def post_json(url: str, body: bytes, headers: dict[str, str]) -> int:
+    if not url.lower().startswith(("http://", "https://")):
+        raise ValueError("only http(s) URLs are allowed")
+    opener = urllib.request.build_opener(_NoRedirect)
+    http_request = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json", **headers})
+    try:
+        with opener.open(http_request, timeout=10) as response:
+            return int(response.status)
+    except urllib.error.HTTPError as error:
+        return int(error.code)
+
+
+def host_of(url: str) -> str:
+    """What may be logged of a webhook URL: its host. The path and query often are the secret."""
+    try:
+        return urllib.parse.urlsplit(url).hostname or "<no host>"
+    except ValueError:
+        return "<invalid URL>"
+
+
+class WebhookChannel:
+    name = "webhook"
+
+    def __init__(self, rt: Runtime) -> None:
+        self._rt = rt
+
+    def _url(self) -> str | None:
+        url = self._rt.settings.setting("approvals.webhook.url", env="MBSE_APPROVAL_WEBHOOK_URL")
+        return str(url) if url else None
+
+    async def _deliver(self, url: str, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, default=str).encode()
+        headers: dict[str, str] = {}
+        secret_env = self._rt.settings.setting("approvals.webhook.secret_env")
+        if secret_env:
+            secret = self._rt.config.env(str(secret_env), "") or ""
+            if secret:
+                headers["X-Mbse-Signature"] = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+            else:
+                log.warning("approvals.webhook.secret_env names %s, which is not set: the POST is not signed", secret_env)
+        try:
+            status = await asyncio.to_thread(post_json, url, body, headers)
+            if status >= 400:
+                log.warning("approval webhook at %s answered HTTP %s", host_of(url), status)
+        except Exception as error:  # delivery failures never fail the run
+            log.warning("approval webhook at %s failed: %s", host_of(url), type(error).__name__)  # the error text can quote the URL
+
+    async def send(self, request: ApprovalRequest) -> bool:
+        url = self._url()
+        if url is None:
+            log.warning("approval channel webhook: approvals.webhook.url is not set")
+            return False
+        server = self._rt.webhooks
+        await server.ensure_serving()  # the answer link points at our own server
+        base = self._rt.settings.setting("approvals.webhook.answer_base", env="MBSE_APPROVAL_WEBHOOK_ANSWER_BASE") or server.base_url()
+        payload = {
+            "event": "requested",
+            "id": request.id,
+            "token": request.token,
+            "answer_url": f"{str(base).rstrip('/')}/approvals/{request.id}",
+            "question": request.question,
+            "options": list(request.options),
+            "default": request.default,
+            "expires_at": iso(request.expires_at),
+            "node": request.node,
+            "name": request.name,
+            "key": list(request.key),
+        }
+        await self._deliver(url, payload)
+        return True
+
+    async def settled(self, request: ApprovalRequest, outcome: dict[str, Any]) -> None:
+        url = self._url()
+        if url is None:
+            return
+        payload = {
+            "event": "settled",
+            "id": request.id,
+            "key": list(request.key),
+            "node": request.node,
+            "name": request.name,
+            "outcome": {k: outcome.get(k) for k in ("state", "answer", "by", "channel")},
+        }
+        await self._deliver(url, payload)
+
+
+def channel_names(rt: Runtime, explicit: Sequence[str] | None) -> list[str]:
+    """The channels a request goes to: the ask's own, else setting `approvals.channels`, else ["ide"] in live runs and
+    ["console"] otherwise."""
+    names: Any = list(explicit) if explicit else None
+    if not names:
+        names = rt.settings.setting("approvals.channels", env="MBSE_APPROVAL_CHANNELS")
+    if isinstance(names, str):
+        names = [part.strip() for part in names.split(",")]
+    if not names:
+        names = ["ide"] if rt.events.live else ["console"]
+    result: list[str] = []
+    for name in names:
+        name = str(name).strip()
+        if name and name not in result:
+            result.append(name)
+    return result

@@ -1,0 +1,31 @@
+{
+  "answers": {
+    "node_0fba4cb08dea": [
+      "Booked {{amount}}."
+    ],
+    "node_115c66499f2a": [
+      "!error: ValueError: could not convert string to float: '€1,299.50'",
+      "1299.5"
+    ],
+    "node_388437aab22f": [
+      "return float(raw.replace(\"€\", \"\").replace(\",\", \"\"))"
+    ]
+  },
+  "agents": {
+    "Critique Summary": "node_0fba4cb08dea",
+    "Fix Parse amount": "node_388437aab22f"
+  },
+  "steps": {
+    "node_115c66499f2a": {
+      "outputs": [
+        [
+          "amount",
+          0,
+          false
+        ]
+      ]
+    }
+  },
+  "capabilities": {},
+  "servers": {}
+}

@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: pytest (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    env:
+      # offline: no model calls, no MCP servers, no secrets
+      MBSE_LLM: ""
+      MBSE_MCP: ""
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[llm,mcp,test]" pydantic
+      - name: Test
+        run: python -m pytest -o faulthandler_timeout=120  # a hung test prints its stack instead of waiting for the job limit
+      - name: The README example, as the README runs it
+        working-directory: examples/self_healing_import
+        shell: bash
+        run: |
+          python -m mbse_runtime self_healing_import --events events.jsonl > state.json
+          python ../trace.py events.jsonl
+          python -c "import json; s = json.load(open('state.json', encoding='utf-8')); assert s['total'] == 1299.5, s"
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install ruff
+      - run: ruff check .
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install build
+      - run: python -m build
+      - name: The wheel carries the schemas, the protocol and the license files
+        shell: python
+        run: |
+          import glob, zipfile
+          (wheel,) = glob.glob("dist/*.whl")
+          names = set(zipfile.ZipFile(wheel).namelist())
+          dist_info = next(n.split("/")[0] for n in names if n.split("/")[0].endswith(".dist-info"))
+          required = [
+              "mbse_runtime/ir/schema.json",
+              "mbse_runtime/protocol/events.schema.json",
+              "mbse_runtime/protocol/PROTOCOL.md",
+              f"{dist_info}/licenses/LICENSE",
+              f"{dist_info}/licenses/NOTICE",
+          ]
+          missing = [n for n in required if n not in names]
+          assert not missing, f"{wheel} lacks {missing}"
+          print(wheel, "carries", ", ".join(required))

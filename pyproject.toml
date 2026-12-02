@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=77"]  # PEP 639: license expression and license-files
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mbse-runtime"
+dynamic = ["version"]
+description = "Runs activity models described as data: token flow, approvals, LLM and MCP calls"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Alexander Jansson" }]
+keywords = ["activity", "workflow", "agents", "llm", "mcp", "sysml", "mbse", "runtime"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+]
+dependencies = [
+    "jsonschema>=4.18",
+    "tomli>=2; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+llm = ["litellm"]
+mcp = ["mcp==1.30.0"]
+test = ["pytest"]
+
+# TODO: [project.urls] (Homepage, Source, Issues) once the repository has a public URL.
+
+[tool.setuptools.dynamic]
+version = { attr = "mbse_runtime._version.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mbse_runtime = ["protocol/*.md", "protocol/*.json", "ir/*.json"]  # the IDE channel's PROTOCOL.md and events.schema.json; the IR schema
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]  # contracts/ lies beside src/ and is not part of the wheel
+addopts = "-q"
+markers = [
+    "unchecked_events: the test emits made-up events to test the bus itself; they are not checked against events.schema.json",
+]
+
+[tool.ruff]
+line-length = 140
+target-version = "py310"
+
+[tool.ruff.lint]
+# the quality target: unused imports and variables, undefined names, line length, syntax errors
+select = ["E", "F", "W"]

@@ -1,0 +1,2 @@
+You match uncommitted changes to the milestone they belong to in TODO.md.
+From the changed files, the diff summary and TODO.md, name the milestone the changes are for, the items of that milestone the changes complete, and the items of it that are still open.

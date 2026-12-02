@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The key table: one declaration per state key of an activity (its shared keys plus its locals and parameters).
+
+A value reaches a key in two ways, and an append key treats them differently: a node's write (`apply_write`) is a
+list of new items, a trigger's payload (`apply_payload`) is one item.
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+from typing import Any, Iterable, Mapping
+
+REDUCERS = ("last", "append", "merge")
+
+
+@dataclass(frozen=True)
+class Key:
+    """One state key.
+
+    reducer: "last" (the last write wins; two writes in parallel branches raise ParallelWriteError), "append" (a node
+    writes a list of new items, concatenated), "merge" (a node writes a dict merged in).
+    window: an append key keeps only its newest `window` items (0 = all).
+    per_run: reset to its default when a run starts, from the second run of a runner on.
+    shared: a shared key (the project's data store) rather than a local variable or parameter of the activity.
+    """
+
+    name: str
+    default: Any = None
+    reducer: str = "last"
+    window: int = 0
+    per_run: bool = False
+    shared: bool = True
+
+
+def table(keys: Iterable[Key]) -> dict[str, Key]:
+    """Keys by name (a later declaration of a name replaces an earlier one)."""
+    return {key.name: key for key in keys}
+
+
+def initial(keys: Mapping[str, Key]) -> dict[str, Any]:
+    """Every key at a deep copy of its default, so no two runs share a mutable default."""
+    return {name: copy.deepcopy(key.default) for name, key in keys.items()}
+
+
+def apply_write(key: Key | None, current: Any, value: Any) -> Any:
+    """A node's write to a key, through the key's reducer (an unknown key: the value replaces)."""
+    if key is None or key.reducer == "last":
+        return value
+    if key.reducer == "append":
+        items = list(current or []) + list(value or [])
+        return items[-key.window:] if key.window > 0 else items
+    if key.reducer == "merge":
+        return {**(current or {}), **(value or {})}
+    raise ValueError(f"unknown reducer {key.reducer!r} of key {key.name!r}")
+
+
+def apply_payload(key: Key | None, current: Any, value: Any) -> Any:
+    """A trigger's payload written to a key when a run starts: an append key gets it as one item, a merge key
+    merges a dict, any other key takes it."""
+    if key is not None and key.reducer == "append":
+        items = [*(current or []), value]
+        return items[-key.window:] if key.window > 0 else items
+    if key is not None and key.reducer == "merge" and isinstance(value, dict):
+        return {**(current or {}), **value}
+    return value

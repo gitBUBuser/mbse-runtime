@@ -1,0 +1,64 @@
+{
+  "answers": {
+    "node_000000000003": [
+      "{\"changed_files\": [\" M TODO.md\", \" M docs/ux-rules.md\"], \"diff_summary\": \" TODO.md | 12 ++++---\\n docs/ux-rules.md | 4 ++--\\n 2 files changed\", \"repo_root\": \".\"}"
+    ],
+    "node_000000000004": [
+      "## Next: Milestone Two - Data Store redesign\\n- [x] Design note\\n- [ ] Paper prototype"
+    ],
+    "node_000000000005": [
+      "{\"milestone\": \"Milestone Two: Data Store redesign\", \"done_items\": [\"Design note\", \"Paper prototype\"], \"open_items\": []}"
+    ],
+    "node_000000000009": [
+      "Milestone Two: Data Store redesign - design note and paper prototype"
+    ],
+    "node_00000000000b": [
+      "0123abc"
+    ]
+  },
+  "agents": {
+    "Commit writer": "node_000000000009",
+    "Milestone matcher": "node_000000000005"
+  },
+  "steps": {
+    "node_000000000003": {
+      "outputs": [
+        [
+          "changed_files",
+          [],
+          false
+        ],
+        [
+          "diff_summary",
+          "",
+          null
+        ],
+        [
+          "repo_root",
+          "",
+          null
+        ]
+      ]
+    },
+    "node_000000000004": {
+      "outputs": [
+        [
+          "todo_content",
+          "",
+          true
+        ]
+      ]
+    },
+    "node_00000000000b": {
+      "outputs": [
+        [
+          "commit_sha",
+          "",
+          true
+        ]
+      ]
+    }
+  },
+  "capabilities": {},
+  "servers": {}
+}

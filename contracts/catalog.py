@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Every contract case, in group order."""
+
+from __future__ import annotations
+
+from contracts.case import Case
+
+
+def all_cases() -> list[Case]:
+    from contracts import calls, debug, failures, flow, limits, regions, routes, state
+
+    found = [case for group in (flow, state, routes, failures, regions, debug, limits, calls) for case in group.cases.cases]
+    ids = [case.id for case in found]
+    assert len(ids) == len(set(ids)), "two cases have one id"
+    return found

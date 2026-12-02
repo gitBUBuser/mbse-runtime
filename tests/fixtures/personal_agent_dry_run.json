@@ -1,0 +1,1356 @@
+{
+  "format": "scenarios[].inputs: the start values of the Agent Loop's state (message, session). answers: by step title, the dry-run answers of that step's agent / tool / resource: the n-th use of the step (counted over the whole run, nested runs included; every attempt of a retried step is one use) gets entry n, the last entry repeats; an object = the pins of an agent, a string = a plain answer, \"!error: <type>: <message>\" = that use fails. 'Load session' answers for the Transcript resource, 'Run the approved command' for the exec tool, 'Persist the turn' for append_transcript. approval: the auto-answer of every Exec approval step. expected.steps: the titles of the top-level steps in the order they ran (a called activity is one step); expected.state: the final state of the run. A string {\"$repeat\": \"x\", \"times\": n} stands for the character x repeated n times (answers and state).",
+  "scenarios": [
+    {
+      "name": "plain reply",
+      "inputs": {
+        "message": "What's on tomorrow?",
+        "session": "agent:main:main"
+      },
+      "answers": {
+        "SOUL.md": [
+          "Persona: warm, brief, honest. Boundaries: never act for the owner without being asked; never share private notes in a group chat."
+        ],
+        "IDENTITY.md": [
+          "Name: Claw. Vibe: calm and practical."
+        ],
+        "AGENTS.md": [
+          "Operating instructions: keep notes in memory/, read a skill's SKILL.md before using it, split big jobs into sub-agents, reply NO_REPLY when there is nothing to say."
+        ],
+        "USER.md": [
+          "The owner is Sam (Europe/Stockholm), prefers short answers, works in the evenings."
+        ],
+        "MEMORY.md": [
+          "Sam is planning a trip to Gothenburg next week; the release notes are due on Friday."
+        ],
+        "Skills index": [
+          "<available_skills> - weather: forecasts (skills/weather/SKILL.md) - trains: SJ timetables (skills/trains/SKILL.md) </available_skills>"
+        ],
+        "Load session": [
+          "user: what's on tomorrow? | assistant: Dentist at 09:00."
+        ],
+        "Persist the turn": [
+          "appended a turn to agent:main:main"
+        ],
+        "Runtime context": [
+          {
+            "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp"
+          }
+        ],
+        "Main agent": [
+          {
+            "reply": "Dentist at 09:00.",
+            "spawn": [],
+            "elevated": ""
+          }
+        ]
+      },
+      "approval": "allow-once",
+      "expected": {
+        "status": "finished",
+        "steps": [
+          "Load session",
+          "Context near the limit?",
+          "Runtime context",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Persist the turn",
+          "Return the reply"
+        ],
+        "state": {
+          "inbound": {},
+          "channel": "whatsapp",
+          "sender": "",
+          "chat": "direct",
+          "chat_id": "",
+          "mentioned": false,
+          "text": "",
+          "allow_from": [
+            "+46700000001"
+          ],
+          "session_key": "",
+          "answer": "",
+          "delivery": "",
+          "pairing": "",
+          "error": {},
+          "history": "user: what's on tomorrow? | assistant: Dentist at 09:00.",
+          "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp",
+          "reply": "Dentist at 09:00.",
+          "spawn": [],
+          "elevated": "",
+          "approval": "",
+          "announcements": "",
+          "subtask": "",
+          "part": "",
+          "rounds": 1,
+          "compaction": "",
+          "persisted": "appended a turn to agent:main:main",
+          "message": "What's on tomorrow?",
+          "session": "agent:main:main",
+          "result": "Dentist at 09:00.",
+          "depth": 0
+        }
+      }
+    },
+    {
+      "name": "elevated command approved",
+      "inputs": {
+        "message": "Update my tools",
+        "session": "agent:main:main"
+      },
+      "answers": {
+        "SOUL.md": [
+          "Persona: warm, brief, honest. Boundaries: never act for the owner without being asked; never share private notes in a group chat."
+        ],
+        "IDENTITY.md": [
+          "Name: Claw. Vibe: calm and practical."
+        ],
+        "AGENTS.md": [
+          "Operating instructions: keep notes in memory/, read a skill's SKILL.md before using it, split big jobs into sub-agents, reply NO_REPLY when there is nothing to say."
+        ],
+        "USER.md": [
+          "The owner is Sam (Europe/Stockholm), prefers short answers, works in the evenings."
+        ],
+        "MEMORY.md": [
+          "Sam is planning a trip to Gothenburg next week; the release notes are due on Friday."
+        ],
+        "Skills index": [
+          "<available_skills> - weather: forecasts (skills/weather/SKILL.md) - trains: SJ timetables (skills/trains/SKILL.md) </available_skills>"
+        ],
+        "Run the approved command": [
+          "exit code 0",
+          "Already up to date."
+        ],
+        "Load session": [
+          "user: what's on tomorrow? | assistant: Dentist at 09:00."
+        ],
+        "Persist the turn": [
+          "appended a turn to agent:main:main"
+        ],
+        "Runtime context": [
+          {
+            "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp"
+          }
+        ],
+        "Main agent": [
+          {
+            "reply": "",
+            "spawn": [],
+            "elevated": "brew upgrade"
+          },
+          {
+            "reply": "Upgraded.",
+            "spawn": [],
+            "elevated": ""
+          }
+        ]
+      },
+      "approval": "allow-once",
+      "expected": {
+        "status": "finished",
+        "steps": [
+          "Load session",
+          "Context near the limit?",
+          "Runtime context",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Exec approval",
+          "Allowed?",
+          "Run the approved command",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Persist the turn",
+          "Return the reply"
+        ],
+        "state": {
+          "inbound": {},
+          "channel": "whatsapp",
+          "sender": "",
+          "chat": "direct",
+          "chat_id": "",
+          "mentioned": false,
+          "text": "",
+          "allow_from": [
+            "+46700000001"
+          ],
+          "session_key": "",
+          "answer": "",
+          "delivery": "",
+          "pairing": "",
+          "error": {},
+          "history": "user: what's on tomorrow? | assistant: Dentist at 09:00.",
+          "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp",
+          "reply": "Upgraded.",
+          "spawn": [],
+          "elevated": "",
+          "approval": "allow-once",
+          "announcements": "exit code 0",
+          "subtask": "",
+          "part": "",
+          "rounds": 2,
+          "compaction": "",
+          "persisted": "appended a turn to agent:main:main",
+          "message": "Update my tools",
+          "session": "agent:main:main",
+          "result": "Upgraded.",
+          "depth": 0
+        }
+      }
+    },
+    {
+      "name": "elevated command denied",
+      "inputs": {
+        "message": "Update my tools",
+        "session": "agent:main:main"
+      },
+      "answers": {
+        "SOUL.md": [
+          "Persona: warm, brief, honest. Boundaries: never act for the owner without being asked; never share private notes in a group chat."
+        ],
+        "IDENTITY.md": [
+          "Name: Claw. Vibe: calm and practical."
+        ],
+        "AGENTS.md": [
+          "Operating instructions: keep notes in memory/, read a skill's SKILL.md before using it, split big jobs into sub-agents, reply NO_REPLY when there is nothing to say."
+        ],
+        "USER.md": [
+          "The owner is Sam (Europe/Stockholm), prefers short answers, works in the evenings."
+        ],
+        "MEMORY.md": [
+          "Sam is planning a trip to Gothenburg next week; the release notes are due on Friday."
+        ],
+        "Skills index": [
+          "<available_skills> - weather: forecasts (skills/weather/SKILL.md) - trains: SJ timetables (skills/trains/SKILL.md) </available_skills>"
+        ],
+        "Load session": [
+          "user: what's on tomorrow? | assistant: Dentist at 09:00."
+        ],
+        "Persist the turn": [
+          "appended a turn to agent:main:main"
+        ],
+        "Runtime context": [
+          {
+            "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp"
+          }
+        ],
+        "Main agent": [
+          {
+            "reply": "",
+            "spawn": [],
+            "elevated": "brew upgrade"
+          },
+          {
+            "reply": "Understood, I will leave it.",
+            "spawn": [],
+            "elevated": ""
+          }
+        ]
+      },
+      "approval": "deny",
+      "expected": {
+        "status": "finished",
+        "steps": [
+          "Load session",
+          "Context near the limit?",
+          "Runtime context",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Exec approval",
+          "Allowed?",
+          "Denied",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Persist the turn",
+          "Return the reply"
+        ],
+        "state": {
+          "inbound": {},
+          "channel": "whatsapp",
+          "sender": "",
+          "chat": "direct",
+          "chat_id": "",
+          "mentioned": false,
+          "text": "",
+          "allow_from": [
+            "+46700000001"
+          ],
+          "session_key": "",
+          "answer": "",
+          "delivery": "",
+          "pairing": "",
+          "error": {},
+          "history": "user: what's on tomorrow? | assistant: Dentist at 09:00.",
+          "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp",
+          "reply": "Understood, I will leave it.",
+          "spawn": [],
+          "elevated": "",
+          "approval": "deny",
+          "announcements": "The owner denied: brew upgrade",
+          "subtask": "",
+          "part": "",
+          "rounds": 2,
+          "compaction": "",
+          "persisted": "appended a turn to agent:main:main",
+          "message": "Update my tools",
+          "session": "agent:main:main",
+          "result": "Understood, I will leave it.",
+          "depth": 0
+        }
+      }
+    },
+    {
+      "name": "spawn three sub-tasks",
+      "inputs": {
+        "message": "Prepare the trip",
+        "session": "agent:main:main"
+      },
+      "answers": {
+        "SOUL.md": [
+          "Persona: warm, brief, honest. Boundaries: never act for the owner without being asked; never share private notes in a group chat."
+        ],
+        "IDENTITY.md": [
+          "Name: Claw. Vibe: calm and practical."
+        ],
+        "AGENTS.md": [
+          "Operating instructions: keep notes in memory/, read a skill's SKILL.md before using it, split big jobs into sub-agents, reply NO_REPLY when there is nothing to say."
+        ],
+        "USER.md": [
+          "The owner is Sam (Europe/Stockholm), prefers short answers, works in the evenings."
+        ],
+        "MEMORY.md": [
+          "Sam is planning a trip to Gothenburg next week; the release notes are due on Friday."
+        ],
+        "Skills index": [
+          "<available_skills> - weather: forecasts (skills/weather/SKILL.md) - trains: SJ timetables (skills/trains/SKILL.md) </available_skills>"
+        ],
+        "Load session": [
+          "user: what's on tomorrow? | assistant: Dentist at 09:00."
+        ],
+        "Persist the turn": [
+          "appended a turn to agent:main:main"
+        ],
+        "Runtime context": [
+          {
+            "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp"
+          }
+        ],
+        "Main agent": [
+          {
+            "reply": "",
+            "spawn": [
+              "Find trains",
+              "Find hotels",
+              "Check the weather"
+            ],
+            "elevated": ""
+          },
+          {
+            "reply": "Trains, hotels and weather are ready.",
+            "spawn": [],
+            "elevated": ""
+          }
+        ],
+        "Sub-agent": [
+          {
+            "reply": "Done: the sub-task is finished.",
+            "spawn": [],
+            "elevated": ""
+          }
+        ]
+      },
+      "approval": "allow-once",
+      "expected": {
+        "status": "finished",
+        "steps": [
+          "Load session",
+          "Context near the limit?",
+          "Runtime context",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "sessions_spawn",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Persist the turn",
+          "Return the reply"
+        ],
+        "state": {
+          "inbound": {},
+          "channel": "whatsapp",
+          "sender": "",
+          "chat": "direct",
+          "chat_id": "",
+          "mentioned": false,
+          "text": "",
+          "allow_from": [
+            "+46700000001"
+          ],
+          "session_key": "",
+          "answer": "",
+          "delivery": "",
+          "pairing": "",
+          "error": {},
+          "history": "user: what's on tomorrow? | assistant: Dentist at 09:00.",
+          "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp",
+          "reply": "Trains, hotels and weather are ready.",
+          "spawn": [],
+          "elevated": "",
+          "approval": "",
+          "announcements": "[sessions_spawn] Role: Announce\nGoal: Pass on what the sub-agents announced\n\nEach sub-task runs in a sub-agent session one level deeper; collect what each announced, one line each.\n\nTeam results:\n- Sub-agent session: Done: the sub-task is finished.\n- Sub-agent session: Done: the sub-task is finished.\n- Sub-agent ses... (+37 chars)",
+          "subtask": "",
+          "part": "",
+          "rounds": 2,
+          "compaction": "",
+          "persisted": "appended a turn to agent:main:main",
+          "message": "Prepare the trip",
+          "session": "agent:main:main",
+          "result": "Trains, hotels and weather are ready.",
+          "depth": 0
+        }
+      }
+    },
+    {
+      "name": "sub-agents stop at exec approval",
+      "inputs": {
+        "message": "Update everything",
+        "session": "agent:main:main"
+      },
+      "answers": {
+        "SOUL.md": [
+          "Persona: warm, brief, honest. Boundaries: never act for the owner without being asked; never share private notes in a group chat."
+        ],
+        "IDENTITY.md": [
+          "Name: Claw. Vibe: calm and practical."
+        ],
+        "AGENTS.md": [
+          "Operating instructions: keep notes in memory/, read a skill's SKILL.md before using it, split big jobs into sub-agents, reply NO_REPLY when there is nothing to say."
+        ],
+        "USER.md": [
+          "The owner is Sam (Europe/Stockholm), prefers short answers, works in the evenings."
+        ],
+        "MEMORY.md": [
+          "Sam is planning a trip to Gothenburg next week; the release notes are due on Friday."
+        ],
+        "Skills index": [
+          "<available_skills> - weather: forecasts (skills/weather/SKILL.md) - trains: SJ timetables (skills/trains/SKILL.md) </available_skills>"
+        ],
+        "Run the approved command": [
+          "exit code 0",
+          "Already up to date."
+        ],
+        "Load session": [
+          "user: what's on tomorrow? | assistant: Dentist at 09:00."
+        ],
+        "Persist the turn": [
+          "appended a turn to agent:main:main"
+        ],
+        "Runtime context": [
+          {
+            "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp"
+          }
+        ],
+        "Main agent": [
+          {
+            "reply": "",
+            "spawn": [
+              "Upgrade the tools",
+              "Upgrade the editors"
+            ],
+            "elevated": ""
+          },
+          {
+            "reply": "Both are upgraded.",
+            "spawn": [],
+            "elevated": ""
+          }
+        ],
+        "Sub-agent": [
+          {
+            "reply": "Waiting for the owner.",
+            "spawn": [],
+            "elevated": "brew upgrade"
+          }
+        ]
+      },
+      "approval": "allow-once",
+      "expected": {
+        "status": "finished",
+        "steps": [
+          "Load session",
+          "Context near the limit?",
+          "Runtime context",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "sessions_spawn",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Persist the turn",
+          "Return the reply"
+        ],
+        "state": {
+          "inbound": {},
+          "channel": "whatsapp",
+          "sender": "",
+          "chat": "direct",
+          "chat_id": "",
+          "mentioned": false,
+          "text": "",
+          "allow_from": [
+            "+46700000001"
+          ],
+          "session_key": "",
+          "answer": "",
+          "delivery": "",
+          "pairing": "",
+          "error": {},
+          "history": "user: what's on tomorrow? | assistant: Dentist at 09:00.",
+          "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp",
+          "reply": "Both are upgraded.",
+          "spawn": [],
+          "elevated": "",
+          "approval": "",
+          "announcements": "[sessions_spawn] Role: Announce\nGoal: Pass on what the sub-agents announced\n\nEach sub-task runs in a sub-agent session one level deeper; collect what each announced, one line each.\n\nTeam results:\n- Sub-agent session: Waiting for the owner.\n- Sub-agent session: Waiting for the owner.",
+          "subtask": "",
+          "part": "",
+          "rounds": 2,
+          "compaction": "",
+          "persisted": "appended a turn to agent:main:main",
+          "message": "Update everything",
+          "session": "agent:main:main",
+          "result": "Both are upgraded.",
+          "depth": 0
+        }
+      }
+    },
+    {
+      "name": "sub-agent spawns again",
+      "inputs": {
+        "message": "Research the move",
+        "session": "agent:main:main"
+      },
+      "answers": {
+        "SOUL.md": [
+          "Persona: warm, brief, honest. Boundaries: never act for the owner without being asked; never share private notes in a group chat."
+        ],
+        "IDENTITY.md": [
+          "Name: Claw. Vibe: calm and practical."
+        ],
+        "AGENTS.md": [
+          "Operating instructions: keep notes in memory/, read a skill's SKILL.md before using it, split big jobs into sub-agents, reply NO_REPLY when there is nothing to say."
+        ],
+        "USER.md": [
+          "The owner is Sam (Europe/Stockholm), prefers short answers, works in the evenings."
+        ],
+        "MEMORY.md": [
+          "Sam is planning a trip to Gothenburg next week; the release notes are due on Friday."
+        ],
+        "Skills index": [
+          "<available_skills> - weather: forecasts (skills/weather/SKILL.md) - trains: SJ timetables (skills/trains/SKILL.md) </available_skills>"
+        ],
+        "Load session": [
+          "user: what's on tomorrow? | assistant: Dentist at 09:00."
+        ],
+        "Persist the turn": [
+          "appended a turn to agent:main:main"
+        ],
+        "Runtime context": [
+          {
+            "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp"
+          }
+        ],
+        "Main agent": [
+          {
+            "reply": "",
+            "spawn": [
+              "Research the move"
+            ],
+            "elevated": ""
+          },
+          {
+            "reply": "The research is done.",
+            "spawn": [],
+            "elevated": ""
+          }
+        ],
+        "Sub-agent": [
+          {
+            "reply": "",
+            "spawn": [
+              "Look up the details"
+            ],
+            "elevated": ""
+          },
+          {
+            "reply": "Details found.",
+            "spawn": [],
+            "elevated": ""
+          },
+          {
+            "reply": "Research summarised.",
+            "spawn": [],
+            "elevated": ""
+          }
+        ]
+      },
+      "approval": "allow-once",
+      "expected": {
+        "status": "finished",
+        "steps": [
+          "Load session",
+          "Context near the limit?",
+          "Runtime context",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "sessions_spawn",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Persist the turn",
+          "Return the reply"
+        ],
+        "state": {
+          "inbound": {},
+          "channel": "whatsapp",
+          "sender": "",
+          "chat": "direct",
+          "chat_id": "",
+          "mentioned": false,
+          "text": "",
+          "allow_from": [
+            "+46700000001"
+          ],
+          "session_key": "",
+          "answer": "",
+          "delivery": "",
+          "pairing": "",
+          "error": {},
+          "history": "user: what's on tomorrow? | assistant: Dentist at 09:00.",
+          "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp",
+          "reply": "The research is done.",
+          "spawn": [],
+          "elevated": "",
+          "approval": "",
+          "announcements": "[sessions_spawn] Role: Announce\nGoal: Pass on what the sub-agents announced\n\nEach sub-task runs in a sub-agent session one level deeper; collect what each announced, one line each.\n\nTeam results:\n- Sub-agent session: Research summarised.",
+          "subtask": "",
+          "part": "",
+          "rounds": 2,
+          "compaction": "",
+          "persisted": "appended a turn to agent:main:main",
+          "message": "Research the move",
+          "session": "agent:main:main",
+          "result": "The research is done.",
+          "depth": 0
+        }
+      }
+    },
+    {
+      "name": "model failover",
+      "inputs": {
+        "message": "Anything new?",
+        "session": "agent:main:main"
+      },
+      "answers": {
+        "SOUL.md": [
+          "Persona: warm, brief, honest. Boundaries: never act for the owner without being asked; never share private notes in a group chat."
+        ],
+        "IDENTITY.md": [
+          "Name: Claw. Vibe: calm and practical."
+        ],
+        "AGENTS.md": [
+          "Operating instructions: keep notes in memory/, read a skill's SKILL.md before using it, split big jobs into sub-agents, reply NO_REPLY when there is nothing to say."
+        ],
+        "USER.md": [
+          "The owner is Sam (Europe/Stockholm), prefers short answers, works in the evenings."
+        ],
+        "MEMORY.md": [
+          "Sam is planning a trip to Gothenburg next week; the release notes are due on Friday."
+        ],
+        "Skills index": [
+          "<available_skills> - weather: forecasts (skills/weather/SKILL.md) - trains: SJ timetables (skills/trains/SKILL.md) </available_skills>"
+        ],
+        "Load session": [
+          "user: what's on tomorrow? | assistant: Dentist at 09:00."
+        ],
+        "Persist the turn": [
+          "appended a turn to agent:main:main"
+        ],
+        "Runtime context": [
+          {
+            "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp"
+          }
+        ],
+        "Main agent": [
+          "!error: llm: 529 overloaded_error"
+        ],
+        "Fallback model": [
+          {
+            "reply": "Nothing new (answered by the fallback model).",
+            "spawn": [],
+            "elevated": ""
+          }
+        ]
+      },
+      "approval": "allow-once",
+      "expected": {
+        "status": "finished",
+        "steps": [
+          "Load session",
+          "Context near the limit?",
+          "Runtime context",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "Fallback model",
+          "What next?",
+          "Persist the turn",
+          "Return the reply"
+        ],
+        "state": {
+          "inbound": {},
+          "channel": "whatsapp",
+          "sender": "",
+          "chat": "direct",
+          "chat_id": "",
+          "mentioned": false,
+          "text": "",
+          "allow_from": [
+            "+46700000001"
+          ],
+          "session_key": "",
+          "answer": "",
+          "delivery": "",
+          "pairing": "",
+          "error": {
+            "type": "llm",
+            "message": "529 overloaded_error",
+            "step": "Main agent",
+            "attempts": 3
+          },
+          "history": "user: what's on tomorrow? | assistant: Dentist at 09:00.",
+          "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp",
+          "reply": "Nothing new (answered by the fallback model).",
+          "spawn": [],
+          "elevated": "",
+          "approval": "",
+          "announcements": "",
+          "subtask": "",
+          "part": "",
+          "rounds": 1,
+          "compaction": "",
+          "persisted": "appended a turn to agent:main:main",
+          "message": "Anything new?",
+          "session": "agent:main:main",
+          "result": "Nothing new (answered by the fallback model).",
+          "depth": 0
+        }
+      }
+    },
+    {
+      "name": "compaction succeeds",
+      "inputs": {
+        "message": "Summarise our week",
+        "session": "agent:main:main"
+      },
+      "answers": {
+        "SOUL.md": [
+          "Persona: warm, brief, honest. Boundaries: never act for the owner without being asked; never share private notes in a group chat."
+        ],
+        "IDENTITY.md": [
+          "Name: Claw. Vibe: calm and practical."
+        ],
+        "AGENTS.md": [
+          "Operating instructions: keep notes in memory/, read a skill's SKILL.md before using it, split big jobs into sub-agents, reply NO_REPLY when there is nothing to say."
+        ],
+        "USER.md": [
+          "The owner is Sam (Europe/Stockholm), prefers short answers, works in the evenings."
+        ],
+        "MEMORY.md": [
+          "Sam is planning a trip to Gothenburg next week; the release notes are due on Friday."
+        ],
+        "Skills index": [
+          "<available_skills> - weather: forecasts (skills/weather/SKILL.md) - trains: SJ timetables (skills/trains/SKILL.md) </available_skills>"
+        ],
+        "Load session": [
+          {
+            "$repeat": "x",
+            "times": 60001
+          }
+        ],
+        "Persist the turn": [
+          "appended a turn to agent:main:main"
+        ],
+        "Memory flush": [
+          "NO_REPLY"
+        ],
+        "Compact the history": [
+          "Summary: the older turns are condensed."
+        ],
+        "Runtime context": [
+          {
+            "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp"
+          }
+        ],
+        "Main agent": [
+          {
+            "reply": "Summarised.",
+            "spawn": [],
+            "elevated": ""
+          }
+        ]
+      },
+      "approval": "allow-once",
+      "expected": {
+        "status": "finished",
+        "steps": [
+          "Load session",
+          "Context near the limit?",
+          "Memory flush",
+          "Compact the history",
+          "Runtime context",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Persist the turn",
+          "Return the reply"
+        ],
+        "state": {
+          "inbound": {},
+          "channel": "whatsapp",
+          "sender": "",
+          "chat": "direct",
+          "chat_id": "",
+          "mentioned": false,
+          "text": "",
+          "allow_from": [
+            "+46700000001"
+          ],
+          "session_key": "",
+          "answer": "",
+          "delivery": "",
+          "pairing": "",
+          "error": {},
+          "history": "Summary: the older turns are condensed.",
+          "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp",
+          "reply": "Summarised.",
+          "spawn": [],
+          "elevated": "",
+          "approval": "",
+          "announcements": "",
+          "subtask": "",
+          "part": "",
+          "rounds": 1,
+          "compaction": "NO_REPLY",
+          "persisted": "appended a turn to agent:main:main",
+          "message": "Summarise our week",
+          "session": "agent:main:main",
+          "result": "Summarised.",
+          "depth": 0
+        }
+      }
+    },
+    {
+      "name": "compaction fails",
+      "inputs": {
+        "message": "Summarise our week",
+        "session": "agent:main:main"
+      },
+      "answers": {
+        "SOUL.md": [
+          "Persona: warm, brief, honest. Boundaries: never act for the owner without being asked; never share private notes in a group chat."
+        ],
+        "IDENTITY.md": [
+          "Name: Claw. Vibe: calm and practical."
+        ],
+        "AGENTS.md": [
+          "Operating instructions: keep notes in memory/, read a skill's SKILL.md before using it, split big jobs into sub-agents, reply NO_REPLY when there is nothing to say."
+        ],
+        "USER.md": [
+          "The owner is Sam (Europe/Stockholm), prefers short answers, works in the evenings."
+        ],
+        "MEMORY.md": [
+          "Sam is planning a trip to Gothenburg next week; the release notes are due on Friday."
+        ],
+        "Skills index": [
+          "<available_skills> - weather: forecasts (skills/weather/SKILL.md) - trains: SJ timetables (skills/trains/SKILL.md) </available_skills>"
+        ],
+        "Load session": [
+          {
+            "$repeat": "x",
+            "times": 60001
+          }
+        ],
+        "Persist the turn": [
+          "appended a turn to agent:main:main"
+        ],
+        "Memory flush": [
+          "!error: llm: context_length_exceeded"
+        ],
+        "Runtime context": [
+          {
+            "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp"
+          }
+        ],
+        "Main agent": [
+          {
+            "reply": "Summarised without compaction.",
+            "spawn": [],
+            "elevated": ""
+          }
+        ]
+      },
+      "approval": "allow-once",
+      "expected": {
+        "status": "finished",
+        "steps": [
+          "Load session",
+          "Context near the limit?",
+          "Memory flush",
+          "Keep the history",
+          "Runtime context",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Persist the turn",
+          "Return the reply"
+        ],
+        "state": {
+          "inbound": {},
+          "channel": "whatsapp",
+          "sender": "",
+          "chat": "direct",
+          "chat_id": "",
+          "mentioned": false,
+          "text": "",
+          "allow_from": [
+            "+46700000001"
+          ],
+          "session_key": "",
+          "answer": "",
+          "delivery": "",
+          "pairing": "",
+          "error": {
+            "type": "llm",
+            "message": "context_length_exceeded",
+            "step": "Memory flush",
+            "attempts": 1
+          },
+          "history": {
+            "$repeat": "x",
+            "times": 60001
+          },
+          "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp",
+          "reply": "Summarised without compaction.",
+          "spawn": [],
+          "elevated": "",
+          "approval": "",
+          "announcements": "",
+          "subtask": "",
+          "part": "",
+          "rounds": 1,
+          "compaction": "skipped: context_length_exceeded",
+          "persisted": "appended a turn to agent:main:main",
+          "message": "Summarise our week",
+          "session": "agent:main:main",
+          "result": "Summarised without compaction.",
+          "depth": 0
+        }
+      }
+    },
+    {
+      "name": "approved command fails",
+      "inputs": {
+        "message": "Update my tools",
+        "session": "agent:main:main"
+      },
+      "answers": {
+        "SOUL.md": [
+          "Persona: warm, brief, honest. Boundaries: never act for the owner without being asked; never share private notes in a group chat."
+        ],
+        "IDENTITY.md": [
+          "Name: Claw. Vibe: calm and practical."
+        ],
+        "AGENTS.md": [
+          "Operating instructions: keep notes in memory/, read a skill's SKILL.md before using it, split big jobs into sub-agents, reply NO_REPLY when there is nothing to say."
+        ],
+        "USER.md": [
+          "The owner is Sam (Europe/Stockholm), prefers short answers, works in the evenings."
+        ],
+        "MEMORY.md": [
+          "Sam is planning a trip to Gothenburg next week; the release notes are due on Friday."
+        ],
+        "Skills index": [
+          "<available_skills> - weather: forecasts (skills/weather/SKILL.md) - trains: SJ timetables (skills/trains/SKILL.md) </available_skills>"
+        ],
+        "Run the approved command": [
+          "!error: tool: exec crashed"
+        ],
+        "Load session": [
+          "user: what's on tomorrow? | assistant: Dentist at 09:00."
+        ],
+        "Persist the turn": [
+          "appended a turn to agent:main:main"
+        ],
+        "Runtime context": [
+          {
+            "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp"
+          }
+        ],
+        "Main agent": [
+          {
+            "reply": "",
+            "spawn": [],
+            "elevated": "brew upgrade"
+          },
+          {
+            "reply": "The upgrade failed.",
+            "spawn": [],
+            "elevated": ""
+          }
+        ]
+      },
+      "approval": "allow-once",
+      "expected": {
+        "status": "finished",
+        "steps": [
+          "Load session",
+          "Context near the limit?",
+          "Runtime context",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Exec approval",
+          "Allowed?",
+          "Run the approved command",
+          "Command failed",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Persist the turn",
+          "Return the reply"
+        ],
+        "state": {
+          "inbound": {},
+          "channel": "whatsapp",
+          "sender": "",
+          "chat": "direct",
+          "chat_id": "",
+          "mentioned": false,
+          "text": "",
+          "allow_from": [
+            "+46700000001"
+          ],
+          "session_key": "",
+          "answer": "",
+          "delivery": "",
+          "pairing": "",
+          "error": {
+            "type": "tool",
+            "message": "exec crashed",
+            "step": "Run the approved command",
+            "attempts": 1
+          },
+          "history": "user: what's on tomorrow? | assistant: Dentist at 09:00.",
+          "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp",
+          "reply": "The upgrade failed.",
+          "spawn": [],
+          "elevated": "",
+          "approval": "allow-once",
+          "announcements": "brew upgrade failed: exec crashed",
+          "subtask": "",
+          "part": "",
+          "rounds": 2,
+          "compaction": "",
+          "persisted": "appended a turn to agent:main:main",
+          "message": "Update my tools",
+          "session": "agent:main:main",
+          "result": "The upgrade failed.",
+          "depth": 0
+        }
+      }
+    },
+    {
+      "name": "sub-agent fails",
+      "inputs": {
+        "message": "Do the research",
+        "session": "agent:main:main"
+      },
+      "answers": {
+        "SOUL.md": [
+          "Persona: warm, brief, honest. Boundaries: never act for the owner without being asked; never share private notes in a group chat."
+        ],
+        "IDENTITY.md": [
+          "Name: Claw. Vibe: calm and practical."
+        ],
+        "AGENTS.md": [
+          "Operating instructions: keep notes in memory/, read a skill's SKILL.md before using it, split big jobs into sub-agents, reply NO_REPLY when there is nothing to say."
+        ],
+        "USER.md": [
+          "The owner is Sam (Europe/Stockholm), prefers short answers, works in the evenings."
+        ],
+        "MEMORY.md": [
+          "Sam is planning a trip to Gothenburg next week; the release notes are due on Friday."
+        ],
+        "Skills index": [
+          "<available_skills> - weather: forecasts (skills/weather/SKILL.md) - trains: SJ timetables (skills/trains/SKILL.md) </available_skills>"
+        ],
+        "Load session": [
+          "user: what's on tomorrow? | assistant: Dentist at 09:00."
+        ],
+        "Persist the turn": [
+          "appended a turn to agent:main:main"
+        ],
+        "Runtime context": [
+          {
+            "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp"
+          }
+        ],
+        "Main agent": [
+          {
+            "reply": "",
+            "spawn": [
+              "Research"
+            ],
+            "elevated": ""
+          },
+          {
+            "reply": "The sub-agent failed.",
+            "spawn": [],
+            "elevated": ""
+          }
+        ],
+        "Sub-agent": [
+          "!error: llm: 500 internal_server_error"
+        ]
+      },
+      "approval": "allow-once",
+      "expected": {
+        "status": "finished",
+        "steps": [
+          "Load session",
+          "Context near the limit?",
+          "Runtime context",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "sessions_spawn",
+          "A sub-agent failed",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Persist the turn",
+          "Return the reply"
+        ],
+        "state": {
+          "inbound": {},
+          "channel": "whatsapp",
+          "sender": "",
+          "chat": "direct",
+          "chat_id": "",
+          "mentioned": false,
+          "text": "",
+          "allow_from": [
+            "+46700000001"
+          ],
+          "session_key": "",
+          "answer": "",
+          "delivery": "",
+          "pairing": "",
+          "error": {
+            "type": "llm",
+            "message": "500 internal_server_error",
+            "step": "Sub-agent",
+            "attempts": 1
+          },
+          "history": "user: what's on tomorrow? | assistant: Dentist at 09:00.",
+          "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp",
+          "reply": "The sub-agent failed.",
+          "spawn": [],
+          "elevated": "",
+          "approval": "",
+          "announcements": "Sub-agent Sub-agent failed: 500 internal_server_error",
+          "subtask": "",
+          "part": "",
+          "rounds": 2,
+          "compaction": "",
+          "persisted": "appended a turn to agent:main:main",
+          "message": "Do the research",
+          "session": "agent:main:main",
+          "result": "The sub-agent failed.",
+          "depth": 0
+        }
+      }
+    },
+    {
+      "name": "approvals until the round cap",
+      "inputs": {
+        "message": "Keep asking",
+        "session": "agent:main:main"
+      },
+      "answers": {
+        "SOUL.md": [
+          "Persona: warm, brief, honest. Boundaries: never act for the owner without being asked; never share private notes in a group chat."
+        ],
+        "IDENTITY.md": [
+          "Name: Claw. Vibe: calm and practical."
+        ],
+        "AGENTS.md": [
+          "Operating instructions: keep notes in memory/, read a skill's SKILL.md before using it, split big jobs into sub-agents, reply NO_REPLY when there is nothing to say."
+        ],
+        "USER.md": [
+          "The owner is Sam (Europe/Stockholm), prefers short answers, works in the evenings."
+        ],
+        "MEMORY.md": [
+          "Sam is planning a trip to Gothenburg next week; the release notes are due on Friday."
+        ],
+        "Skills index": [
+          "<available_skills> - weather: forecasts (skills/weather/SKILL.md) - trains: SJ timetables (skills/trains/SKILL.md) </available_skills>"
+        ],
+        "Run the approved command": [
+          "exit code 0",
+          "Already up to date."
+        ],
+        "Load session": [
+          "user: what's on tomorrow? | assistant: Dentist at 09:00."
+        ],
+        "Persist the turn": [
+          "appended a turn to agent:main:main"
+        ],
+        "Runtime context": [
+          {
+            "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp"
+          }
+        ],
+        "Main agent": [
+          {
+            "reply": "Waiting for the owner.",
+            "spawn": [],
+            "elevated": "brew upgrade"
+          }
+        ]
+      },
+      "approval": "allow-once",
+      "expected": {
+        "status": "finished",
+        "steps": [
+          "Load session",
+          "Context near the limit?",
+          "Runtime context",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Exec approval",
+          "Allowed?",
+          "Run the approved command",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Exec approval",
+          "Allowed?",
+          "Run the approved command",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Exec approval",
+          "Allowed?",
+          "Run the approved command",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Exec approval",
+          "Allowed?",
+          "Run the approved command",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Exec approval",
+          "Allowed?",
+          "Run the approved command",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Exec approval",
+          "Allowed?",
+          "Run the approved command",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Exec approval",
+          "Allowed?",
+          "Run the approved command",
+          "Count the turn",
+          "Main or sub-agent session?",
+          "Main agent",
+          "What next?",
+          "Persist the turn",
+          "Return the reply"
+        ],
+        "state": {
+          "inbound": {},
+          "channel": "whatsapp",
+          "sender": "",
+          "chat": "direct",
+          "chat_id": "",
+          "mentioned": false,
+          "text": "",
+          "allow_from": [
+            "+46700000001"
+          ],
+          "session_key": "",
+          "answer": "",
+          "delivery": "",
+          "pairing": "",
+          "error": {},
+          "history": "user: what's on tomorrow? | assistant: Dentist at 09:00.",
+          "runtime": "Runtime: Wednesday 2026-11-18 19:30 CET · channel whatsapp",
+          "reply": "Waiting for the owner.",
+          "spawn": [],
+          "elevated": "brew upgrade",
+          "approval": "allow-once",
+          "announcements": "Already up to date.",
+          "subtask": "",
+          "part": "",
+          "rounds": 8,
+          "compaction": "",
+          "persisted": "appended a turn to agent:main:main",
+          "message": "Keep asking",
+          "session": "agent:main:main",
+          "result": "Waiting for the owner.",
+          "depth": 0
+        }
+      }
+    }
+  ]
+}

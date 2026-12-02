@@ -1,0 +1,313 @@
+# How mbse_runtime works
+
+## The 30-Second Overview
+
+A model editor (the IDE) exports a model as a Python package, and `mbse_runtime` runs it. The package holds the model as data,
+`model.json` (`ir/schema.json` is its contract). `ir/load.py` validates it and compiles it into a `Manifest`: each
+activity (an `Activity` holding `Node`s, edges, routes and a key table), with each step's function built by the handler
+of its kind (`handlers/`), how each one starts (a run at startup, the triggers), the model's LLM tables, the MCP servers
+and the hooks file. One `Runtime` owns everything the program's runs share. It runs one activity run per trigger firing and
+keeps each activity's state in memory between runs. At the end it prints the final states as JSON on stdout. Along
+the way it writes human-readable lines to stderr. Its events go to the IDE over the IDE channel (a loopback
+socket, `ide.py`) in a live run, and to a file with `--events PATH`. The protocol and the event schema are
+`protocol/PROTOCOL.md` and `protocol/events.schema.json` inside the package.
+
+The runtime owns its semantics (the token flow, `contracts/`). The IDE's dry run is this runtime offline
+(`offline.py`, `warm.py`, `debug.py`, the virtual clock in `clock.py`, user code scripted by `ir/code.py`): there is no
+second engine to agree with.
+
+## Execution Flow (Start to Finish)
+
+```
+python -m <pkg> [activity]
+  __main__ --> cli.main("<pkg>")          ir.load.load: model.json -> validate -> handlers -> Manifest
+  |                                        command line -> RuntimeConfig; Runtime(config)
+  |            cli.run                     logs.setup, preload LiteLLM (live, with agents), asyncio.run
+  |
+  Runtime.run_program(manifest)           activate (context.CURRENT); one root task inside ide.attached
+  |   (the IDE channel: connect, hello; the events file); program.run:
+  |   prepare: llm.configure(LLM tables), mcp.configure, hooks.load_file
+  |   one ActivityRunner per activity, triggers wired, webhook server task, supervise(runner, [jobs])
+  |
+  trigger fires:  every / after (timer)   on_event <- queue <- POST /path | send_signal | IDE "fire"
+  |
+  ActivityRunner.run(payload)     lock, MBSE_MAX_RUNS, per-run keys, payload -> runner.state
+  |
+  scheduler.run_activity -> _Run.go       the token loop (_Run._loop: wait for the first step task to finish)
+  |   a token reaches a step --> _task(token, node) --> pipeline.run_step(LAYERS)
+  |       step limit, debug gate, hooks, retry, work: fn(deep copy of the token's state) -> update
+  |       commit (a record of the writes), route(token state) -> targets
+  |       failure: retry -> Catch clause -> handler target | raise out of the run
+  |       (inside fn: call / run_team / approvals.ask / call_llm* / mcp_*)
+  |   control nodes (fork, join, merge, finals) are passed by the scheduler itself
+  |   until no step runs and no token can move
+  |
+  final state -> runner.state, run_finished event, next firing ...
+  |
+  every runner done (MBSE_MAX_RUNS) -> cli.run prints the JSON states -> exit code
+```
+
+**1. Startup.** The package's `__main__.py` hands the package name to `cli.main`, which calls `ir.load.load`: it reads
+`model.json`, checks it against `ir/schema.json` (`IrError` lists every problem; exit 1), builds each step through
+`handlers.HANDLERS[kind]` and returns the `Manifest`. With `--code scripted` (the dry run) user code is never imported.
+Importing the package runs nothing. `cli.parse` turns the command line into a `RuntimeConfig`: the activity, `--model`,
+`--max-llm-calls`, `--config`, a snapshot of the environment, the package's folder (its mbse.toml) and the webhook port
+8765. Nothing is written back to `os.environ`. `cli.run` sets up logging, imports LiteLLM before the event loop starts
+if this is a live run with agents (see Gotchas), and calls `asyncio.run(rt.run_program(manifest))`. `run_program` makes
+the runtime current (`context.CURRENT`, which every task started inside inherits) and runs `program.run`, which first
+hands the runtime the model's LLM tables (`rt.llm.configure`), the MCP servers (`rt.mcp.configure`, merging in
+`mbse.toml`'s `[mcp.servers.<key>]`) and the hooks file (`rt.hooks.load_file`, a module of this runtime's own).
+
+**2. Wiring the triggers** (`program.run`). One `ActivityRunner(rt, ...)` per activity. For each selected activity
+(`RuntimeConfig.selected_activity`) it builds the jobs: its start run (`ActivityPlan.start`), `every` / `after` for a
+time trigger, and `on_event` on a queue for an event trigger: a webhook path registered with `rt.webhooks`, a signal
+from `rt.signals`, a file watcher, or a resource subscription or poll. With any webhook path registered it serves
+`rt.webhooks` as a task, and it `supervise`s each activity's jobs. With the IDE attached (`--ide`) it also fills
+`rt.fire` (node id -> what ⚡ Fire does). The IDE's commands arrive on the channel's reader task, on the loop, and
+`ide.command` runs each one (`fire`, `answer`, `resume`, `stop`). An activity that is only called by other
+activities gets a runner but no jobs. A plain program (`Manifest.plain`: one activity, no triggers or waits) is one
+unannounced run.
+
+**3. A firing becomes a run.** `every` runs at once and then every N seconds (scaled by `MBSE_TIME_SCALE`). `after`
+runs once. `on_event` takes items off a queue, which a webhook POST (answered 202 once queued), `send_signal` or the
+IDE's `fire` fills. `ActivityRunner.run` takes the runner's lock, so runs of one activity never overlap: events wait
+their turn, or with `skip=True` they are dropped. It refuses once `MBSE_MAX_RUNS` runs are done. From the second run
+on it resets the `per_run` keys, then writes the trigger's payload into the state through `keys.apply_payload` (an
+append key gets the payload as one item). It calls `on_run_start`, emits `run_started` and hands
+`scheduler.run_activity` a copy of the state and a run path such as `Gateway#7`. The state never leaves memory: a
+restart starts from the defaults.
+
+**4. The token loop** (`scheduler._Run`; the module docstring has the rules). A top-level run gets a `RunInfo` with fresh
+`RunResources`. Those are closed in a `finally`, failed runs included, and they hold the MCP sessions and the per-run LLM
+counters. `execute` sets the context variables `RUN` and `ACTIVITY`, which the helpers below read. A run starts one token
+per entry; a token carries its own state, its lineage (the forks it came out of) and its history (its writes):
+
+- a step runs as a task as soon as a token reaches it, through the pipeline's layers (`pipeline.py`, see below). An async function is awaited. A sync one runs in the default
+  thread pool with the context copied (`call_fn`), because a sync step must never block the loop. It gets a deep copy of
+  its token's state and returns the keys it writes; keys the activity does not have are dropped, and anything a helper
+  put in `NodeInfo.extra` is merged in;
+- the update is applied to the token, then the step's route (if it has one) runs on the token's state;
+- control nodes are passed at once: a fork copies the token onto each edge, a merge passes every token on, a join waits
+  for one token per incoming edge from one fork and continues with the replay of the branches' writes in the fork's
+  branch order, a flow final ends its token, an activity final ends the run and cancels the others;
+- two writes to a plain `last` key in parallel branches raise `ParallelWriteError` at the join or the run's end.
+
+The run ends when no step runs and no token can move (tokens left in a join's queues count as ended, with a warning).
+`max_steps` is counted per run by the pipeline's `step_limit` layer: every step that starts counts one (a router too; a
+control node and a retry never). The step that would start beyond it raises `StepLimitError`, outside every clause.
+
+**5. A step fails** (`pipeline.py` layers `retry` and `catch`, `failures.py`). An `Exception` is tagged where it is first raised: its
+category (`llm`, `tool`, `timeout`, `python`, ...) and its step go onto the exception object as `mbse_type` and
+`mbse_step`. That way it keeps both when it leaves a called activity. Then comes the `Retry`, if its `on` matches:
+the wait is `interval x backoff^(n-1)` model seconds, at most 128 real seconds. After that, the `Catch` clauses are
+tried in order. A matching clause writes the error dict to its key, continues at its `goto` and emits `error_caught`; a clause with a
+`region` also cancels every other flow in that try region (`region_cancelled`; a running sync step's writes are
+dropped). A route that fails is its own category, `routing`, which clauses may catch but a retry never repeats. If
+no clause matches, the failure cancels the other step tasks and leaves the run at once, and the caller's step (for a call) gets its own retry and clauses. `BaseException`s
+(`BudgetExceeded`, `CancelledError`) are not failures: they pass through every retry and clause.
+
+**6. Calls and teams** (`compose.py`). A `<<callActivity>>` step calls `call(CALLEE, state, args=...)`. The callee
+starts with the caller's values of its shared keys, its own locals and parameters at their defaults, then `args`. It
+runs as a nested run (`Gateway#7/agent_loop`): it shares the top-level run's resources and counts its own steps against its own
+`max_steps` (the call is one step of the caller), and its events (`run_started`, node events, `state`, `run_finished`) carry its own run path. `call` returns
+`(update, final)`, where `update` holds only what changed, with
+append keys cut down to their new items. A team step calls `run_team`, a small loop of its own with extra keys
+(`team_results`, `team_updates`, ...); each lead and worker turn counts against `Team.max_steps`. A `map` team fans out through `map_items`, with one task
+per item and worker, a run path such as `.../sessions_spawn[2]/sub_agent_session`, and an optional
+`limits.map_concurrency` semaphore. Workers have no retry or clauses of their own (a failure belongs to the team
+step), but each turn emits `node_started` / `node_finished` with `team`, under its item's run path.
+
+**7. An approval waits** (`approvals.ask`). An `<<approval>>` step, or the tool gate, awaits `ask(...)`. Setting
+`MBSE_APPROVAL` answers it at once. Otherwise `ask` creates a request with a random id, a deterministic key
+`(run path, node id, call number)` and an HMAC token, prints `[approval] <name>: <question>`, writes an audit record
+and sends the request to its channels. Offline that is the console (`input()` on a daemon thread). In a live run it is
+the IDE (a `waiting` event). The `webhook` channel POSTs the request and starts the HTTP server for the answer. Only
+the asking step's task waits on a future; its siblings and other runs keep going. The answer comes in on the loop
+thread, from the IDE's `answer` command, from `POST /approvals/<id>` with the token, or from the console. If no channel
+can answer and nothing expires, the default answers at once. A wait for a person restarts nothing: it
+is part of its step.
+
+**8. An LLM call** (`llm/agent.py` -> `llm/engine.py`). The agent handler (`handlers/agent.py`) calls `call_llm`,
+`call_llm_with_tools` or `call_llm_structured`. Those build OpenAI-shaped messages (the instructions as `system`, the
+data as JSON in the user message) and call `engine.invoke`:
+
+- `budget.starting` counts the call, or raises once a budget is used up;
+- the agent's model chain is worked out: a bound model, then `mbse.toml`, then the model's own, then the default;
+- each model attempt calls the `before_llm` hook, holds a `limits.llm_concurrency` slot and calls `client().complete`;
+- a provider failure that matches the agent's fallback triggers prints the switch line and tries the next model;
+- `budget.done` adds the usage and emits `llm_usage`.
+
+The tool loop makes at most `max_tool_rounds` model calls. Each tool call goes through the `before_tool` hook, then
+the tool gate, which may ask a person, then `ToolSpec.ainvoke`. A `@tool` function and an activity called as a tool
+check the model's arguments the same way, `toolspec.check_arguments` (`jsonschema` against the tool's `parameters`, no
+coercion); `tools.py` writes a `@tool`'s schema from its type hints itself, so pydantic is not a runtime dependency (a
+pydantic model parameter still works when the user installed it: its `model_json_schema` / `model_validate` are used
+duck-typed). A tool failure, a mismatched argument too, goes back to the model as text, unless the tool is listed in
+`failing_tools`. MCP tools use one session per server per top-level run.
+
+**9. Shutdown** (`cli.run`). A runner sets `done` after `MBSE_MAX_RUNS` runs, and `supervise` cancels its
+remaining trigger jobs (a listener would wait forever). Without `MBSE_MAX_RUNS`, a triggered program runs until it is
+stopped. When every supervised activity is done, `program.run` cancels the server and returns the states. `cli.run`
+prints them as JSON, then the `Requirements: {...}` line. Exit codes:
+
+| How it ended | Exit code |
+|---|---|
+| normally | 0 |
+| stopped: the IDE's `stop`, a lost IDE, Ctrl+C, SIGTERM, Ctrl+Break (prints `Stopped.`) | 0 |
+| process budget `MBSE_MAX_LLM_CALLS` (prints `Stopped: ...`) | 3 |
+| some run was cut by a per-run budget (results still printed) | 3 |
+| a provider key is not set, or the IDE cannot be reached (one line, no traceback) | 1 |
+| any other uncaught failure (traceback) | 1 |
+| unknown activity or a bad flag on the command line | 2 |
+
+An uncaught failure in any one run ends the whole program, every activity included, because `supervise` re-raises it.
+
+**Stopping** (`Runtime.stop`). `run_program` runs the program as one root task. The IDE's `stop`, a lost
+IDE connection and SIGINT / SIGTERM / SIGBREAK (`cli` installs the handlers; the first one restores the defaults)
+cancel it, so every `finally` runs and each run's MCP servers are closed. A cancelled run emits `run_finished` with
+error `"stopped"`, `stopped {reason}` is the last event, and `run_program` raises `Stopped`. A second signal is not
+caught: it interrupts a shutdown that hangs (a sync step still running in its thread).
+
+## Key Moving Parts
+
+- **`runtime.py`**: the container, `Runtime`: what it owns, `activate`, `run_program`, `load`, the overrides listed at the
+  first run. **`config.py`**: `RuntimeConfig`, every value from the command line, the environment and its default.
+- **`ir/`**: the IR loader. `schema.json` (the contract), `load.py` (validate, compile, `Manifest`; ids to names, routes
+  from guarded edges, triggers, LLM tables), `values.py` (ValueRef: `key`, `lit`, `expr` compiled once), `text.py`
+  (`{{key}}` placeholders), `code.py` (the user-code provider, one interface with two implementations: live imports the
+  user's `steps` / `capabilities` modules; scripted, `MBSE_CODE=scripted`, never imports them and answers from the dry run's data).
+  **`handlers/`**: one builder per node kind, `build(node, load) -> fn`, registered in `handlers/__init__.py`; a handler
+  returns only the keys it writes. **A new node kind is a schema entry, a handler and one registry line.**
+- **`program.py`**: the `Manifest`, `ActivityPlan` and the triggers (`Every`, `After`, `Webhook`, `OnSignal`,
+  `FileChanged`, `ResourceChanged`), and `run`: the wiring. **`cli.py`**: the command line.
+- **`graph.py` / `keys.py`**: the description: steps (`Node`), control nodes (`Control`: fork, join, merge, flow
+  final, activity final), every edge, routes for decisions, try regions (`Region`). `Activity.__post_init__` refuses
+  implicit forks, merges, joins and decisions; a `Key` carries its reducer (`last`, `append`, `merge`), `window`,
+  `per_run` and `shared`.
+- **`scheduler.py`**: token flow only: tokens, forks, joins (replay in branch order), merges, finals, region
+  cancellation, the end of a run. It hands every step to the pipeline.
+- **`pipeline.py`**: how one step runs, as `LAYERS` (step limit → debug gate → state event → hooks → node_finished /
+  error_caught → catch → route → commit → retry → work). **A cross-cutting feature is one more layer**:
+  checkpointing, tracing, cost caps.
+- **`context.py`**: one `Frame` record per context (the runtime, run, node, activity, map item, bound models,
+  structured usage) in one context variable; `CURRENT`, `RUN`, `NODE`, `ACTIVITY`, ... are `FrameField` views of it.
+  **A new per-run capability is one more field**. `RunResources`.
+- **`compose.py`**, **`runner.py`** (`ActivityRunner`, the triggers' jobs, `SignalBus`),
+  **`approvals/`** (`broker`, `channels`, `console`, `tokens`, `audit`) + **`webhooks.py`** (one HTTP server per
+  runtime, for webhook triggers and approval answers).
+- **`llm/`**: `config.py` the `LlmLayer` (the model's tables, the client, which model an agent runs on), `clients.py`
+  picks the client from `MBSE_LLM`: `live` = LiteLLM, `fake` = the `MBSE_FAKE_LLM` script, else the scripted client
+  (dry-run answers) or echo (`offline.py`); `agent.py` has the tool loop, `gate.py` the tool approvals, `budget.py`
+  the budgets and the concurrency limit.
+- **`mcp.py`**: the `McpManager`, sessions, and offline stubs that return the dry run's strings.
+- **`tools.py` / `toolspec.py`**: `@tool` and `ToolSpec`, the one shape of a tool the agent's tool loop calls (a `@tool`
+  function, an activity called as a tool, an MCP tool, a scripted one). `toolspec.check_arguments` checks the model's
+  arguments against the tool's JSON Schema.
+- **The dry run's parts** (it is this runtime offline): `offline.py` (the dry-run answers from `offline.json` and the
+  scripted code / LLM / MCP), `clock.py` (the virtual clock: waits jump to the next timer), `debug.py` (breakpoints and
+  stepping: the gate in the pipeline), `warm.py` (a warm process the IDE loads programs into). Protocol: `protocol/PROTOCOL.md` §7.
+- **`failures.py` / `errors.py`**: error categories, `catches` (clause and retry matching), `StepLimitError`,
+  `ParallelWriteError`.
+- **Executors** (`runtime.py`, `context.run_sync`): a runtime owns two `ThreadPoolExecutor`s, created on first use and shut
+  down (`wait=False`, queued work cancelled) when `run_program` ends or `Runtime.close()` is called, so two runtimes never share
+  threads. `step_executor` (`mbse-step`, setting `limits.step_workers` / `MBSE_STEP_WORKERS`, default `min(32, CPUs + 4)`)
+  runs the user's sync steps and sync `@tool`s; `hook_executor` (`mbse-hook`, `limits.hook_workers` / `MBSE_HOOK_WORKERS`,
+  default 4) runs sync hooks and user event sinks. User code never runs on asyncio's default executor, which stays free
+  for the runtime's own blocking helpers (file I/O, LiteLLM's import, the SDK imports).
+- **Hooks and sinks** (`hooks.py`, `events.py`): an async hook is awaited on the loop, a sync one runs on the hook executor with
+  the context copied; a failing hook is logged and the run goes on (`before_tool` / `before_llm` propagate). Sinks come
+  in two kinds. `EventBus.add_sink` is internal (the IDE writer, test recorders): called inline in `emit`, so quick. `add_user_sink`
+  is for user code (the `on_event` hook): each sink has its own lane (a queue plus one worker), so it sees the events in
+  emission order and never slows `emit`. When the program ends, `flush` waits up to 2 s for the lanes, then drops what is left
+  with a warning.
+- **`store.py`**: `StateStore` (a `Protocol`) and `MemoryStore`, the default of `rt.store` (`Runtime(config, store=...)`). It holds an
+  activity's state between runs (`ActivityRunner` seeds its first run from it and saves after the input is applied and after
+  each run) and the pending approval requests as data (`put_request` / `remove_request`; the broker keeps its futures). It is
+  the groundwork for per-session state (the `session` argument) and for durable approvals; neither exists yet.
+- **`settings.py` / `hooks.py` / `events.py`**: `Settings`, `Hooks` and `EventBus`: every area reads settings, calls
+  hooks and emits events through its runtime's.
+- **`ide.py`**: the IDE channel (`IdeConnection`: connect, hello, the commands, a lost connection stops the runtime), the
+  events file, the bounded writer (`LineWriter`) and the truncation of large values. **`protocol/`**: `PROTOCOL.md`
+  and `events.schema.json`, package data that ships in the wheel. Every event a test emits is checked against the
+  schema (`tests/conftest.py`), and `tests/test_protocol.py` keeps the source, the schema and `PROTOCOL.md` in step.
+
+## Gotchas & Sharp Edges
+
+**The contract suite is the spec.** `contracts/` holds the runtime's own semantics contract: cases whose expectations are
+written from the rules (`contracts/README.md`), not recorded from another engine. `tests/test_contracts.py`,
+`tests/test_contract_limits.py` and `tests/test_contract_properties.py` run it in the normal pytest run. A change that
+breaks a case changes the rule: say so in the commit and in `contracts/README.md`. Add a case there for every new
+flow-semantics rule.
+
+**One engine.** The dry run is the runtime itself. Tools that drive it read events (`--events PATH`, the IDE channel),
+not stderr text.
+
+**`ir/schema.json` is the API.** A producer (the IDE's IR compiler) writes `model.json` against it and may generate its
+own records from it. The hand-written golden `tests/fixtures/ir/milestone_committer` is what such a producer writes for
+one model, and the runtime's tests run it. Change the schema additively (CONTRIBUTING.md). An exported package ships
+this runtime as a wheel and asks for `mbse-runtime>=0.2,<0.3`; `model.json` carries `ir_version`, and the loader
+refuses another one.
+
+**One runtime, no module-level state**. Everything the old module globals held belongs to a `Runtime`:
+the ⚡ Fire table, the runners and the stopped runs, the approval broker with its HMAC secret (tokens die with the
+runtime), the settings and their overrides, the hooks module, the event sinks, the LLM tables, client and budget totals,
+the MCP connections, the webhook routes and server, the signal listeners, the requirement results. Two runtimes in one
+process share nothing (`tests/test_runtime.py`), and each test builds its own (`tests/conftest.py`). Infrastructure is
+handed its runtime; only the thin helpers step code calls (`call_llm*`, `ask`, `call`, `run_team`, `send_signal`,
+`mcp_*`, `verify_requirement`, `clock.sleep`) read `context.CURRENT`, which a thread or an HTTP callback would not
+inherit. A step's sync function runs in a worker thread with the context copied, so it still finds it.
+
+**Set once, read later.** A runtime's LLM client is picked from `MBSE_LLM` on its first use. `rt.llm.configure` merges
+into what earlier calls set and never replaces it. Settings are cached per file path, so editing `mbse.toml` during a
+run has no effect (a new runtime reads it again), and `rt.settings.reload` clears the recorded overrides. When a runner's first run starts, an
+offline run prints each override once as `[settings] <line>` on stderr; a live run gets them as the `overrides` event
+instead. A model bound from data (`llm.bind_model`) lives in a context variable, so it holds for the rest of that
+agent step's task only.
+
+**Events never go to stdout.** stdout carries the final JSON states, stderr everything meant for people; the IDE shows
+both in its Run Log, so a stray `print()` in a step ends up there. Events go over the IDE channel or into the events
+file. Each is encoded once and put on every wire's bounded queue (10,000 lines or 64 MiB), which a writer task drains:
+a slow IDE loses events that are not essential (a `log` event counts them), never the run's time. Internal sinks
+run inline (keep them quick); user sinks and sync hooks run on the hook executor, so a slow `on_event` or `on_node_end`
+hook never stalls the loop.
+
+**Threads and cancellation.** One event loop runs everything. Sync step functions and sync `@tool`s run in the runtime's step
+executor (`context.run_sync`); the default thread pool is left to LiteLLM's import, the webhook POSTs and the MCP SDK import. When a sibling fails,
+the scheduler (and `gather_or_cancel` for a map team's items) cancels the other tasks, but a sync step already in a thread runs to the end: its side
+effects happen, and its update is dropped. Cancelling an `ask` withdraws the request. MCP sessions are owned by a dedicated task each, because the SDK's anyio cancel scopes
+must be exited by the task that entered them. LiteLLM is imported before the loop starts and frozen out of the garbage
+collector (`gc.freeze`). Imported on the loop, it stalls everything for seconds, and its collections pause the loop
+for over 100 ms. `test_quality.py` fails if anything blocks the loop for 100 ms.
+
+**A step works on a copy.** A step gets a deep copy of its token's state (a route too), and only the keys it returns
+are written, through the reducers. A change made in place to a nested value is lost; return the keys instead. Parallel
+branches never see each other's writes before a join.
+
+**Smaller traps.**
+
+- A route that raises is a failure of category `routing` of its step: its clauses may catch it, a retry never runs the
+  step again for it.
+- Routes run directly on the loop, not in a thread, on a copy of the token's state.
+- `mbse.toml`'s `models.fallbacks` is either a list (every agent) or a table by agent title; TOML allows one form. An
+  agent whose fallback models come only from `mbse.toml` falls back on every provider failure; otherwise the model's
+  triggers decide.
+- `RunBudgetExceeded` subclasses `BudgetExceeded`, so the order of the `except` clauses in `ActivityRunner.run` and
+  `main` matters.
+- `on_node_start` and `on_node_end` hooks fire in nested runs and for team workers, and so do node events (under the
+  nested run's path). The IDE shows them but never follows them.
+
+## Where to Look First
+
+1. **The package's `model.json`**: the activities with their nodes, edges, guards, triggers and the agents' contexts.
+   `ir/load.py` shows how each field becomes a graph object. It answers most "why did it go there" questions.
+2. **`scheduler.py`, `_Run.go` / `_loop` and `_Run._task`**, then **`pipeline.py`** (`LAYERS`): the token loop, and a node's
+   step limit, retry and clause handling.
+   `--events events.ndjson` writes `node_started` / `node_finished` / `state` for every step to a file.
+3. **`program.py`, `run`; `runner.py`, `ActivityRunner.run`; `cli.py`, `run`**: why a run did or did not start, the
+   per-run reset, the budget stop, the exit code.
+4. **`approvals/broker.py`, `ask`**: a run that seems to hang is usually waiting here. Set `MBSE_APPROVAL=yes` (or another
+   answer) to answer every question at once.
+5. **`llm/engine.py`, `invoke`**, with `llm/agent.py`: model choice, fallbacks, budgets and the tool loop.
+   `MBSE_LLM=fake` with an `MBSE_FAKE_LLM` script replays agent turns offline.
+
+Set `MBSE_TIME_SCALE=0` to skip every wait, and `MBSE_LOG_LEVEL=DEBUG` to see the runtime's own logging.
