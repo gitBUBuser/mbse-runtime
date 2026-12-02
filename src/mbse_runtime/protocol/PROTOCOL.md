@@ -7,6 +7,38 @@ next to this file. Both ship inside the runtime's wheel.
 Code: `mbse_runtime/ide.py` (the runtime's end), `mbse_runtime/events.py` (the event bus). The IDE's end is the
 IDE's own; this document is all it relies on.
 
+A session at a glance (one run, stepped once, then stopped):
+
+```mermaid
+sequenceDiagram
+    participant IDE
+    participant RT as mbse_runtime (python -m pkg)
+
+    IDE->>IDE: listen on 127.0.0.1 (a free port)
+    IDE->>RT: start process with --ide 127.0.0.1:PORT, MBSE_IDE_TOKEN in the environment
+    RT->>IDE: connect
+    RT->>IDE: hello {protocol: 1, token, runtime_version, ir_version, pid, capabilities}
+    IDE-->>RT: result {protocol: 1}
+
+    RT-)IDE: event run_started {run_path: "Main#1", state}
+    RT-)IDE: event node_started / state / node_finished ...
+    RT-)IDE: event paused {node, reason: "breakpoint", held}
+    IDE->>RT: step
+    RT-->>IDE: result {node, seq}
+    RT-)IDE: event node_started ... node_finished
+    RT-)IDE: event waiting {question, request, options}
+    IDE->>RT: answer {request, answer}
+    RT-->>IDE: result {outcome: "answered"}
+    RT-)IDE: event approval_settled, ..., run_finished
+
+    IDE->>RT: stop
+    RT-->>IDE: result {}
+    RT-)IDE: event stopped {reason: "stop"}
+    RT->>RT: every finally runs, MCP servers close, exit 0
+```
+
+Requests (`->>`) get a result (`-->>`); events (`-)`) are notifications and get none.
+
 ## 1. Transport
 
 - **Who listens.** The IDE listens on `127.0.0.1:<free port>` before it starts Python, and passes `--ide 127.0.0.1:<port>`

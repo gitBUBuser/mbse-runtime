@@ -96,6 +96,27 @@ The run ends when no step runs and no token can move (tokens left in a join's qu
 `max_steps` is counted per run by the pipeline's `step_limit` layer: every step that starts counts one (a router too; a
 control node and a retry never). The step that would start beyond it raises `StepLimitError`, outside every clause.
 
+Every step goes through the same pipeline (`pipeline.LAYERS`). Each layer wraps the ones below it (`await inner()`),
+so a layer sees both the way in and the way out:
+
+```mermaid
+flowchart TB
+    token(["a token reaches a step"]) --> L1
+    L1["step_limit<br/>counts the step against max_steps"] --> L2
+    L2["debug_gate<br/>held at a breakpoint or while stepping"] --> L3
+    L3["state_event<br/>the step's state event, after it ends"] --> L4
+    L4["hooks<br/>on_node_start / on_node_end"] --> L5
+    L5["finished_events<br/>node_finished / error_caught"] --> L6
+    L6["catch<br/>exception flows: Catch clauses, try regions"] --> L7
+    L7["route<br/>decision guards on the new state"] --> L8
+    L8["commit<br/>apply the writes to the token"] --> L9
+    L9["retry<br/>Retry: wait, then run the attempt again"] --> L10
+    L10["work<br/>the handler's fn on a deep copy of the state"] --> L11
+    L11["requirements<br/>check the output; a violation fails the attempt"]
+```
+
+A cross-cutting feature (tracing, a checkpoint, a cost cap) is one more layer in that list, and every node kind gets it.
+
 **5. A step fails** (`pipeline.py` layers `retry` and `catch`, `failures.py`). An `Exception` is tagged where it is first raised: its
 category (`llm`, `tool`, `timeout`, `python`, ...) and its step go onto the exception object as `mbse_type` and
 `mbse_step`. That way it keeps both when it leaves a called activity. Then comes the `Retry`, if its `on` matches:
@@ -105,6 +126,22 @@ tried in order. A matching clause writes the error dict to its key, continues at
 dropped). A route that fails is its own category, `routing`, which clauses may catch but a retry never repeats. If
 no clause matches, the failure cancels the other step tasks and leaves the run at once, and the caller's step (for a call) gets its own retry and clauses. `BaseException`s
 (`BudgetExceeded`, `CancelledError`) are not failures: they pass through every retry and clause.
+
+```mermaid
+flowchart TD
+    fail(["a step raises an Exception"]) --> tag["tag it: mbse_type (category), mbse_step"]
+    tag --> rq{"Retry's on<br/>matches, attempts left?"}
+    rq -- yes --> wait["wait interval × backoff^(n-1)<br/>(model seconds, max 128 s real)"] --> again["run the attempt again"]
+    rq -- no --> cq{"a Catch clause<br/>matches? (in order)"}
+    cq -- yes --> write["write the error dict to its key,<br/>emit error_caught"]
+    write --> region{"clause has<br/>a region?"}
+    region -- yes --> cancel["cancel the region's other flows<br/>(region_cancelled)"] --> goto
+    region -- no --> goto["continue at the clause's goto"]
+    cq -- no --> out["cancel the run's other steps,<br/>leave the run"]
+    out --> caller{"nested run<br/>(a call)?"}
+    caller -- yes --> callerstep["the caller's step fails:<br/>its own retry and clauses"]
+    caller -- no --> runfail["run_finished with the error;<br/>the program ends (exit 1)"]
+```
 
 **6. Calls and teams** (`compose.py`). A `<<callActivity>>` step calls `call(CALLEE, state, args=...)`. The callee
 starts with the caller's values of its shared keys, its own locals and parameters at their defaults, then `args`. It
@@ -187,7 +224,7 @@ caught: it interrupts a shutdown that hangs (a sync step still running in its th
 - **`scheduler.py`**: token flow only: tokens, forks, joins (replay in branch order), merges, finals, region
   cancellation, the end of a run. It hands every step to the pipeline.
 - **`pipeline.py`**: how one step runs, as `LAYERS` (step limit → debug gate → state event → hooks → node_finished /
-  error_caught → catch → route → commit → retry → work). **A cross-cutting feature is one more layer**:
+  error_caught → catch → route → commit → retry → work → requirements). **A cross-cutting feature is one more layer**:
   checkpointing, tracing, cost caps.
 - **`context.py`**: one `Frame` record per context (the runtime, run, node, activity, map item, bound models,
   structured usage) in one context variable; `CURRENT`, `RUN`, `NODE`, `ACTIVITY`, ... are `FrameField` views of it.

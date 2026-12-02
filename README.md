@@ -31,6 +31,47 @@ code, and the step runs again with the fix, at most three times before the activ
 instructions and the summary is tried again, also at most three times. The runtime runs all of this, the loops
 included, from the model's `model.json`.
 
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph pkg["Exported package"]
+        model["model.json<br/>(IR v1)"]
+        code["steps/, capabilities/<br/>expressions.py, prompts/"]
+        cfg["mbse.toml, hooks.py"]
+    end
+
+    subgraph rt["mbse_runtime"]
+        load["ir.load<br/>validate against schema.json,<br/>build each step with its handler"]
+        manifest["Manifest<br/>activities, triggers,<br/>LLM tables, MCP servers"]
+        runtime["Runtime<br/>one run per trigger firing"]
+        tokens["Token loop<br/>fork / join / merge / finals"]
+        pipeline["Step pipeline<br/>limits, debug gate, hooks,<br/>retry, catch, route"]
+    end
+
+    subgraph ext["Outside"]
+        llm["LLMs via LiteLLM<br/>(or offline answers)"]
+        mcp["MCP servers<br/>(or offline stubs)"]
+        people["People<br/>(approvals)"]
+    end
+
+    model --> load
+    code --> load
+    cfg --> runtime
+    load --> manifest --> runtime --> tokens --> pipeline
+    pipeline --> llm
+    pipeline --> mcp
+    pipeline --> people
+
+    runtime --> stdout["stdout: final states (JSON)"]
+    runtime --> events["events: IDE channel<br/>or --events file"]
+```
+
+A trigger (a run at startup, a timer, a webhook, a signal, a file or an MCP resource change) starts a run of one
+activity. The run moves tokens through the activity's steps and control nodes; each step goes through the same
+pipeline, so retries, exception flows, breakpoints and hooks work the same way for every kind of step. The same code
+runs offline (scripted answers, a virtual clock) and live.
+
 ## Install
 
 Python 3.10 to 3.13, from source:
