@@ -8,6 +8,7 @@ Hand-written IR fragments check each handler with a fake MCP / approval broker t
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import inspect
 import os
@@ -83,16 +84,25 @@ class FakeCode:
 
 CAPABILITIES = [
     {"id": "cap_tool", "kind": "tool", "name": "scale", "code": {"module": "capabilities.scale", "function": "scale"}},
-    {"id": "cap_resource", "kind": "resource", "name": "topic", "uri": "docs://{topic}/{lang}",
-     "code": {"module": "capabilities.topic", "function": "topic"},
-     "parameters": {"type": "object", "properties": {"topic": {"type": "string"}, "lang": {"type": "string"}}}},
+    {
+        "id": "cap_resource",
+        "kind": "resource",
+        "name": "topic",
+        "uri": "docs://{topic}/{lang}",
+        "code": {"module": "capabilities.topic", "function": "topic"},
+        "parameters": {"type": "object", "properties": {"topic": {"type": "string"}, "lang": {"type": "string"}}},
+    },
     {"id": "cap_prompt", "kind": "prompt", "name": "summarize", "code": {"module": "capabilities.summarize", "function": "summarize"}},
 ]
 
 
 def context(*keys: Key, code: Any = None) -> LoadContext:
     return LoadContext(
-        package="pkg", root="", model={"capabilities": CAPABILITIES, "mcp": {}}, activity={}, keys=table(keys),
+        package="pkg",
+        root="",
+        model={"capabilities": CAPABILITIES, "mcp": {}},
+        activity={},
+        keys=table(keys),
         code=code or FakeCode(),
     )
 
@@ -156,8 +166,15 @@ def test_the_registry_has_every_capability_kind():
 
 # --- approval ----------------------------------------------------------------------------------------------------------
 
-APPROVAL = dict(question="Commit {{ msg }}?\n{{other}} {{msg}} {{unknown}}", key="approval", options=[], default=None,
-                timeout=None, channels=[], fail_on_timeout=False)
+APPROVAL = dict(
+    question="Commit {{ msg }}?\n{{other}} {{msg}} {{unknown}}",
+    key="approval",
+    options=[],
+    default=None,
+    timeout=None,
+    channels=[],
+    fail_on_timeout=False,
+)
 
 
 def test_an_approval_asks_with_the_filled_question_and_writes_the_answer(fake_ask):
@@ -169,11 +186,22 @@ def test_an_approval_asks_with_the_filled_question_and_writes_the_answer(fake_as
 
 
 def test_an_approval_passes_only_what_the_model_gives(fake_ask):
-    fields = {**APPROVAL, "options": ["yes", "no"], "default": {"value": "no"}, "timeout": 30.0, "channels": ["ide", "console"],
-              "fail_on_timeout": True}
+    fields = {
+        **APPROVAL,
+        "options": ["yes", "no"],
+        "default": {"value": "no"},
+        "timeout": 30.0,
+        "channels": ["ide", "console"],
+        "fail_on_timeout": True,
+    }
     run(HANDLERS["approval"](node("approval", **fields), context(Key("approval"))), {})
-    assert fake_ask.calls[0][3] == {"options": ["yes", "no"], "default": "no", "timeout": 30.0, "channels": ["ide", "console"],
-                                    "fail_on_timeout": True}
+    assert fake_ask.calls[0][3] == {
+        "options": ["yes", "no"],
+        "default": "no",
+        "timeout": 30.0,
+        "channels": ["ide", "console"],
+        "fail_on_timeout": True,
+    }
 
 
 def test_a_default_of_null_text_is_still_passed(fake_ask):
@@ -197,8 +225,7 @@ def test_an_approval_asks_the_real_broker(rt, monkeypatch):
 
 
 def read_node(source, uri="sessions://transcripts/{session}/{page}", bindings=None, key_="history"):
-    return node("read_resource", source=source, uri=uri, bindings={"session": key("session")} if bindings is None else bindings,
-                key=key_)
+    return node("read_resource", source=source, uri=uri, bindings={"session": key("session")} if bindings is None else bindings, key=key_)
 
 
 def test_a_server_read_fills_bound_placeholders_and_leaves_unbound_ones(fake_mcp):
@@ -209,7 +236,8 @@ def test_a_server_read_fills_bound_placeholders_and_leaves_unbound_ones(fake_mcp
 
 def test_a_value_of_a_binding_is_str_wrapped_and_may_be_any_value(fake_mcp):
     step = HANDLERS["read_resource"](
-        read_node({"server": "s"}, uri="x://{a}/{b}", bindings={"a": lit(3), "b": key("flag")}), context(Key("flag"), Key("history")))
+        read_node({"server": "s"}, uri="x://{a}/{b}", bindings={"a": lit(3), "b": key("flag")}), context(Key("flag"), Key("history"))
+    )
     run(step, {"flag": True})
     assert fake_mcp.calls == [("read", "s", "x://3/True")]
 
@@ -228,7 +256,8 @@ def test_a_read_into_an_append_key_gives_one_item(fake_mcp):
 def test_a_read_of_a_capability_passes_every_parameter_as_text():
     code = FakeCode()
     step = HANDLERS["read_resource"](
-        read_node({"capability": "cap_resource"}, bindings={"topic": key("n")}), context(Key("n"), Key("lang"), Key("history"), code=code))
+        read_node({"capability": "cap_resource"}, bindings={"topic": key("n")}), context(Key("n"), Key("lang"), Key("history"), code=code)
+    )
     result = run(step, {"n": 7, "lang": "de"})
     # a bound parameter is str(value); an unbound one is str(state.get(name, ""))
     assert code.calls == [("resource topic", {"topic": "7", "lang": "de"})]
@@ -236,11 +265,14 @@ def test_a_read_of_a_capability_passes_every_parameter_as_text():
     assert run(step, {"n": 7}) == {"history": "<topic {'topic': '7', 'lang': ''}>"}
 
 
-@pytest.mark.parametrize("kind, fields", [
-    ("read_resource", dict(uri="u", bindings={})),
-    ("call_tool", dict(tool="t", arguments=[])),
-    ("get_prompt", dict(prompt="p", arguments=[])),
-])
+@pytest.mark.parametrize(
+    "kind, fields",
+    [
+        ("read_resource", dict(uri="u", bindings={})),
+        ("call_tool", dict(tool="t", arguments=[])),
+        ("get_prompt", dict(prompt="p", arguments=[])),
+    ],
+)
 def test_nothing_wired_writes_nothing(kind, fields, fake_mcp):
     step = HANDLERS[kind](node(kind, source=None, key="history", **fields), context(Key("history")))
     assert run(step, {}) == {}
@@ -248,8 +280,13 @@ def test_nothing_wired_writes_nothing(kind, fields, fake_mcp):
 
 
 def call_node(source, key_="persisted"):
-    return node("call_tool", source=source, tool="append_transcript", key=key_,
-                arguments=[{"name": "session", "value": key("session")}, {"name": "n", "value": lit(2)}])
+    return node(
+        "call_tool",
+        source=source,
+        tool="append_transcript",
+        key=key_,
+        arguments=[{"name": "session", "value": key("session")}, {"name": "n", "value": lit(2)}],
+    )
 
 
 def test_a_server_call_passes_raw_values_in_order(fake_mcp):
@@ -274,8 +311,13 @@ def test_a_call_without_a_key_still_calls(fake_mcp):
 
 
 def prompt_node(source):
-    return node("get_prompt", source=source, prompt="summarize", key="text",
-                arguments=[{"name": "topic", "value": key("n")}, {"name": "style", "value": lit("")}])
+    return node(
+        "get_prompt",
+        source=source,
+        prompt="summarize",
+        key="text",
+        arguments=[{"name": "topic", "value": key("n")}, {"name": "style", "value": lit("")}],
+    )
 
 
 def test_prompt_arguments_are_always_text(fake_mcp):
@@ -380,8 +422,14 @@ def build_manifest(monkeypatch, model, test_ir, code=None):
     expressions = importlib.import_module("milestone_committer.expressions")
     if code is not None:
         monkeypatch.setattr(sys.modules["mbse_runtime.ir.load"], "code_provider", lambda package, scripted: code)
-    manifest = build(model, package="milestone_committer", folder=str(test_ir.GOLDEN_PACKAGE), expressions=expressions,
-                     scripted=True, handlers={**test_ir.STUBS, "wait": test_ir.stub})
+    manifest = build(
+        model,
+        package="milestone_committer",
+        folder=str(test_ir.GOLDEN_PACKAGE),
+        expressions=expressions,
+        scripted=True,
+        handlers={**test_ir.STUBS, "wait": test_ir.stub},
+    )
     test_ir.forget_package()
     return manifest
 
@@ -391,13 +439,15 @@ def trigger(kind: str, **fields: Any) -> dict[str, Any]:
 
 
 def test_every_kind_of_trigger_loads_with_its_arguments(monkeypatch):
-    model, test_ir = model_with([
-        trigger("every", seconds=1800, payload_key="commit_sha"),
-        trigger("after", seconds=5, entry=[]),
-        trigger("webhook", path="/hook", skip=True),
-        trigger("signal", signal="ticket", payload_key="warning"),
-        trigger("file", pattern="src/**/*.py"),
-    ])
+    model, test_ir = model_with(
+        [
+            trigger("every", seconds=1800, payload_key="commit_sha"),
+            trigger("after", seconds=5, entry=[]),
+            trigger("webhook", path="/hook", skip=True),
+            trigger("signal", signal="ticket", payload_key="warning"),
+            trigger("file", pattern="src/**/*.py"),
+        ]
+    )
     activity = model["activities"][0]
     entry_id = activity["nodes"][0]["id"]
     names = {n["id"]: n["name"] for n in activity["nodes"]}
@@ -423,8 +473,9 @@ def test_a_resource_trigger_on_a_server_names_the_server(monkeypatch):
 
 def test_a_resource_trigger_on_a_package_resource_reads_with_text_parameters(monkeypatch):
     code = FakeCode()
-    model, test_ir = model_with([trigger("resource", uri="docs://{topic}/{lang}", source={"capability": "cap_resource"})],
-                                capabilities=CAPABILITIES)
+    model, test_ir = model_with(
+        [trigger("resource", uri="docs://{topic}/{lang}", source={"capability": "cap_resource"})], capabilities=CAPABILITIES
+    )
     (resource,) = build_manifest(monkeypatch, model, test_ir, code).activities[0].triggers
     assert resource.server is None
     assert resource.read({"topic": 4}) == "<topic {'topic': '4', 'lang': ''}>"
@@ -432,12 +483,15 @@ def test_a_resource_trigger_on_a_package_resource_reads_with_text_parameters(mon
 
 
 def test_mcp_connections_are_built_for_the_runtimes_own_interpreter(monkeypatch):
-    model, test_ir = model_with([], {
-        "workspace": {"transport": "stdio", "script": "servers/workspace_server.py"},
-        "sensor": {"transport": "sse", "url": "http://127.0.0.1:8931/sse", "local_script": "servers/sensor_server.py"},
-        "ext": {"transport": "stdio", "command": "npx", "args": ["-y", "pkg"]},
-        "remote": {"transport": "streamable_http", "url": "https://x/mcp"},
-    })
+    model, test_ir = model_with(
+        [],
+        {
+            "workspace": {"transport": "stdio", "script": "servers/workspace_server.py"},
+            "sensor": {"transport": "sse", "url": "http://127.0.0.1:8931/sse", "local_script": "servers/sensor_server.py"},
+            "ext": {"transport": "stdio", "command": "npx", "args": ["-y", "pkg"]},
+            "remote": {"transport": "streamable_http", "url": "https://x/mcp"},
+        },
+    )
     manifest = build_manifest(monkeypatch, model, test_ir)
     workspace = manifest.mcp["workspace"]
     assert workspace["command"] == sys.executable
@@ -458,7 +512,8 @@ def test_a_model_without_local_servers_has_nothing_to_run_before(monkeypatch):
 def test_the_askers_and_signal_waits_come_from_the_nodes(monkeypatch):
     model, test_ir = model_with([])
     model["activities"][0]["nodes"].append(
-        {**node("wait", event="signal", signal="go", key=None), "id": "w1", "name": "wait_for_go", "title": "Wait for go"})
+        {**node("wait", event="signal", signal="go", key=None), "id": "w1", "name": "wait_for_go", "title": "Wait for go"}
+    )
     manifest = build_manifest(monkeypatch, model, test_ir)
     assert manifest.signal_waits == {"w1": "go"}
     assert manifest.askers == ("node_00000000000a",)
@@ -529,7 +584,7 @@ def test_a_local_sse_server_that_never_listens_is_an_error(rt, tmp_path, started
     port = free_port()
     rt.mcp.configure({"sensor": {"transport": "sse", "url": f"http://127.0.0.1:{port}/sse"}})
     script = sse_script(tmp_path, port, "raise SystemExit(3)\n")
-    with pytest.raises(RuntimeError, match=r"MCP server .*sensor_server\.py did not start listening on 127\.0\.0\.1:%d" % port):
+    with pytest.raises(RuntimeError, match=rf"MCP server .*sensor_server\.py did not start listening on 127\.0\.0\.1:{port}"):
         asyncio.run(mcp.start_local_servers(rt, {"sensor": script}))
 
 
@@ -547,10 +602,8 @@ def test_the_loaders_before_function_starts_the_servers_on_the_active_runtime(rt
         assert mcp._listening("127.0.0.1", port)
     finally:
         (root / "servers" / "s.py").unlink(missing_ok=True)
-        try:
+        with contextlib.suppress(OSError):
             (root / "servers").rmdir()
-        except OSError:
-            pass
 
 
 # --- the FastMCP helpers -----------------------------------------------------------------------------------------------
@@ -634,9 +687,11 @@ def test_the_on_subscribe_hook_runs_on_each_subscription_and_is_looked_up_late(i
         low.request_context.session = FakeSession()
         await low.handlers["subscribe"]("u://0")  # no hook defined yet
         if is_async:
+
             async def on_subscribe(uri: str) -> None:
                 seen.append(uri)
         else:
+
             def on_subscribe(uri: str) -> None:
                 seen.append(uri)
 
@@ -666,18 +721,31 @@ def test_the_helper_installs_on_a_real_fastmcp_server():
 
 
 def test_an_optional_key_fills_a_uri_and_an_argument_with_what_the_state_has(fake_mcp):
-    read = HANDLERS["read_resource"](read_node({"server": "sessions"}, uri="sessions://transcripts/{session}",
-                                               bindings={"session": {**key("session"), "optional": True}}), context(Key("history")))
-    call = HANDLERS["call_tool"](node("call_tool", source={"server": "approved_exec"}, tool="run_approved", key="announcements",
-                                      arguments=[{"name": "command", "value": {**key("elevated"), "optional": True}}]),
-                                 context(Key("announcements")))
+    read = HANDLERS["read_resource"](
+        read_node(
+            {"server": "sessions"}, uri="sessions://transcripts/{session}", bindings={"session": {**key("session"), "optional": True}}
+        ),
+        context(Key("history")),
+    )
+    call = HANDLERS["call_tool"](
+        node(
+            "call_tool",
+            source={"server": "approved_exec"},
+            tool="run_approved",
+            key="announcements",
+            arguments=[{"name": "command", "value": {**key("elevated"), "optional": True}}],
+        ),
+        context(Key("announcements")),
+    )
     assert run(read, {"session": "chat:42:subagent", "history": "before"}) == {"history": "read:sessions://transcripts/chat:42:subagent"}
     assert run(read, {"session": ""}) == {"history": "read:sessions://transcripts/"}
     assert run(read, {}) == {"history": "read:sessions://transcripts/None"}  # a missing optional key is None, as text
     assert run(call, {"elevated": "git status"}) == {"announcements": "called:run_approved"}
     run(call, {})
-    assert fake_mcp.calls[3:] == [("call", "approved_exec", "run_approved", {"command": "git status"}),
-                                  ("call", "approved_exec", "run_approved", {"command": None})]
+    assert fake_mcp.calls[3:] == [
+        ("call", "approved_exec", "run_approved", {"command": "git status"}),
+        ("call", "approved_exec", "run_approved", {"command": None}),
+    ]
 
 
 def test_a_node_built_from_the_loader_is_a_step_the_scheduler_runs(rt, fake_ask):

@@ -7,7 +7,8 @@ The value is an error dict (its type, message and step are kept) or any other va
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from mbse_runtime import usercode
 from mbse_runtime.handlers import LoadContext, StepFunction

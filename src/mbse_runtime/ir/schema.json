@@ -357,6 +357,10 @@
         "shared": {
           "type": "boolean"
         },
+        "read_only": {
+          "type": "boolean",
+          "description": "An in parameter of the activity: a step's write to it raises ReadOnlyKeyError. Written only when true."
+        },
         "type": {
           "type": "string",
           "description": "IDE data: the declared type (str, int, list, a «dataType» name ...)."

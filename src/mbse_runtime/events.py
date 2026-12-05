@@ -34,7 +34,8 @@ import logging
 import threading
 import time
 from collections import deque
-from typing import TYPE_CHECKING, Any, Callable, Protocol
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, Protocol
 
 from mbse_runtime import context
 from mbse_runtime.clock import POLL
@@ -44,7 +45,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("mbse_runtime.events")
 
-Sink = Callable[[dict[str, Any]], None]
+Sink = Callable[[dict[str, Any]], Any]
 
 
 class Wire(Protocol):
@@ -59,7 +60,7 @@ class _UserSink:
     def __init__(self, bus: EventBus, fn: Sink) -> None:
         self.bus = bus
         self.fn = fn
-        self.is_async = inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None))
+        self.is_async = inspect.iscoroutinefunction(fn) or (callable(fn) and inspect.iscoroutinefunction(fn.__call__))
         self.pending: deque[tuple[dict[str, Any], contextvars.Context]] = deque()
         self.busy = False  # a worker is draining (or about to)
         self.lock = threading.Lock()
@@ -78,7 +79,7 @@ class _UserSink:
             if self.is_async and loop is not None:
                 loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self._drain_async()))
             else:
-                self.bus._rt.hook_executor.submit(self._drain_sync)
+                self.bus.submit_sync(self._drain_sync)
         except RuntimeError:  # the loop or the executor is gone (the runtime closed): nothing will run it
             with self.lock:
                 self.pending.clear()
@@ -105,7 +106,9 @@ class _UserSink:
         while (item := self._next()) is not None:
             event, ctx = item
             try:
-                await ctx.run(asyncio.ensure_future, self.fn(event))
+                pending = self.fn(event)
+                if inspect.isawaitable(pending):
+                    await ctx.run(asyncio.ensure_future, pending)
             except Exception:
                 log.exception("event sink failed on %s", event.get("type"))
             except asyncio.CancelledError:
@@ -142,6 +145,10 @@ class EventBus:
         """Whether the IDE is attached (`RuntimeConfig.events_live`): it shows the events and answers questions."""
         return self._rt.config.events_live
 
+    def submit_sync(self, fn: Callable[[], None]) -> None:
+        """Runs a synchronous user-sink worker on the runtime's hook executor."""
+        self._rt.hook_executor.submit(fn)
+
     def emit(self, kind: str, /, **data: Any) -> dict[str, Any]:
         """Emits one event to every wire and every sink (a failing sink is logged) and returns it."""
         from mbse_runtime import ide  # the channel imports this module
@@ -171,8 +178,12 @@ class EventBus:
                 lane.push(event, self._loop)
         if cut:
             limit = f"{ide.MAX_MESSAGE // (1024 * 1024)} MiB" if ide.MAX_MESSAGE >= 1024 * 1024 else f"{ide.MAX_MESSAGE} bytes"
-            self.emit("log", run_path="", level="warning",
-                      message=f"event {event['seq']} ({kind}) was over {limit}: its largest values were cut down")
+            self.emit(
+                "log",
+                run_path="",
+                level="warning",
+                message=f"event {event['seq']} ({kind}) was over {limit}: its largest values were cut down",
+            )
         return event
 
     def add_user_sink(self, sink: Sink) -> Callable[[], None]:

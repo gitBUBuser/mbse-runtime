@@ -40,9 +40,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Iterable, Iterator
+from typing import TYPE_CHECKING, Any
 
 from mbse_runtime import context
 from mbse_runtime.clock import POLL
@@ -62,7 +63,7 @@ class Held:
     node: str  # the model's node id (or the name when it has none)
     name: str  # the step's name in the code (nested run paths use it)
     reason: str  # "breakpoint" or "step"
-    released: asyncio.Future = field(repr=False, default=None)  # type: ignore[assignment]
+    released: asyncio.Future[Flight | None] = field(repr=False)
 
 
 @dataclass(eq=False)
@@ -74,7 +75,7 @@ class Flight:
     name: str
     into: bool
     waits: int = 0  # how many waits for a person or a signal it is in right now
-    deliveries: list = field(default_factory=list)  # stepped into: the signals it sent (`runner.Delivery`) still on the way
+    deliveries: list[Any] = field(default_factory=list)  # stepped into: the signals it sent (`runner.Delivery`) still on the way
     ended: bool = False  # the step ended; a stepped-into one waits for its deliveries
     followed: bool = False  # stepped into a Send Signal: the focus went to the first listener run
 
@@ -101,7 +102,7 @@ class DebugController:
         self._blocked: dict[str, int] = {}  # run path -> its steps waiting for a person or a signal right now
         self._announced: Held | None = None
         self._announcements = 0
-        self._watch: asyncio.Task | None = None
+        self._watch: asyncio.Task[None] | None = None
         self._starting: dict[str, object] = {}  # run path -> its Delivery, until the run's first step reaches its gate
 
     # --- configuration --------------------------------------------------------------------------------------------
@@ -210,7 +211,7 @@ class DebugController:
         self._announce()
 
     @contextmanager
-    def waiting(self) -> Iterator[None]:
+    def waiting(self) -> Generator[None, None, None]:
         """Around a wait for a person or a signal inside a step: while it waits, a step it was released by does not
         keep the next held step from being announced."""
         flight = self._flight_here()
@@ -246,9 +247,8 @@ class DebugController:
             return False
         if flight.waits > 0:
             return False
-        if flight.into and any(flight.holds(h.run_path) for h in self.held):
-            return False  # stepped into: its run is held inside
-        return True
+        # stepped into: its run is held inside
+        return not (flight.into and any(flight.holds(h.run_path) for h in self.held))
 
     def _rank(self, held: Held) -> int:
         """How close a held step is to the focus: its own run 0, a run it started 1, the run that called it 2, other 3."""
@@ -278,8 +278,14 @@ class DebugController:
             return  # only other runs' steps are held, and the focused run is about to reach its next one
         self._announced = head
         self._announcements += 1
-        self._rt.events.emit("paused", run_path=head.run_path, activity=head.activity, node=head.node, reason=head.reason,
-                             held=[{"run_path": h.run_path, "activity": h.activity, "node": h.node} for h in self.held])
+        self._rt.events.emit(
+            "paused",
+            run_path=head.run_path,
+            activity=head.activity,
+            node=head.node,
+            reason=head.reason,
+            held=[{"run_path": h.run_path, "activity": h.activity, "node": h.node} for h in self.held],
+        )
 
     # --- idle -------------------------------------------------------------------------------------------------------
 
@@ -302,8 +308,12 @@ class DebugController:
             await asyncio.sleep(POLL)  # a timer, not a yield: the virtual clock's own look for quiet is not disturbed
             if self._announcements != seen:
                 return  # a step is held: `paused` said so
-            moving = (self.held or self.running > self.waits or any(self._running(f) for f in self.flights)
-                      or (clock.pending() and clock.can_jump()))
+            moving = (
+                self.held
+                or self.running > self.waits
+                or any(self._running(f) for f in self.flights)
+                or (clock.pending() and clock.can_jump())
+            )
             calm = 0 if moving or not clock.calm() else calm + 1
             if calm >= 3:
                 self._rt.events.emit("idle", run_path="")

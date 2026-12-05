@@ -30,8 +30,9 @@ import logging
 import os
 import threading
 from collections import deque
-from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from contextlib import ExitStack, asynccontextmanager, suppress
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from mbse_runtime._version import __version__
 from mbse_runtime.errors import AnswerRejected
@@ -49,8 +50,7 @@ MAX_QUEUED_LINES = 10_000
 MAX_QUEUED_BYTES = 64 * 1024 * 1024
 
 # Events a slow IDE still gets: what it needs to show where the run is and what it waits for.
-ESSENTIAL = frozenset({"run_started", "run_finished", "waiting", "approval_settled", "paused", "overrides", "error", "stopped",
-                       "finished"})
+ESSENTIAL = frozenset({"run_started", "run_finished", "waiting", "approval_settled", "paused", "overrides", "error", "stopped", "finished"})
 
 # JSON-RPC error codes: the standard ones, and the runtime's own (-32000 to -32099 are the server's to define).
 PARSE_ERROR = -32700
@@ -228,10 +228,8 @@ class LineWriter:
         with self._lock:
             self._closed = True
         self._task.cancel()
-        try:
+        with suppress(asyncio.CancelledError):
             await self._task
-        except asyncio.CancelledError:
-            pass
 
 
 # --- commands -----------------------------------------------------------------------------------------------------
@@ -342,12 +340,14 @@ class IdeConnection:
         self._reader = reader
         self._writer = writer
         self._closing = False
-        self._reading: asyncio.Task | None = None
+        self._reading: asyncio.Task[None] | None = None
+        self._pending: set[asyncio.Task[None]] = set()
         self.output = LineWriter(self._send, on_drop=self._dropped, on_error=self._lost)
 
     @classmethod
-    async def open(cls, rt: Runtime | None, address: str, token: str, *, timeout: float = HELLO_TIMEOUT,
-                   capabilities: Mapping[str, Any] | None = None) -> IdeConnection:
+    async def open(
+        cls, rt: Runtime | None, address: str, token: str, *, timeout: float = HELLO_TIMEOUT, capabilities: Mapping[str, Any] | None = None
+    ) -> IdeConnection:
         """Connects to the IDE, says hello and starts reading its commands. Raises `IdeError` when it cannot."""
         host, port = parse_address(address)
         try:
@@ -373,10 +373,20 @@ class IdeConnection:
     async def _hello(self, token: str, timeout: float, capabilities: Mapping[str, Any]) -> None:
         from mbse_runtime.ir.load import IR_VERSION  # the only version it loads (ir.check refuses any other)
 
-        self._message({"id": 0, "method": "hello", "params": {
-            "protocol": PROTOCOL, "token": token, "runtime_version": __version__, "ir_version": IR_VERSION,
-            "pid": os.getpid(), "capabilities": dict(capabilities),
-        }})
+        self._message(
+            {
+                "id": 0,
+                "method": "hello",
+                "params": {
+                    "protocol": PROTOCOL,
+                    "token": token,
+                    "runtime_version": __version__,
+                    "ir_version": IR_VERSION,
+                    "pid": os.getpid(),
+                    "capabilities": dict(capabilities),
+                },
+            }
+        )
         try:
             line = await asyncio.wait_for(self._reader.readline(), timeout)
         except asyncio.TimeoutError:
@@ -402,8 +412,12 @@ class IdeConnection:
 
     def _dropped(self, count: int) -> None:
         if self.rt is not None:
-            self.rt.events.emit("log", run_path="", level="warning",
-                                message=f"{count} events were not sent: the IDE fell behind ({self.output.dropped} so far)")
+            self.rt.events.emit(
+                "log",
+                run_path="",
+                level="warning",
+                message=f"{count} events were not sent: the IDE fell behind ({self.output.dropped} so far)",
+            )
 
     def _lost(self, error: BaseException) -> None:
         if not self._closing:
@@ -459,7 +473,9 @@ class IdeConnection:
             self._reply(method, message, error=error)
             return
         if inspect.isawaitable(result):  # answered once it is done (the warm process: a command while a program loads)
-            asyncio.ensure_future(self._reply_later(method, message, result))
+            task = asyncio.create_task(self._reply_later(method, message, result))
+            self._pending.add(task)
+            task.add_done_callback(self._pending.discard)
             return
         self._reply(method, message, result=result)
 
@@ -468,7 +484,7 @@ class IdeConnection:
             result = await pending
         except asyncio.CancelledError:  # the channel is closing
             return
-        except BaseException as error:  # noqa: BLE001 - every outcome is a reply
+        except BaseException as error:  # every outcome is a reply
             self._reply(method, message, error=error)
             return
         self._reply(method, message, result=result)
@@ -498,23 +514,24 @@ class IdeConnection:
         await self.output.close(timeout)
         if self._reading is not None:
             self._reading.cancel()
-            try:
+            with suppress(asyncio.CancelledError):
                 await self._reading
-            except asyncio.CancelledError:
-                pass
+        pending = list(self._pending)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         self._writer.close()
-        try:
+        with suppress(OSError, asyncio.TimeoutError):
             await asyncio.wait_for(self._writer.wait_closed(), 1.0)
-        except (OSError, asyncio.TimeoutError):
-            pass
 
 
 class EventsFile:
     """The events file: every event as one JSON line, written in a thread of its own. It never drops one."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, stream: BinaryIO) -> None:
         self.path = path
-        self._file = open(path, "wb")
+        self._file = stream
         self.output = LineWriter(self._write, on_error=self._failed)
 
     async def _write(self, data: bytes) -> None:
@@ -532,36 +549,37 @@ class EventsFile:
 
     async def close(self) -> None:
         await self.output.close(10.0)
-        self._file.close()
 
 
 @asynccontextmanager
-async def attached(rt: Runtime, given: IdeConnection | None = None) -> AsyncIterator[IdeConnection | None]:
+async def attached(rt: Runtime, given: IdeConnection | None = None) -> AsyncGenerator[IdeConnection | None, None]:
     """The wires of a program's run: the events file (`--events`) and the IDE channel (`--ide`), open while it runs.
     `given`: the warm process's channel, already open and wired (`warm`): it is used as it is, and not closed."""
     removers: list[Callable[[], None]] = []
     events_file: EventsFile | None = None
     connection: IdeConnection | None = None
-    try:
-        path = rt.config.events_path
-        if path:
-            try:
-                events_file = EventsFile(path)
-            except OSError as error:
-                raise IdeError(f"--events {path}: {error}") from None
-            removers.append(rt.events.add_wire(events_file))
-        address = rt.config.ide_address
-        if given is not None:
-            yield given
-            return
-        if address:
-            connection = await IdeConnection.open(rt, address, rt.config.ide_token)
-            removers.append(rt.events.add_wire(connection))
-        yield connection
-    finally:
-        for remove in removers:
-            remove()
-        if connection is not None:
-            await connection.close()
-        if events_file is not None:
-            await events_file.close()
+    with ExitStack() as stack:
+        try:
+            path = rt.config.events_path
+            if path:
+                try:
+                    stream = stack.enter_context(open(path, "wb"))
+                except OSError as error:
+                    raise IdeError(f"--events {path}: {error}") from None
+                events_file = EventsFile(path, stream)
+                removers.append(rt.events.add_wire(events_file))
+            address = rt.config.ide_address
+            if given is not None:
+                yield given
+                return
+            if address:
+                connection = await IdeConnection.open(rt, address, rt.config.ide_token)
+                removers.append(rt.events.add_wire(connection))
+            yield connection
+        finally:
+            for remove in removers:
+                remove()
+            if connection is not None:
+                await connection.close()
+            if events_file is not None:
+                await events_file.close()

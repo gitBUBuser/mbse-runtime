@@ -15,7 +15,8 @@ no dispatch per read. `reads` and `source` are metadata (static analysis, readab
 from __future__ import annotations
 
 import copy
-from typing import Any, Callable, Mapping
+from collections.abc import Callable, Mapping
+from typing import Any
 
 Value = Callable[[Mapping[str, Any]], Any]
 

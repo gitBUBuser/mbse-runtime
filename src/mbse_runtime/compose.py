@@ -30,8 +30,9 @@ import asyncio
 import copy
 import dataclasses
 import time
+from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Collection, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 from mbse_runtime import context, scheduler
 from mbse_runtime import keys as keys_mod
@@ -160,7 +161,7 @@ async def map_items(
     return await scheduler.gather_or_cancel([one(index, item, worker) for index, item in enumerate(items) for worker in workers])
 
 
-class _NotRemembered(dict):
+class _NotRemembered(dict[str, Any]):
     """A team worker's `NodeInfo.extra` when its lead has no tool run: writes are dropped, so "allow always" is
     remembered neither in the turn nor in the Data Store."""
 
@@ -262,22 +263,22 @@ async def run_team(team: Team, state: Mapping[str, Any], *, keys: Mapping[str, K
     table = _team_keys(keys, team.pins)
     values = _team_input(table, state)
     assert team.max_steps is not None  # __post_init__
+    max_steps = team.max_steps
     spent = 0
 
     def count(turns: int) -> None:
         nonlocal spent
         spent += turns
-        if spent > team.max_steps:
+        if spent > max_steps:
             raise StepLimitError(
-                f"team {team.name} reached its step limit ({team.max_steps} steps). "
-                "Raise the team's max steps, or check its rounds."
+                f"team {team.name} reached its step limit ({max_steps} steps). Raise the team's max steps, or check its rounds."
             )
 
-    async def superstep(work: Awaitable[list[tuple[str, dict[str, Any]]]], turns: int = 1) -> None:
+    async def superstep(work: Coroutine[Any, Any, list[tuple[str, dict[str, Any]]]], turns: int = 1) -> None:
         try:
             count(turns)
         except StepLimitError:
-            work.close()  # type: ignore[attr-defined]  # never started
+            work.close()  # never started
             raise
         for _who, update in await work:  # the turns are sequential: each one's writes through the reducers, in order
             for name, value in update.items():
@@ -302,10 +303,8 @@ async def run_team(team: Team, state: Mapping[str, Any], *, keys: Mapping[str, K
         return [(team.name, dict(await scheduler.call_fn(fn, dict(values)) or {}))]
 
     async def fan_out(items: list[Any]) -> list[tuple[str, dict[str, Any]]]:
-        updates = await map_items(
-            rt, dict(values), items, team.workers, item_key=team.item_key, team=team.name, tool_run=team.tool_run
-        )
-        return list(zip([worker.label for _ in items for worker in team.workers], updates))
+        updates = await map_items(rt, dict(values), items, team.workers, item_key=team.item_key, team=team.name, tool_run=team.tool_run)
+        return list(zip([worker.label for _ in items for worker in team.workers], updates, strict=True))
 
     if team.process == "map":
         items = items_of(values.get(team.over))
@@ -373,7 +372,7 @@ def subgraph_update(before: Mapping[str, Any], after: Mapping[str, Any], append:
         if value == old:
             continue
         if key in append and isinstance(value, list) and isinstance(old, list) and value[: len(old)] == old:
-            tail = value[len(old):]
+            tail = value[len(old) :]
             if tail:
                 update[key] = tail
         else:

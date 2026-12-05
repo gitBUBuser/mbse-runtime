@@ -43,7 +43,6 @@ from mbse_runtime.runtime import Runtime
 from mbse_runtime.scheduler import run_activity
 
 __all__ = [
-    "__version__",
     "END",
     "Activity",
     "ActivityPlan",
@@ -51,8 +50,8 @@ __all__ = [
     "ApprovalTimeout",
     "BudgetExceeded",
     "Catch",
-    "Control",
     "CodeRejected",
+    "Control",
     "Every",
     "FileChanged",
     "Key",
@@ -61,8 +60,8 @@ __all__ = [
     "Node",
     "OnSignal",
     "ParallelWriteError",
-    "Region",
     "RecursionLimitError",
+    "Region",
     "RequirementViolation",
     "ResourceChanged",
     "Retry",
@@ -73,6 +72,7 @@ __all__ = [
     "Stopped",
     "Team",
     "Webhook",
+    "__version__",
     "call",
     "collect_pins",
     "current_node",

@@ -29,13 +29,13 @@ and a new runtime each time, so a test suite runs many programs in one process.
 from __future__ import annotations
 
 import asyncio
-import gc
 import json
 import os
 import sys
 import traceback
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any
 
 from mbse_runtime import ide
 from mbse_runtime.clock import POLL
@@ -91,8 +91,17 @@ class Load:
         fire = params.get("fire")
         if fire is not None and (not isinstance(fire, dict) or not isinstance(fire.get("node"), str) or not fire["node"]):
             raise RpcError(INVALID_PARAMS, "fire: {node, payload} is required")
-        return cls(package, path, mode, dict(environ), bool(params.get("stepping", False)), tuple(breakpoints), float(pace),
-                   activity, (fire["node"], fire.get("payload")) if fire is not None else None)
+        return cls(
+            package,
+            path,
+            mode,
+            dict(environ),
+            bool(params.get("stepping", False)),
+            tuple(breakpoints),
+            float(pace),
+            activity,
+            (fire["node"], fire.get("payload")) if fire is not None else None,
+        )
 
 
 class WarmHost:
@@ -173,7 +182,7 @@ class WarmHost:
                 from mbse_runtime.ir.load import load as ir_load  # the schema check is imported with the first program
 
                 manifest = ir_load(load.package, scripted=dry)
-            except BaseException as error:  # noqa: BLE001 - reported as the program's end
+            except BaseException as error:  # reported as the program's end
                 self.loading -= 1
                 rt = Runtime(self._config(environ, dry, None))
                 remove = rt.events.add_wire(connection)
@@ -191,9 +200,7 @@ class WarmHost:
             if not dry and not self.reuse and rt.config.llm_mode == "live" and manifest.llm is not None:
                 from mbse_runtime.llm import litellm_client
 
-                await asyncio.to_thread(litellm_client._litellm)  # imported in a thread: the loop goes on
-                gc.collect()
-                gc.freeze()
+                await litellm_client.preload_async()  # imported in a thread: the loop goes on
             remove = rt.events.add_wire(connection)
             self.rt = rt
             connection.rt = rt
@@ -237,7 +244,7 @@ async def outcome(rt: Runtime, manifest: Any, running: Any, printed: bool = True
     The end states go to stdout as JSON, the requirements line to stderr, as from `python -m <package>`; not `printed`
     (the IDE's dry run), the end states are only in `finished`: the IDE shows them, and stdout would reach its Run Log
     in among the events."""
-    from mbse_runtime.cli import _missing_key_line
+    from mbse_runtime.cli import missing_key_line
 
     try:
         results = await running
@@ -248,7 +255,7 @@ async def outcome(rt: Runtime, manifest: Any, running: Any, printed: bool = True
         print(f"Stopped: {error}", file=sys.stderr)
         return 3, None, f"Stopped: {error}"
     except Exception as error:
-        line = _missing_key_line(error)
+        line = missing_key_line(error)
         if line is None:
             traceback.print_exc()
             line = f"{type(error).__name__}: {error}"

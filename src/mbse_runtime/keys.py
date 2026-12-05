@@ -8,8 +8,9 @@ list of new items, a trigger's payload (`apply_payload`) is one item.
 from __future__ import annotations
 
 import copy
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping
+from typing import Any
 
 REDUCERS = ("last", "append", "merge")
 
@@ -23,6 +24,8 @@ class Key:
     window: an append key keeps only its newest `window` items (0 = all).
     per_run: reset to its default when a run starts, from the second run of a runner on.
     shared: a shared key (the project's data store) rather than a local variable or parameter of the activity.
+    read_only: an `in` parameter of the activity: the caller's input stays as it was passed, so a step's write to it
+    raises `ReadOnlyKeyError`. A trigger's payload and a call's arguments (the callee's input) still set it.
     """
 
     name: str
@@ -31,6 +34,7 @@ class Key:
     window: int = 0
     per_run: bool = False
     shared: bool = True
+    read_only: bool = False
 
 
 def table(keys: Iterable[Key]) -> dict[str, Key]:
@@ -49,7 +53,7 @@ def apply_write(key: Key | None, current: Any, value: Any) -> Any:
         return value
     if key.reducer == "append":
         items = list(current or []) + list(value or [])
-        return items[-key.window:] if key.window > 0 else items
+        return items[-key.window :] if key.window > 0 else items
     if key.reducer == "merge":
         return {**(current or {}), **(value or {})}
     raise ValueError(f"unknown reducer {key.reducer!r} of key {key.name!r}")
@@ -60,7 +64,7 @@ def apply_payload(key: Key | None, current: Any, value: Any) -> Any:
     merges a dict, any other key takes it."""
     if key is not None and key.reducer == "append":
         items = [*(current or []), value]
-        return items[-key.window:] if key.window > 0 else items
+        return items[-key.window :] if key.window > 0 else items
     if key is not None and key.reducer == "merge" and isinstance(value, dict):
         return {**(current or {}), **value}
     return value

@@ -19,9 +19,10 @@ import importlib.util
 import json
 import os
 import sys
-from functools import lru_cache
+from collections.abc import Callable, Iterator, Mapping
+from functools import lru_cache, partial
 from importlib import resources
-from typing import Any, Callable, Mapping
+from typing import Any
 
 from mbse_runtime import context as run_context
 from mbse_runtime import handlers as handler_registry
@@ -31,8 +32,8 @@ from mbse_runtime.handlers import LoadContext
 from mbse_runtime.ir.code import code_provider
 from mbse_runtime.ir.values import compile_value
 from mbse_runtime.keys import Key, table
-from mbse_runtime.requirements import holds, verify_requirement
 from mbse_runtime.program import ActivityPlan, After, Every, FileChanged, Manifest, OnSignal, ResourceChanged, Webhook
+from mbse_runtime.requirements import holds, verify_requirement
 
 IR_VERSION = 1
 MODEL_FILE = "model.json"
@@ -56,7 +57,7 @@ def schema() -> dict[str, Any]:
     return json.loads((resources.files("mbse_runtime") / "ir" / "schema.json").read_text(encoding="utf-8"))
 
 
-def check(model: Mapping[str, Any], where: str = MODEL_FILE) -> None:
+def check(model: Any, where: str = MODEL_FILE) -> None:
     """Raises IrError naming every problem (its JSON path) when `model` is not IR v1."""
     version = model.get("ir_version") if isinstance(model, Mapping) else None
     if version != IR_VERSION:
@@ -80,7 +81,7 @@ def _short(error: Any) -> str:
     # a oneOf over node kinds reports every alternative; the closest one says more
     best = error
     if error.context:
-        import jsonschema
+        import jsonschema.exceptions
 
         best = jsonschema.exceptions.best_match(error.context) or error
     return best.message if len(best.message) <= 300 else best.message[:300] + "…"
@@ -91,7 +92,7 @@ def package_root(package: str) -> str:
     spec = importlib.util.find_spec(package)
     if spec is None or not spec.submodule_search_locations:
         raise PackageNotFound(f"package {package!r} was not found")
-    return list(spec.submodule_search_locations)[0]
+    return next(iter(spec.submodule_search_locations))
 
 
 def load(package: str, *, scripted: bool = False, handlers: Mapping[str, Any] | None = None) -> Manifest:
@@ -118,8 +119,15 @@ def _has_module(folder: str, name: str) -> bool:
 # --- compiling -------------------------------------------------------------------------------------------------------
 
 
-def build(model: Mapping[str, Any], *, package: str, folder: str, expressions: Any = None, scripted: bool = False,
-          handlers: Mapping[str, Any] | None = None) -> Manifest:
+def build(
+    model: Mapping[str, Any],
+    *,
+    package: str,
+    folder: str,
+    expressions: Any = None,
+    scripted: bool = False,
+    handlers: Mapping[str, Any] | None = None,
+) -> Manifest:
     """Compiles a checked model into a Manifest. `handlers`: kind -> builder (default: the registry)."""
     registry = handlers if handlers is not None else handler_registry.HANDLERS
     root = os.path.dirname(os.path.abspath(folder))  # the folder holding pyproject.toml, mbse.toml and servers/
@@ -128,14 +136,26 @@ def build(model: Mapping[str, Any], *, package: str, folder: str, expressions: A
     plans = []
     for activity in model["activities"]:
         context = LoadContext(
-            package=package, root=root, model=model, activity=activity, keys=_keys(activity), expressions=expressions,
-            code=code, prompts=_prompt_reader(folder), activities=built,
+            package=package,
+            root=root,
+            model=model,
+            activity=activity,
+            keys=_keys(activity),
+            expressions=expressions,
+            code=code,
+            prompts=_prompt_reader(folder),
+            activities=built,
         )
         built[activity["id"]] = _activity(activity, context, registry)
-        plans.append(ActivityPlan(
-            activity["name"], built[activity["id"]], module=activity["module"],
-            start=_start(activity), triggers=tuple(_trigger(t, activity, context) for t in activity["triggers"]),
-        ))
+        plans.append(
+            ActivityPlan(
+                activity["name"],
+                built[activity["id"]],
+                module=activity["module"],
+                start=_start(activity),
+                triggers=tuple(_trigger(t, activity, context) for t in activity["triggers"]),
+            )
+        )
     return Manifest(
         model["name"],
         tuple(plans),
@@ -156,7 +176,15 @@ def build(model: Mapping[str, Any], *, package: str, folder: str, expressions: A
 
 def _keys(activity: Mapping[str, Any]) -> dict[str, Key]:
     return table(
-        Key(k["name"], k["default"], reducer=k["reducer"], window=k["window"], per_run=k["per_run"], shared=k["shared"])
+        Key(
+            k["name"],
+            k["default"],
+            reducer=k["reducer"],
+            window=k["window"],
+            per_run=k["per_run"],
+            shared=k["shared"],
+            read_only=k.get("read_only", False),
+        )
         for k in activity["keys"]
     )
 
@@ -193,22 +221,28 @@ def _activity(activity: Mapping[str, Any], context: LoadContext, registry: Mappi
         if builder is None:
             raise IrError(f"{where}: no handler for node kind {kind!r} ({node['title']})")
         retry = node.get("retry")
-        nodes.append(Node(
-            node["name"],
-            builder(node, context),
-            title=node["title"],
-            kind=node["category"],
-            id=node["id"],
-            retry=Retry(retry["attempts"], retry["interval"], retry["backoff"], tuple(retry["on"])) if retry else None,
-            catch=tuple(
-                Catch(tuple(c["types"]), name_of(c["goto"], "a catch clause"), c["key"],
-                      regions[c["region"]] if c["region"] is not None else None)
-                for c in node.get("catch", ())
-            ),
-            guard=node["guard"],
-            requirements=_requirements(node, context),
-            output_key=node.get("key") if kind in OUTPUT_KEY_KINDS else None,
-        ))
+        nodes.append(
+            Node(
+                node["name"],
+                builder(node, context),
+                title=node["title"],
+                kind=node["category"],
+                id=node["id"],
+                retry=Retry(retry["attempts"], retry["interval"], retry["backoff"], tuple(retry["on"])) if retry else None,
+                catch=tuple(
+                    Catch(
+                        tuple(c["types"]),
+                        name_of(c["goto"], "a catch clause"),
+                        c["key"],
+                        regions[c["region"]] if c["region"] is not None else None,
+                    )
+                    for c in node.get("catch", ())
+                ),
+                guard=node["guard"],
+                requirements=_requirements(node, context),
+                output_key=node.get("key") if kind in OUTPUT_KEY_KINDS else None,
+            )
+        )
     edges = [(name_of(e["from"], "an edge"), name_of(e["to"], "an edge")) for e in activity["edges"]]
     return Activity(
         activity["name"],
@@ -256,7 +290,7 @@ def _block_checks(model: Mapping[str, Any], expressions: Any) -> tuple[Callable[
     def verify_block_requirements() -> None:
         for check, rule, fields in compiled:
             scope = {**copy.deepcopy(defaults), **fields, "output": None}
-            verify_requirement(check["id"], check["text"], holds(lambda: rule(scope)))
+            verify_requirement(check["id"], check["text"], holds(partial(rule, scope)))
 
     return (verify_block_requirements,)
 
@@ -267,9 +301,8 @@ def _check_keys(activity: Mapping[str, Any], keys: Mapping[str, Key]) -> None:
 
     def visit(value: Any, where: str) -> None:
         if isinstance(value, Mapping):
-            if value.get("kind") == "key" and isinstance(value.get("key"), str) and "value" not in value:
-                if value["key"] not in keys:
-                    missing.append(f"{where}: {value['key']}")
+            if value.get("kind") == "key" and isinstance(value.get("key"), str) and "value" not in value and value["key"] not in keys:
+                missing.append(f"{where}: {value['key']}")
             for k, v in value.items():
                 if k != "schema":  # an output schema is data, not bindings
                     visit(v, where)
@@ -285,9 +318,7 @@ def _check_keys(activity: Mapping[str, Any], keys: Mapping[str, Key]) -> None:
         raise IrError(f"{activity['name']}: reads keys the activity does not have: " + "; ".join(missing))
 
 
-def _routes(
-    activity: Mapping[str, Any], name_of: Callable[[str, str], str], context: LoadContext
-) -> dict[str, Callable[..., Any]]:
+def _routes(activity: Mapping[str, Any], name_of: Callable[[str, str], str], context: LoadContext) -> dict[str, Callable[..., Any]]:
     """A route per node with a guarded outgoing edge: the first edge (in drawing order) whose guard holds, else its
     first unguarded edge, else the end."""
     routes: dict[str, Callable[..., Any]] = {}
@@ -299,8 +330,7 @@ def _routes(
             continue
         where = f"{activity['name']}: a guard after {source}"
         guarded = [
-            (compile_value(e["guard"], context.expressions, where=where), name_of(e["to"], "an edge"))
-            for e in edges if "guard" in e
+            (compile_value(e["guard"], context.expressions, where=where), name_of(e["to"], "an edge")) for e in edges if "guard" in e
         ]
         otherwise = next((name_of(e["to"], "an edge") for e in edges if "guard" not in e), END)
         routes[name_of(source, "an edge")] = _route(guarded, otherwise)
@@ -328,24 +358,36 @@ def _start(activity: Mapping[str, Any]) -> bool | tuple[str, ...]:
 def _trigger(trigger: Mapping[str, Any], activity: Mapping[str, Any], context: LoadContext) -> Any:
     names = {node["id"]: node["name"] for node in activity["nodes"]}
     entry = tuple(names[n] for n in trigger["entry"]) if trigger["entry"] is not None else None
-    common = dict(payload_key=trigger["payload_key"], entry=entry, id=trigger["id"], label=trigger["label"])
+    payload_key: str | None = trigger["payload_key"]
+    trigger_id: str = trigger["id"]
+    label: str = trigger["label"]
     kind = trigger["kind"]
     if kind == "every":
-        return Every(float(trigger["seconds"]), **common)
+        return Every(float(trigger["seconds"]), payload_key=payload_key, entry=entry, id=trigger_id, label=label)
     if kind == "after":
-        return After(float(trigger["seconds"]), **common)
-    skip = dict(skip=bool(trigger.get("skip", False)))
+        return After(float(trigger["seconds"]), payload_key=payload_key, entry=entry, id=trigger_id, label=label)
+    skip = bool(trigger.get("skip", False))
     if kind == "webhook":
-        return Webhook(trigger["path"], **common, **skip)
+        return Webhook(trigger["path"], payload_key=payload_key, entry=entry, skip=skip, id=trigger_id, label=label)
     if kind == "signal":
-        return OnSignal(trigger["signal"], **common, **skip)
+        return OnSignal(trigger["signal"], payload_key=payload_key, entry=entry, skip=skip, id=trigger_id, label=label)
     if kind == "file":
-        return FileChanged(trigger["pattern"], **common, **skip)
+        return FileChanged(trigger["pattern"], payload_key=payload_key, entry=entry, skip=skip, id=trigger_id, label=label)
     if kind == "resource":
         source = trigger["source"]
         if "server" in source:
-            return ResourceChanged(trigger["uri"], server=source["server"], **common, **skip)
-        return ResourceChanged(trigger["uri"], read=_resource_reader(source["capability"], context), **common, **skip)
+            return ResourceChanged(
+                trigger["uri"], server=source["server"], payload_key=payload_key, entry=entry, skip=skip, id=trigger_id, label=label
+            )
+        return ResourceChanged(
+            trigger["uri"],
+            read=_resource_reader(source["capability"], context),
+            payload_key=payload_key,
+            entry=entry,
+            skip=skip,
+            id=trigger_id,
+            label=label,
+        )
     raise IrError(f"unknown trigger kind {kind!r}")  # the schema rules this out
 
 
@@ -384,10 +426,9 @@ def _local_servers(model: Mapping[str, Any], root: str) -> tuple[Callable[[], An
     return (start_local_servers,)
 
 
-def _steps(model: Mapping[str, Any]):
+def _steps(model: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
     for activity in model["activities"]:
-        for node in activity["nodes"]:
-            yield node
+        yield from activity["nodes"]
 
 
 def _askers(model: Mapping[str, Any]) -> tuple[str, ...]:
@@ -399,11 +440,17 @@ def _askers(model: Mapping[str, Any]) -> tuple[str, ...]:
         if node["kind"] == "approval":
             found.append(node["id"])
             continue
-        agents = [(node["id"], node["agent"])] if node["kind"] == "agent" else \
-            [(i, c) for i, _, c in _team_agents(node)] if node["kind"] == "team" else []  # a team's at any depth
+        agents = (
+            [(node["id"], node["agent"])]
+            if node["kind"] == "agent"
+            else [(i, c) for i, _, c in _team_agents(node)]
+            if node["kind"] == "team"
+            else []
+        )  # a team's at any depth
         for node_id, agent in agents:
-            if any(t.get("kind") == "capability" and t["id"] in asking_tools for t in agent["tools"]) or \
-                    any(s in asking_servers for s in agent["mcp_servers"]):
+            if any(t.get("kind") == "capability" and t["id"] in asking_tools for t in agent["tools"]) or any(
+                s in asking_servers for s in agent["mcp_servers"]
+            ):
                 found.append(node_id)
     return tuple(found)
 
@@ -446,14 +493,15 @@ def llm_tables(model: Mapping[str, Any]) -> dict[str, Any] | None:
     if failing:
         tables["failing_tools"] = failing
     reducers = {k["name"]: k["reducer"] for activity in model["activities"] for k in activity["keys"]}
-    memory = {rule[2]: reducers[rule[2]] == "append"
-              for rule in (*tool_approvals.values(), *server_approvals.values()) if rule[2] in reducers}
+    memory = {
+        rule[2]: reducers[rule[2]] == "append" for rule in (*tool_approvals.values(), *server_approvals.values()) if rule[2] in reducers
+    }
     if memory:
         tables["memory_keys"] = memory
     return tables
 
 
-def _agent_configs(model: Mapping[str, Any]):
+def _agent_configs(model: Mapping[str, Any]) -> Iterator[tuple[str, str, Mapping[str, Any]]]:
     """(node id, title, AgentConfig) of every agent turn: agent steps, team leads, a team's agent workers and the
     leads and workers of a team that is a worker, at any depth (what model.Agents held)."""
     for node in _steps(model):
@@ -463,7 +511,7 @@ def _agent_configs(model: Mapping[str, Any]):
             yield from _team_agents(node)
 
 
-def _team_agents(team: Mapping[str, Any]):
+def _team_agents(team: Mapping[str, Any]) -> Iterator[tuple[str, str, Mapping[str, Any]]]:
     yield team["id"], team["title"], team["lead"]
     for worker in team["workers"]:
         if worker["kind"] == "agent":

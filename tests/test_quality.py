@@ -16,10 +16,10 @@ import pytest
 
 from mbse_runtime import cli, compose, scheduler
 from mbse_runtime.clock import POLL
+from mbse_runtime.context import runtime as current
 from mbse_runtime.graph import Activity, Node
 from mbse_runtime.keys import Key, table
 from mbse_runtime.program import Manifest
-from mbse_runtime.context import runtime as current
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -27,8 +27,14 @@ HERE = pathlib.Path(__file__).resolve().parent
 def probe(mode: str, **env: str) -> subprocess.CompletedProcess[str]:
     base = {key: value for key, value in os.environ.items() if not key.startswith("MBSE_")}
     run = subprocess.run(
-        [sys.executable, str(HERE / "quality_probe.py"), mode], env={**base, "MBSE_TIME_SCALE": "0", **env},
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=180, cwd=HERE,
+        [sys.executable, str(HERE / "quality_probe.py"), mode],
+        env={**base, "MBSE_TIME_SCALE": "0", **env},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=180,
+        cwd=HERE,
     )
     assert run.returncode == 0, run.stderr
     return run

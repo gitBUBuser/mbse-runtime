@@ -13,8 +13,9 @@ still reaches the runtime they built.
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any
 
 CLI_WEBHOOK_PORT = 8765  # `python -m <pkg>`: the documented default port of webhook triggers and approval answers
 

@@ -14,10 +14,10 @@ from core_support import activity, chain, control, fails, keys, record, run, wit
 
 from mbse_runtime import compose, context, scheduler
 from mbse_runtime.clock import POLL
+from mbse_runtime.context import runtime as current
 from mbse_runtime.errors import BudgetExceeded, StepLimitError
 from mbse_runtime.graph import END, Activity, Catch, Node
 from mbse_runtime.keys import Key
-from mbse_runtime.context import runtime as current
 
 # --- a chain ------------------------------------------------------------------------------------------------------
 
@@ -136,8 +136,9 @@ def test_max_steps_counts_the_steps_that_start(length, fine):
         run(act)
     assert len(seen) == 4  # four ran; the fifth did not start
     assert isinstance(caught.value, RecursionError)
-    assert str(caught.value) == ("«activity» Main reached its step limit (4 steps; Max steps per run). "
-                                 "Raise the limit, or check for a loop that never ends.")
+    assert str(caught.value) == (
+        "«activity» Main reached its step limit (4 steps; Max steps per run). Raise the limit, or check for a loop that never ends."
+    )
 
 
 def test_a_run_counts_its_own_steps_against_its_own_limit():
@@ -169,15 +170,28 @@ def test_events_are_those_of_the_live_export():
     nodes = [Node("a", lambda s: {"log": ["a"], "x": 1}, id="node_a"), Node("route", lambda s: {}), writes("end")]
     run(activity(nodes, ("a", "route"), ("route", "end")), {"x": 0})
     assert [event["type"] for event in seen] == [
-        "state", "node_started", "node_finished", "state",
-        "node_started", "node_finished",  # nothing written: no state event
-        "node_started", "node_finished", "state",
+        "state",
+        "node_started",
+        "node_finished",
+        "state",
+        "node_started",
+        "node_finished",  # nothing written: no state event
+        "node_started",
+        "node_finished",
+        "state",
     ]
     assert without_order(seen[1]) == {"type": "node_started", "run_path": "Main#1", "activity": "Main", "node": "node_a"}
     finished = without_order(seen[2])
     assert isinstance(finished.pop("duration"), float)
-    assert finished == {"type": "node_finished", "run_path": "Main#1", "activity": "Main", "node": "node_a", "keys": ["log", "x"],
-                        "error": None, "next": ["route"]}
+    assert finished == {
+        "type": "node_finished",
+        "run_path": "Main#1",
+        "activity": "Main",
+        "node": "node_a",
+        "keys": ["log", "x"],
+        "error": None,
+        "next": ["route"],
+    }
     assert [event["seq"] for event in seen] == list(range(seen[0]["seq"], seen[0]["seq"] + len(seen)))
     assert seen[0]["values"] == {"x": 0}  # the input: only the keys given
     assert seen[3]["activity"] == "Main"
@@ -203,13 +217,20 @@ def test_a_caught_failure_finishes_the_node_once_with_the_error_and_its_handlers
 def test_node_finished_names_where_the_flow_goes_on():
     """`next`: the IDE lights the edges taken from it - a route's choice, an edge, a caught failure's handler, the end."""
     seen = record("node_finished")
-    nodes = [Node("a", lambda s: {"x": 1}, id="node_a"), Node("b", fails(ValueError("no")), id="node_b",
-                                                                catch=(Catch(("any",), "h", key=None),)),
-             Node("h", lambda s: {}, id="node_h"), Node("c", lambda s: {}, id="node_c")]
+    nodes = [
+        Node("a", lambda s: {"x": 1}, id="node_a"),
+        Node("b", fails(ValueError("no")), id="node_b", catch=(Catch(("any",), "h", key=None),)),
+        Node("h", lambda s: {}, id="node_h"),
+        Node("c", lambda s: {}, id="node_c"),
+    ]
     act = Activity("Main", keys(), nodes, edges=[("a", "b"), ("h", "c")], routes={"a": lambda s: "b"}, entries=("a",))
     asyncio.run(scheduler.run_activity(current(), act, {}))
     assert {event["node"]: event["next"] for event in seen} == {
-        "node_a": ["node_b"], "node_b": ["node_h"], "node_h": ["node_c"], "node_c": ["__end__"]}
+        "node_a": ["node_b"],
+        "node_b": ["node_h"],
+        "node_h": ["node_c"],
+        "node_c": ["__end__"],
+    }
 
 
 # --- context, threads, resources ----------------------------------------------------------------------------------
@@ -328,7 +349,6 @@ def test_node_hooks_are_called():
 def test_a_stop_iteration_in_a_sync_step_is_a_failure_not_a_hang():
     with pytest.raises(RuntimeError):
         run(activity([Node("a", lambda state: next(iter([])))]))
-
 
 
 # --- descriptions -------------------------------------------------------------------------------------------------

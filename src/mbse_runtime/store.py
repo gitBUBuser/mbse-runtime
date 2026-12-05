@@ -28,18 +28,23 @@ class StateStore(Protocol):
 
     def load_activity(self, activity: str, session: str = "") -> dict[str, Any] | None:
         """The saved state of an activity (a copy), None when nothing was saved."""
+        ...
 
     def save_activity(self, activity: str, state: dict[str, Any], session: str = "") -> None:
         """Saves the state of an activity (a copy is kept)."""
+        ...
 
     def put_request(self, request_id: str, data: dict[str, Any]) -> None:
         """Records a pending approval request."""
+        ...
 
     def remove_request(self, request_id: str) -> None:
         """Forgets a request (answered, expired or withdrawn); an unknown id changes nothing."""
+        ...
 
     def requests(self) -> list[dict[str, Any]]:
         """The recorded requests (copies), oldest first."""
+        ...
 
 
 class MemoryStore:

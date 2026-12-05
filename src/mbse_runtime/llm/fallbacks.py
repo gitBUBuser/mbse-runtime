@@ -34,4 +34,3 @@ def falls_back(triggers: tuple[str, ...], node_name: str, chain: list[str], erro
         return False
     print(f"[{node_name}] {chain[attempt]} failed ({found}): {error} - falling back to {chain[attempt + 1]}", file=sys.stderr)
     return True
-

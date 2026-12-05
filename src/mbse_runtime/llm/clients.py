@@ -8,7 +8,8 @@ EchoClient.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from mbse_runtime.llm.litellm_client import LiteLLMClient
 from mbse_runtime.llm.offline import EchoClient, FakeClient, ScriptedClient
@@ -19,8 +20,9 @@ if TYPE_CHECKING:
     from mbse_runtime.offline import Offline
 
 
-def make_client(config: RuntimeConfig, extra_for: Callable[[str], dict[str, Any]] | None = None,
-                offline: Offline | None = None) -> LLMClient:
+def make_client(
+    config: RuntimeConfig, extra_for: Callable[[str], dict[str, Any]] | None = None, offline: Offline | None = None
+) -> LLMClient:
     """The client for this configuration; `extra_for(agent)`: the provider options a live call passes unchanged;
     `offline`: the runtime's dry-run answers."""
     mode = config.llm_mode

@@ -10,7 +10,8 @@ keys them, as before."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 from mbse_runtime.llm.fallbacks import falls_back
 from mbse_runtime.llm.protocol import STRUCTURED_USAGE, LlmCall, Usage
@@ -27,8 +28,9 @@ async def _attempt(rt: Runtime, call: LlmCall) -> tuple[Any, Usage]:
     async with rt.llm.budget.limiter():
         model_client = rt.llm.client()
         if call.schema is None:
-            reply = await model_client.complete(call.node, call.model, call.system, call.messages, call.tools, prompt=call.prompt,
-                                                node_id=call.node_id)
+            reply = await model_client.complete(
+                call.node, call.model, call.system, call.messages, call.tools, prompt=call.prompt, node_id=call.node_id
+            )
             result: Any = reply
             usage = reply.usage
         else:  # complete_structured returns only the dict; the client reports what it used into this holder
@@ -36,8 +38,13 @@ async def _attempt(rt: Runtime, call: LlmCall) -> tuple[Any, Usage]:
             token = STRUCTURED_USAGE.set(holder)
             try:
                 result = await model_client.complete_structured(
-                    call.node, call.model, call.system, call.messages, call.schema,
-                    prompt=call.prompt, node_id=call.node_id,
+                    call.node,
+                    call.model,
+                    call.system,
+                    call.messages,
+                    call.schema,
+                    prompt=call.prompt,
+                    node_id=call.node_id,
                 )
             finally:
                 STRUCTURED_USAGE.reset(token)
@@ -47,8 +54,15 @@ async def _attempt(rt: Runtime, call: LlmCall) -> tuple[Any, Usage]:
 
 
 async def invoke(
-    rt: Runtime, node: str, system: str, messages: list[dict[str, Any]], *,
-    tools: list[ToolSpec] | None = None, schema: Any = None, prompt: str | None = None, node_id: str | None = None,
+    rt: Runtime,
+    node: str,
+    system: str,
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[ToolSpec] | None = None,
+    schema: Any = None,
+    prompt: str | None = None,
+    node_id: str | None = None,
     parts: Sequence[Mapping[str, str]] | None = None,
 ) -> Any:
     """One model call (a `Reply`, or the dict of a structured call) through the agent's model chain. It counts once
@@ -59,12 +73,13 @@ async def invoke(
     for attempt, model in enumerate(chain):
         try:
             result, usage = await _attempt(rt, LlmCall(node, model, system, messages, tools, schema, prompt, node_id or ""))
-            break
         except Exception as error:
             if not falls_back(rt.llm.fallback_triggers(agent), node, chain, error, attempt):
                 raise
-    rt.llm.budget.done(node, usage, model=model, context=agent_context(system, messages, parts))
-    return result
+        else:
+            rt.llm.budget.done(node, usage, model=model, context=agent_context(system, messages, parts))
+            return result
+    raise RuntimeError(f"no model configured for {agent}")
 
 
 def agent_context(system: str, messages: list[dict[str, Any]], parts: Sequence[Mapping[str, str]] | None = None) -> list[dict[str, str]]:
@@ -89,4 +104,3 @@ def _messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
             text = "(calls " + ", ".join(names) + ")"
         parts.append({"role": str(message.get("role", "")), "text": text if isinstance(text, str) else str(text or "")})
     return parts
-

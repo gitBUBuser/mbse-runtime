@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import weakref
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, AsyncIterator
+from typing import TYPE_CHECKING, Any
 
 from mbse_runtime import context
 from mbse_runtime.errors import BudgetExceeded, RunBudgetExceeded
@@ -87,10 +88,13 @@ class Budget:
         bucket["tokens"] += (usage.input_tokens or 0) + (usage.output_tokens or 0)
         bucket["cost"] += usage.cost or 0.0
         running = context.current_node()
-        call = {"input_tokens": usage.input_tokens or 0, "output_tokens": usage.output_tokens or 0,
-                "cached_tokens": usage.cached_tokens or 0, "cost": usage.cost or 0.0}
-        self._rt.events.emit("llm_usage", node=running.id if running is not None else node, step=node, **totals,
-                             call=call, **details)
+        call = {
+            "input_tokens": usage.input_tokens or 0,
+            "output_tokens": usage.output_tokens or 0,
+            "cached_tokens": usage.cached_tokens or 0,
+            "cost": usage.cost or 0.0,
+        }
+        self._rt.events.emit("llm_usage", node=running.id if running is not None else node, step=node, **totals, call=call, **details)
 
     def read_settings(self) -> None:
         """The budgets and the concurrency limit, read when a run starts so that their overrides are listed then."""
@@ -99,7 +103,7 @@ class Budget:
         self._rt.settings.setting("limits.llm_concurrency", parse=int)
 
     @asynccontextmanager
-    async def limiter(self) -> AsyncIterator[None]:
+    async def limiter(self) -> AsyncGenerator[None, None]:
         """Holds one of the `limits.llm_concurrency` places while a model call is in flight (no limit: no wait)."""
         limit = self._rt.settings.setting("limits.llm_concurrency", parse=int)
         if not limit or limit < 1:

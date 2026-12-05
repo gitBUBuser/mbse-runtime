@@ -15,7 +15,8 @@ run the step's scripted answer.
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from mbse_runtime import usercode
 from mbse_runtime.handlers import LoadContext, StepFunction
@@ -44,20 +45,30 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     inputs = [(i["name"], compile_value(i["value"], load.expressions, where=f"{title}: {i['name']}")) for i in node["inputs"]]
     pins = {o["pin"]: o["key"] for o in node["outputs"]}
     patch = node.get("patch")
+    patch_spec: tuple[Callable[[Mapping[str, Any]], Any], str, tuple[str, ...], tuple[tuple[Any, Any], ...]] | None = None
     if patch is not None:
-        patch_value = compile_value(patch["value"], load.expressions, where=f"{title}: patch")
-        signature = patch["signature"]
-        patch_pins = tuple(patch["pins"])
-        examples = tuple((e["inputs"], e["expected"]) for e in patch["examples"])
+        patch_spec = (
+            compile_value(patch["value"], load.expressions, where=f"{title}: patch"),
+            patch["signature"],
+            tuple(patch["pins"]),
+            tuple((e["inputs"], e["expected"]) for e in patch["examples"]),
+        )
 
     def run_pins(state: Mapping[str, Any]) -> dict[str, Any]:
         arguments = {name: value(state) for name, value in inputs}
-        if patch is None:
+        if patch_spec is None:
             result = usercode.run_code(title, function, arguments, source)
         else:
+            patch_value, signature, patch_pins, examples = patch_spec
             result = usercode.run_code(
-                title, function, arguments, source,
-                patch=usercode.bound_text(patch_value(state)), signature=signature, pins=patch_pins, examples=examples,
+                title,
+                function,
+                arguments,
+                source,
+                patch=usercode.bound_text(patch_value(state)),
+                signature=signature,
+                pins=patch_pins,
+                examples=examples,
             )
         if not pins:
             return {}  # no output is written to a key

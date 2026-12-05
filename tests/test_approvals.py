@@ -23,8 +23,17 @@ from mbse_runtime.context import runtime as current
 
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch, tmp_path):
-    for name in ("MBSE_APPROVAL", "MBSE_IDE", "MBSE_TIME_SCALE", "MBSE_APPROVAL_TIMEOUT", "MBSE_APPROVAL_ON_TIMEOUT",
-                 "MBSE_APPROVAL_CHANNELS", "MBSE_APPROVAL_AUDIT_FILE", "MBSE_APPROVAL_WEBHOOK_URL", "MBSE_WEBHOOK_PORT"):
+    for name in (
+        "MBSE_APPROVAL",
+        "MBSE_IDE",
+        "MBSE_TIME_SCALE",
+        "MBSE_APPROVAL_TIMEOUT",
+        "MBSE_APPROVAL_ON_TIMEOUT",
+        "MBSE_APPROVAL_CHANNELS",
+        "MBSE_APPROVAL_AUDIT_FILE",
+        "MBSE_APPROVAL_WEBHOOK_URL",
+        "MBSE_WEBHOOK_PORT",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("MBSE_CONFIG", str(tmp_path / "none.toml"))
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
@@ -359,7 +368,7 @@ class Receiver:
         owner = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self):  # noqa: N802
+            def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 owner.posts.append(({k.lower(): v for k, v in self.headers.items()}, self.rfile.read(length)))
                 self.send_response(200)

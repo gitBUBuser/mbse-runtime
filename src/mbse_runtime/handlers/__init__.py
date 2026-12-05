@@ -18,10 +18,11 @@ Adding a node kind: one module here with `build`, one line in `_registry`, one `
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Mapping, Union
+from typing import Any
 
-StepFunction = Callable[[Mapping[str, Any]], Union[dict[str, Any], None, Awaitable[Union[dict[str, Any], None]]]]
+StepFunction = Callable[[Mapping[str, Any]], dict[str, Any] | Awaitable[dict[str, Any] | None] | None]
 Builder = Callable[[Mapping[str, Any], "LoadContext"], StepFunction]
 
 

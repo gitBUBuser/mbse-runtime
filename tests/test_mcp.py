@@ -64,10 +64,16 @@ def server(tmp_path, monkeypatch):
     note.write_text("v1", encoding="utf-8")
     monkeypatch.setenv("MBSE_MCP", "live")
     monkeypatch.setenv("MBSE_LLM", "claude")
-    current().mcp.configure({"demo": {
-        "transport": "stdio", "command": sys.executable, "args": [str(script)],
-        "env": {"STARTS_FILE": str(starts), "NOTE_FILE": str(note)},
-    }})
+    current().mcp.configure(
+        {
+            "demo": {
+                "transport": "stdio",
+                "command": sys.executable,
+                "args": [str(script)],
+                "env": {"STARTS_FILE": str(starts), "NOTE_FILE": str(note)},
+            }
+        }
+    )
 
     class Handle:
         def count(self) -> int:
@@ -81,6 +87,7 @@ def server(tmp_path, monkeypatch):
 
 def in_run(coro_fn):
     """Runs `coro_fn()` as a top-level run: resources set, closed at the end (failed runs too)."""
+
     async def go():
         run = context.RunInfo(path="T#1", activity="T")
         token = context.RUN.set(run)
@@ -89,6 +96,7 @@ def in_run(coro_fn):
         finally:
             context.RUN.reset(token)
             await run.resources.aclose()
+
     return asyncio.run(go())
 
 
@@ -99,8 +107,7 @@ def test_offline_stubs_equal_the_dry_run(monkeypatch):
     assert asyncio.run(m.load_mcp_tools(["x"])) == []
     assert asyncio.run(m.mcp_read_resource("x", "memo://note")) == "[read memo://note]"
     assert asyncio.run(m.mcp_call_tool("x", "add", {"a": 1})) == "[call add]"
-    assert asyncio.run(m.mcp_get_prompt("x", "review", {"code": "a draft", "tone": "dry"})) == \
-        "[prompt review(code = a draft, tone = dry)]"
+    assert asyncio.run(m.mcp_get_prompt("x", "review", {"code": "a draft", "tone": "dry"})) == "[prompt review(code = a draft, tone = dry)]"
     assert asyncio.run(m.mcp_get_prompt("x", "p", {})) == "[prompt p()]"
 
 
@@ -110,6 +117,7 @@ def test_six_reads_in_one_run_start_one_server(server):
             assert await m.mcp_read_resource("demo", "memo://note") == "v1"
         got = await asyncio.gather(*(m.mcp_read_resource("demo", f"memo://item/{i}") for i in range(3)))
         assert got == ["item 0", "item 1", "item 2"]
+
     in_run(body)
     assert server.count() == 1
 
@@ -117,6 +125,7 @@ def test_six_reads_in_one_run_start_one_server(server):
 def test_two_runs_start_two_servers(server):
     async def body():
         await m.mcp_read_resource("demo", "memo://note")
+
     in_run(body)
     in_run(body)
     assert server.count() == 2
@@ -127,6 +136,7 @@ def test_reads_are_not_cached_within_a_run(server):
         assert await m.mcp_read_resource("demo", "memo://note") == "v1"
         server.write_note("v2")
         assert await m.mcp_read_resource("demo", "memo://note") == "v2"
+
     in_run(body)
 
 
@@ -155,6 +165,7 @@ def test_outside_a_run_each_call_starts_its_own_server(server):
         await m.mcp_read_resource("demo", "memo://note")
         await m.mcp_read_resource("demo", "memo://note")
         return await m.mcp_call_tool("demo", "add", {"a": 1, "b": 2})
+
     assert asyncio.run(body()) == "3 (call 1)"
     assert server.count() == 3
 
@@ -173,6 +184,7 @@ def test_tools_become_toolspecs_and_share_the_run_session(server):
         # stateful server: the same session sees the earlier call
         assert await add.ainvoke({"a": 1, "b": 1}) == "2 (call 2)"
         return tools
+
     in_run(body)
     assert server.count() == 1
 
@@ -184,6 +196,7 @@ def test_tool_listing_is_cached_per_run(server):
         first = srv.tools
         await m.load_mcp_tools(["demo"])
         assert srv.tools is first
+
     in_run(body)
 
 
@@ -191,6 +204,7 @@ def test_is_error_result_comes_back_as_text(server):
     async def body():
         text = await m.mcp_call_tool("demo", "boom", {})
         assert "kaput" in text
+
     in_run(body)
 
 
@@ -200,14 +214,14 @@ def test_non_text_blocks_and_empty_errors():
     image = types.ImageContent(type="image", data="AAAA", mimeType="image/png")
     text = types.TextContent(type="text", text="hi")
     assert m._result_text(types.CallToolResult(content=[text, image])) == "hi\n[image image/png]"
-    assert m._result_text(types.CallToolResult(content=[], isError=True)) == \
-        "MCP tool returned an error with empty content."
+    assert m._result_text(types.CallToolResult(content=[], isError=True)) == "MCP tool returned an error with empty content."
 
 
 def test_prompt_text_shaping(server):
     async def body():
         assert await m.mcp_get_prompt("demo", "review", {"code": "x = 1"}) == "Review: x = 1"
         assert await m.mcp_get_prompt("demo", "convo", {}) == "user: hi\n\nassistant: hello"
+
     in_run(body)
 
 
@@ -224,6 +238,7 @@ def test_a_server_that_fails_to_start_raises_once_and_is_not_retried(tmp_path, m
                 await m.mcp_read_resource("bad", "memo://x")
             assert failures.category(info.value, "llm") == "tool"  # a tool failure even under an agent step
             assert "bad" in str(info.value)
+
     in_run(body)
 
 
@@ -239,7 +254,7 @@ def test_unknown_server_and_overrides(monkeypatch):
 
 # ---------------------------------------------------------------- resource triggers
 
-PUSH_SERVER = '''
+PUSH_SERVER = """
 import asyncio, sys
 import mcp.server.stdio
 import mcp.types as types
@@ -273,7 +288,7 @@ async def main():
         await server.run(r, w, server.create_initialization_options())
 
 asyncio.run(main())
-'''
+"""
 
 
 def test_resource_trigger_rereads_on_every_update(tmp_path, monkeypatch):
@@ -290,6 +305,7 @@ def test_resource_trigger_rereads_on_every_update(tmp_path, monkeypatch):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
     asyncio.run(body())
 
 
@@ -310,6 +326,7 @@ def test_resource_trigger_polls_when_subscriptions_are_unsupported(server, monke
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
     asyncio.run(body())
 
 
@@ -323,11 +340,13 @@ def test_resource_trigger_offline_polls(monkeypatch):
 
         async def read():
             return box["v"]
+
         task = asyncio.create_task(m.subscribe_resource(current(), "x", "memo://n", read, events))
         await asyncio.sleep(0.2)
         box["v"] = 2
         assert await asyncio.wait_for(events.get(), 10) == "2"
         task.cancel()
+
     asyncio.run(body())
 
 
@@ -380,6 +399,7 @@ def test_network_transports(tmp_path, monkeypatch, transport, mode, path):
             assert await m.mcp_read_resource("net", "memo://note") == "net note"
             tools = await m.load_mcp_tools(["net"])
             assert await tools[0].ainvoke({"text": "hi"}) == "echo hi"
+
         in_run(body)
     finally:
         proc.terminate()

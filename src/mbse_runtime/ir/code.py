@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
-from typing import Any, Callable, Mapping, Protocol
+from collections.abc import Callable, Mapping
+from typing import Any, Protocol
 
 from mbse_runtime.toolspec import ToolSpec
 
@@ -24,15 +25,19 @@ from mbse_runtime.toolspec import ToolSpec
 class CodeProvider(Protocol):
     def function(self, ref: Mapping[str, str]) -> Callable[..., Any]:
         """The callable for `{"module": "steps.x", "function": "x"}`."""
+        ...
 
     def tool(self, capability: Mapping[str, Any]) -> ToolSpec:
         """The tool of a `kind: "tool"` capability."""
+        ...
 
     def resource(self, capability: Mapping[str, Any]) -> Callable[..., Any]:
         """The function of a `kind: "resource"` capability: called with the URI template's parameters, returns text."""
+        ...
 
     def prompt(self, capability: Mapping[str, Any]) -> Callable[..., Any]:
         """The function of a `kind: "prompt"` capability: called with its arguments, returns text."""
+        ...
 
 
 class LiveCode:
@@ -82,7 +87,9 @@ class ScriptedCode:
         from mbse_runtime import offline
 
         return offline.ScriptedTool(
-            capability["name"], _answers(capability), description=capability.get("description") or "",
+            capability["name"],
+            _answers(capability),
+            description=capability.get("description") or "",
             parameters=capability.get("parameters"),
         )
 

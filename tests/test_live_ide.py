@@ -10,12 +10,12 @@ from typing import Any
 import pytest
 from core_support import IDE, activity, keys, run, wire, without_order
 
-from mbse_runtime import ide, approvals, compose, context, errors, runner
+from mbse_runtime import approvals, compose, context, errors, ide, runner
 from mbse_runtime.clock import POLL
 from mbse_runtime.compose import Team
+from mbse_runtime.context import runtime as current
 from mbse_runtime.graph import Activity, Node
 from mbse_runtime.keys import Key, table
-from mbse_runtime.context import runtime as current
 
 
 async def until(condition, limit: int = 500) -> None:
@@ -100,15 +100,28 @@ def test_a_map_item_names_its_team_step_and_a_call_worker_adds_nothing(live):
         await compose.call(inner, state)
         return {}
 
-    team = Team("crew", "map", workers=(Node("sub", worker, id="sub-id"),), over="items", item_key="item",
-                aggregate=lambda state: {"team_updates": []})
+    team = Team(
+        "crew",
+        "map",
+        workers=(Node("sub", worker, id="sub-id"),),
+        over="items",
+        item_key="item",
+        aggregate=lambda state: {"team_updates": []},
+    )
 
     async def step(state):
         final = await compose.run_team(team, state)
         return compose.merge_updates(final.get("team_updates", []))
 
-    team_keys = table([Key("items", []), Key("item", None), Key("team_item", 0), Key("team_results", [], reducer="append"),
-                       Key("team_updates", [], reducer="append")])
+    team_keys = table(
+        [
+            Key("items", []),
+            Key("item", None),
+            Key("team_item", 0),
+            Key("team_results", [], reducer="append"),
+            Key("team_updates", [], reducer="append"),
+        ]
+    )
     run(activity([Node("crew", step, id="crew-id")], entries=("crew",), keys=team_keys), {"items": ["p", "q"]}, path="Main#1")
     assert seen == [("crew-id",), ("crew-id",)]
 
@@ -179,9 +192,18 @@ def test_an_answer_from_another_channel_settles_the_ides_question(live):
     answer, request_id = asyncio.run(scenario())
     assert answer == "yes"
     settled = of(live, "approval_settled")
-    assert [without_order(e) for e in settled] == [{"type": "approval_settled", "run_path": "Main#1", "request": request_id,
-                                                     "node": "n", "state": "answered", "answer": "yes", "by": "ann",
-                                                     "channel": "webhook"}]
+    assert [without_order(e) for e in settled] == [
+        {
+            "type": "approval_settled",
+            "run_path": "Main#1",
+            "request": request_id,
+            "node": "n",
+            "state": "answered",
+            "answer": "yes",
+            "by": "ann",
+            "channel": "webhook",
+        }
+    ]
 
 
 def test_an_expired_question_is_settled_for_the_ide(live, monkeypatch):
@@ -214,8 +236,11 @@ def test_an_expired_question_that_fails_says_so(live, monkeypatch):
 
 def test_the_overrides_event_names_the_models_budgets_and_approvals_in_force(live, monkeypatch, tmp_path):
     path = tmp_path / "mbse.toml"
-    path.write_text('[models]\ndefault = "openai/gpt-4o-mini"\n\n[models.agents]\nWriter = "anthropic/claude-haiku-5-5"\n\n'
-                    '[budgets]\nllm_calls_per_run = 7\n\n[approvals]\ntimeout = "30m"\n', encoding="utf-8")
+    path.write_text(
+        '[models]\ndefault = "openai/gpt-4o-mini"\n\n[models.agents]\nWriter = "anthropic/claude-haiku-5-5"\n\n'
+        '[budgets]\nllm_calls_per_run = 7\n\n[approvals]\ntimeout = "30m"\n',
+        encoding="utf-8",
+    )
     monkeypatch.setenv("MBSE_CONFIG", str(path))
     monkeypatch.setenv("MBSE_MAP_CONCURRENCY", "2")
     current().settings.reload()

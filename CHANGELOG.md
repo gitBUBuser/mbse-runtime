@@ -21,6 +21,8 @@ The project has no releases yet. This file summarises what the runtime does so f
 - The IDE channel: a loopback socket protocol with commands (load, fire, answer, stop, pause, resume, stepping,
   breakpoints) and events, specified in `protocol/PROTOCOL.md` and `protocol/events.schema.json`. A warm process keeps
   Python started between runs.
+- Read-only keys: a key marked `read_only` in `model.json` (an `in` parameter of an activity) keeps the caller's input; a step's
+  write to it (its result, a caught error's key) raises `ReadOnlyKeyError`. A trigger's payload and a call's arguments still set it.
 - Settings from `mbse.toml` and the environment, lifecycle hooks in `hooks.py`.
 - A semantics contract suite (`contracts/`) that states what a run does as rules.
 - An example, `examples/self_healing_import`, that repairs its own Python step and rewrites an agent's instructions

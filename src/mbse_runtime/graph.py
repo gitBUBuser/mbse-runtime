@@ -14,8 +14,9 @@ to several. `Activity` rejects a description that relies on more.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
 
 from mbse_runtime.keys import Key
 
@@ -34,8 +35,6 @@ class Retry:
     interval: float
     backoff: float = 2.0
     on: tuple[str, ...] = ("any",)
-
-
 
 
 @dataclass(frozen=True)
@@ -206,7 +205,8 @@ class Activity:
 
         out: dict[str, list[str]] = {}
         incoming: dict[str, list[str]] = {}
-        for source, target in self.edges:
+        for raw_source, target in self.edges:
+            source: Any = raw_source
             if not isinstance(source, str):
                 raise ValueError(f"{prefix}an edge from {source!r}: a source is one node name (use a join)")
             known(source, "an edge", end=False)
@@ -251,11 +251,15 @@ class Activity:
             ways_in = len(incoming.get(node.name, ()))
             if isinstance(node, Node):
                 if ways_out > 1 and node.name not in self.routes:
-                    raise ValueError(f"{prefix}step {node.name!r} has {ways_out} outgoing edges: "
-                                     "use a fork to run several flows, or a router to choose one")
+                    raise ValueError(
+                        f"{prefix}step {node.name!r} has {ways_out} outgoing edges: "
+                        "use a fork to run several flows, or a router to choose one"
+                    )
                 if ways_in > 1:
-                    raise ValueError(f"{prefix}step {node.name!r} has {ways_in} incoming flows: "
-                                     "use a merge (one flow at a time) or a join (all together) in front of it")
+                    raise ValueError(
+                        f"{prefix}step {node.name!r} has {ways_in} incoming flows: "
+                        "use a merge (one flow at a time) or a join (all together) in front of it"
+                    )
             elif node.kind == "fork":
                 if ways_out < 1:
                     raise ValueError(f"{prefix}fork {node.name!r} has no outgoing edge")

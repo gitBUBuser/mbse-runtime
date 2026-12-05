@@ -7,8 +7,10 @@ import asyncio
 import contextlib
 import json
 import logging
+from collections.abc import Iterator
 from importlib import resources
-from typing import Any, Iterator
+from itertools import pairwise
+from typing import Any
 
 import jsonschema
 
@@ -27,19 +29,23 @@ def undescribed(event: dict[str, Any]) -> list[str]:
     line, cut = ide.encode(event)
     if cut:
         return []
-    return [f"event {event.get('seq')} ({event.get('type')}) {error.json_path}: {error.message}"
-            for error in _EVENTS.iter_errors(json.loads(line))]
+    return [
+        f"event {event.get('seq')} ({event.get('type')}) {error.json_path}: {error.message}"
+        for error in _EVENTS.iter_errors(json.loads(line))
+    ]
 
 
 def keys(*more: Key) -> dict[str, Key]:
-    return table([
-        Key("x", 0),
-        Key("y", 0),
-        Key("log", [], reducer="append"),
-        Key("seen", {}, reducer="merge"),
-        Key("error", {}),
-        *more,
-    ])
+    return table(
+        [
+            Key("x", 0),
+            Key("y", 0),
+            Key("log", [], reducer="append"),
+            Key("seen", {}, reducer="merge"),
+            Key("error", {}),
+            *more,
+        ]
+    )
 
 
 def writes(name: str, **update: Any) -> Node:
@@ -69,7 +75,7 @@ def activity(nodes: list[Node | Control], *edges: Any, entries: tuple[str, ...] 
 
 def chain(length: int, **options: Any) -> Activity:
     names = [f"s{i:03}" for i in range(1, length + 1)]
-    return activity([writes(name) for name in names], *zip(names, names[1:]), entries=(names[0],), **options)
+    return activity([writes(name) for name in names], *pairwise(names), entries=(names[0],), **options)
 
 
 def run(act: Activity, state: dict[str, Any] | None = None, **options: Any) -> dict[str, Any]:

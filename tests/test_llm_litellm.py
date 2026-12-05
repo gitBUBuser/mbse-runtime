@@ -14,9 +14,8 @@ from core_support import main_with
 from llm_support import clean, message, real_settings, tool_spec, with_settings
 
 from mbse_runtime import llm
-from mbse_runtime.errors import LlmError
 from mbse_runtime.context import runtime as current
-
+from mbse_runtime.errors import LlmError
 
 OUT = {  # a structured answer is a JSON Schema
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -72,9 +71,14 @@ def test_no_system_message_without_instructions(monkeypatch):
     assert [m["role"] for m in mock.calls[0]["messages"]] == ["user"]
 
 
-@pytest.mark.parametrize("given, sent", [
-    ("claude-sonnet-5-5", "anthropic/claude-sonnet-5-5"), ("openai/gpt-5", "openai/gpt-5"), ("gpt-5", "gpt-5"),
-])
+@pytest.mark.parametrize(
+    "given, sent",
+    [
+        ("claude-sonnet-5-5", "anthropic/claude-sonnet-5-5"),
+        ("openai/gpt-5", "openai/gpt-5"),
+        ("gpt-5", "gpt-5"),
+    ],
+)
 def test_model_names_are_read_in_litellm_form(monkeypatch, given, sent):
     mock = Mock(monkeypatch, message("x"))
     current().llm.configure(default_model=given)
@@ -94,7 +98,11 @@ def test_the_agents_own_model_the_data_binding_and_the_settings(monkeypatch):
     run(llm.call_llm("Agent", "p", {}))
     run(llm.call_llm("Other", "p", {}))
     assert [c["model"] for c in mock.calls] == [
-        "anthropic/claude-own", "anthropic/claude-a", "openai/from-data", "openai/from-toml", "openai/default-toml",
+        "anthropic/claude-own",
+        "anthropic/claude-a",
+        "openai/from-data",
+        "openai/from-toml",
+        "openai/default-toml",
     ]
 
 
@@ -131,8 +139,9 @@ def test_tools_go_out_openai_shaped_and_tool_calls_are_parsed(monkeypatch):
     tool = tool_spec("search", "found", seen)
     tool.parameters = {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
     assert run(llm.call_llm_with_tools("Agent", "p", {}, [tool])) == "The answer"
-    assert mock.calls[0]["tools"] == [{"type": "function", "function": {
-        "name": "search", "description": "The search tool", "parameters": tool.parameters}}]
+    assert mock.calls[0]["tools"] == [
+        {"type": "function", "function": {"name": "search", "description": "The search tool", "parameters": tool.parameters}}
+    ]
     assert "tool_choice" not in mock.calls[0]
     assert seen == [("search", {"query": "x", "limit": 2})]
     followup = mock.calls[1]["messages"]
@@ -154,8 +163,14 @@ def test_usage_cached_tokens_and_cost_are_reported_and_emitted(monkeypatch, _liv
     events = [e for e in _live if e["type"] == "llm_usage"]
     last = events[-1]
     assert {name: last[name] for name in ("type", "node", "step", "calls", "input_tokens", "output_tokens", "cached_tokens", "cost")} == {
-        "type": "llm_usage", "node": "Agent", "step": "Agent", "calls": 2, "input_tokens": 240, "output_tokens": 60,
-        "cached_tokens": 160, "cost": 0.025,
+        "type": "llm_usage",
+        "node": "Agent",
+        "step": "Agent",
+        "calls": 2,
+        "input_tokens": 240,
+        "output_tokens": 60,
+        "cached_tokens": 160,
+        "cost": 0.025,
     }  # node: the running step's id (none runs here: the agent's name)
     assert last["call"] == {"input_tokens": 120, "output_tokens": 30, "cached_tokens": 80, "cost": 0.0125}  # this call's own
     assert last["model"] and last["context"][0] == {"role": "system", "text": "p"}
@@ -213,7 +228,8 @@ def test_structured_output_asks_for_the_json_schema_and_validates(monkeypatch, _
     assert result == {"reply": "hi", "count": 4}
     (call,) = mock.calls
     assert call["response_format"] == {
-        "type": "json_schema", "json_schema": {"name": "Out", "schema": {k: v for k, v in OUT.items() if k != "$schema"}, "strict": False},
+        "type": "json_schema",
+        "json_schema": {"name": "Out", "schema": {k: v for k, v in OUT.items() if k != "$schema"}, "strict": False},
     }
     assert "tool_choice" not in call and "tools" not in call and "fallbacks" not in call
     assert call["messages"][1]["content"].endswith("Draft answer (structure it into the fields):\na draft")
@@ -275,19 +291,23 @@ def test_the_last_model_failing_raises(monkeypatch):
         run(llm.call_llm("Agent", "p", {}))
 
 
-@pytest.mark.parametrize("error, trigger", [
-    (litellm.RateLimitError("x", "p", "m"), "rate-limit"),
-    (litellm.InternalServerError("x", "p", "m"), "server-error"),
-    (litellm.ServiceUnavailableError("x", "p", "m"), "server-error"),
-    (litellm.Timeout("x", "m", "p"), "timeout"),
-    (litellm.APIConnectionError("x", "p", "m"), "timeout"),
-    (asyncio.TimeoutError(), "timeout"),
-    (litellm.BadRequestError("x", "m", "p"), None),
-    (litellm.AuthenticationError("x", "p", "m"), None),
-    (ValueError("x"), None),
-])
+@pytest.mark.parametrize(
+    "error, trigger",
+    [
+        (litellm.RateLimitError("x", "p", "m"), "rate-limit"),
+        (litellm.InternalServerError("x", "p", "m"), "server-error"),
+        (litellm.ServiceUnavailableError("x", "p", "m"), "server-error"),
+        (litellm.Timeout("x", "m", "p"), "timeout"),
+        (litellm.APIConnectionError("x", "p", "m"), "timeout"),
+        (asyncio.TimeoutError(), "timeout"),
+        (litellm.BadRequestError("x", "m", "p"), None),
+        (litellm.AuthenticationError("x", "p", "m"), None),
+        (ValueError("x"), None),
+    ],
+)
 def test_triggers_come_from_litellms_exception_classes(error, trigger):
     from mbse_runtime.llm import fallbacks
+
     assert fallbacks.trigger(error) == trigger
 
 
@@ -378,11 +398,14 @@ def _toml(tmp_path, monkeypatch, text: str) -> None:
     current().settings.reload()
 
 
-@pytest.mark.parametrize(("text", "expected"), [
-    ('[models]\nfallbacks = ["openai/b"]\n', ["anthropic/claude-a", "openai/b"]),  # the list: every agent
-    ('[models.fallbacks]\n"Agent" = ["openai/c"]\n', ["anthropic/claude-a", "openai/c"]),  # the table: by title
-    ('[models.fallbacks]\n"Other" = ["openai/c"]\n', ["anthropic/claude-a"]),  # another agent's: none for this one
-])
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('[models]\nfallbacks = ["openai/b"]\n', ["anthropic/claude-a", "openai/b"]),  # the list: every agent
+        ('[models.fallbacks]\n"Agent" = ["openai/c"]\n', ["anthropic/claude-a", "openai/c"]),  # the table: by title
+        ('[models.fallbacks]\n"Other" = ["openai/c"]\n', ["anthropic/claude-a"]),  # another agent's: none for this one
+    ],
+)
 def test_mbse_toml_fallbacks_fire_for_an_agent_without_fallbacks_in_the_model(monkeypatch, tmp_path, text, expected):
     _toml(tmp_path, monkeypatch, text)
     errors = [litellm.RateLimitError("slow down", "anthropic", "claude-a")]

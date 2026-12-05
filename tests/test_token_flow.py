@@ -62,8 +62,10 @@ def test_two_branches_writing_one_plain_key_raise_even_with_equal_values():
     act = fork_join(Node("a", lambda s: {"x": 1}, title="First"), Node("b", lambda s: {"x": 1}, title="Second"))
     with pytest.raises(ParallelWriteError) as caught:
         run(act)
-    assert str(caught.value) == ("'First' and 'Second' both wrote 'x' in parallel branches. "
-                                 "Give the key a reducer (append or merge), or let one step run after the other.")
+    assert str(caught.value) == (
+        "'First' and 'Second' both wrote 'x' in parallel branches. "
+        "Give the key a reducer (append or merge), or let one step run after the other."
+    )
     assert seen == []
 
 
@@ -125,10 +127,29 @@ def test_the_end_state_does_not_depend_on_timing():
 
 
 def test_a_nested_fork_in_a_branch_joins_inside_it_before_the_outer_join():
-    nodes = [control("f1", "fork"), writes("A"), control("f2", "fork"), after("B", 0.02), writes("C"), control("j2", "join"),
-             writes("D"), control("j1", "join"), writes("E")]
-    edges = [("f1", "A"), ("f1", "f2"), ("f2", "B"), ("f2", "C"), ("B", "j2"), ("C", "j2"), ("j2", "D"), ("A", "j1"), ("D", "j1"),
-             ("j1", "E")]
+    nodes = [
+        control("f1", "fork"),
+        writes("A"),
+        control("f2", "fork"),
+        after("B", 0.02),
+        writes("C"),
+        control("j2", "join"),
+        writes("D"),
+        control("j1", "join"),
+        writes("E"),
+    ]
+    edges = [
+        ("f1", "A"),
+        ("f1", "f2"),
+        ("f2", "B"),
+        ("f2", "C"),
+        ("B", "j2"),
+        ("C", "j2"),
+        ("j2", "D"),
+        ("A", "j1"),
+        ("D", "j1"),
+        ("j1", "E"),
+    ]
     assert run(activity(nodes, *edges, entries=("f1",)))["log"] == ["A", "B", "C", "D", "E"]
 
 
@@ -181,8 +202,14 @@ def test_an_activity_final_cancels_a_running_branch_and_drops_its_writes():
             ran.append("stopped")
         return {"log": ["slow"]}
 
-    nodes = [control("f", "fork"), writes("a"), control("stop", "activity_final"), Node("slow", slow), writes("quick"),
-             control("end", "flow_final")]
+    nodes = [
+        control("f", "fork"),
+        writes("a"),
+        control("stop", "activity_final"),
+        Node("slow", slow),
+        writes("quick"),
+        control("end", "flow_final"),
+    ]
     act = activity(nodes, ("f", "quick"), ("f", "a"), ("f", "slow"), ("quick", "end"), ("a", "stop"), entries=("f",))
     out = run_nested(act)
     assert out["log"] == ["quick", "a"]  # quick ended before: kept; slow's writes never were
@@ -317,12 +344,24 @@ def test_a_route_that_returns_a_list_fails_the_step_at_run_time():
 
 def test_the_flow_event_names_each_control_node_a_token_passes():
     seen = record("flow")
-    nodes = [Control("f", "fork", id="n_f"), writes("a"), writes("b"), Control("j", "join", id="n_j"), Control("m", "merge", id="n_m"),
-             Control("x", "flow_final", id="n_x"), Node("c", lambda s: {}, id="n_c"), Control("stop", "activity_final", id="n_stop")]
+    nodes = [
+        Control("f", "fork", id="n_f"),
+        writes("a"),
+        writes("b"),
+        Control("j", "join", id="n_j"),
+        Control("m", "merge", id="n_m"),
+        Control("x", "flow_final", id="n_x"),
+        Node("c", lambda s: {}, id="n_c"),
+        Control("stop", "activity_final", id="n_stop"),
+    ]
     act = activity(nodes, ("f", "a"), ("f", "b"), ("a", "j"), ("b", "j"), ("j", "m"), ("m", "c"), ("c", "stop"), entries=("f",))
     run(act)
     assert [(e["node"], e["kind"], e["next"]) for e in seen] == [
-        ("n_f", "fork", ["a", "b"]), ("n_j", "join", ["n_m"]), ("n_m", "merge", ["n_c"]), ("n_stop", "activity_final", [])]
+        ("n_f", "fork", ["a", "b"]),
+        ("n_j", "join", ["n_m"]),
+        ("n_m", "merge", ["n_c"]),
+        ("n_stop", "activity_final", []),
+    ]
     ended = record("flow")
     run(activity([writes("a"), Control("x", "flow_final", id="n_x")], ("a", "x")))
     assert [(e["node"], e["kind"], e["next"]) for e in ended] == [("n_x", "flow_final", [])]
@@ -347,22 +386,30 @@ def broken(nodes, *edges, **options):
     [
         (broken([writes("a"), writes("b"), writes("c")], ("a", "b"), ("a", "c")), "step 'a' has 2 outgoing edges"),
         (broken([writes("a"), writes("b"), writes("c")], ("a", "c"), ("b", "c")), "step 'c' has 2 incoming flows"),
-        (broken([writes("a"), control("m", "merge"), writes("b"), writes("c")], ("a", "m"), ("m", "b"), ("m", "c")),
-         "merge 'm' has 2 outgoing edges"),
-        (broken([writes("a"), control("j", "join"), writes("b"), writes("c")], ("a", "j"), ("j", "b"), ("j", "c")),
-         "join 'j' has 2 outgoing edges"),
+        (
+            broken([writes("a"), control("m", "merge"), writes("b"), writes("c")], ("a", "m"), ("m", "b"), ("m", "c")),
+            "merge 'm' has 2 outgoing edges",
+        ),
+        (
+            broken([writes("a"), control("j", "join"), writes("b"), writes("c")], ("a", "j"), ("j", "b"), ("j", "c")),
+            "join 'j' has 2 outgoing edges",
+        ),
         (broken([control("m", "merge")]), "merge 'm' has 0 outgoing edges"),
         (broken([control("f", "fork")]), "fork 'f' has no outgoing edge"),
         (broken([control("j", "join"), writes("a")], ("j", "a")), "join 'j' has no incoming edge"),
         (broken([control("x", "flow_final"), writes("a")], ("x", "a")), "flow final 'x' has an outgoing edge"),
         (broken([control("x", "activity_final"), writes("a")], ("x", "a")), "activity final 'x' has an outgoing edge"),
-        (broken([writes("a"), writes("b"), control("f", "fork"), writes("c")], ("a", "f"), ("b", "f"), ("f", "c")),
-         "fork 'f' has 2 incoming flows"),
+        (
+            broken([writes("a"), writes("b"), control("f", "fork"), writes("c")], ("a", "f"), ("b", "f"), ("f", "c")),
+            "fork 'f' has 2 incoming flows",
+        ),
         (broken([writes("a"), writes("b")], (("a", "b"), "b")), "a source is one node name"),
         (broken([writes("a"), writes("b")], ("a", "b"), entries=("zzz",)), "entry names 'zzz'"),
         (broken([writes("a"), control("j", "join")], ("a", "j"), routes={"j": lambda s: "a"}), "not a step"),
-        (broken([Node("a", lambda s: {}, catch=(Catch(("any",), "h"),)), writes("b"), writes("h")], ("b", "h")),
-         "step 'h' has 2 incoming flows"),
+        (
+            broken([Node("a", lambda s: {}, catch=(Catch(("any",), "h"),)), writes("b"), writes("h")], ("b", "h")),
+            "step 'h' has 2 incoming flows",
+        ),
     ],
 )
 def test_a_description_with_an_implicit_fork_merge_join_or_decision_is_refused(build, message):

@@ -16,8 +16,9 @@ read. Older generated code keys the tables by title and passes no ids: a key tha
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any
 
 from mbse_runtime.context import FrameField
 from mbse_runtime.llm.budget import Budget
@@ -223,8 +224,12 @@ class LlmLayer:
         for title in sorted(named):
             ids = self.ids_of(title)
             if len(ids) > 1:
-                log.warning("mbse.toml names the agent %r, a title %d agents share (%s): it applies to each of them",
-                            title, len(ids), ", ".join(ids))
+                log.warning(
+                    "mbse.toml names the agent %r, a title %d agents share (%s): it applies to each of them",
+                    title,
+                    len(ids),
+                    ", ".join(ids),
+                )
         agents = {*self.tables.agent_models, *self.tables.fallbacks}
         agents |= {agent for title in named for agent in (self.ids_of(title) or [title])}
         for agent in sorted(agents):

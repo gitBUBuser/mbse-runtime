@@ -5,26 +5,26 @@ welcome. For a larger change, open an issue first so the design can be agreed be
 
 ## Setup
 
-Python 3.10 or newer. From the repository root:
+Python 3.10 or newer with [`uv`](https://docs.astral.sh/uv/). From the repository root:
 
 ```
-python -m venv .venv
-. .venv/bin/activate                  # Windows: .venv\Scripts\activate
-pip install -e ".[llm,mcp,test]" pydantic ruff
+uv sync
 ```
 
-`pydantic` is not a dependency of the runtime, but some tests check that tools with pydantic-model parameters still work.
+This creates `.venv/` and installs the runtime in editable mode along with its optional extras (`llm`, `mcp`, `test`), `pydantic`, `ruff`, and `basedpyright`. `pydantic` is not a dependency of the runtime, but some tests check that tools with pydantic-model parameters still work.
 
 ## Checks
 
 Every change keeps these green. CI runs them on Linux and Windows with Python 3.10 to 3.13, offline and without secrets.
 
 ```
-python -m pytest              # the whole suite, including the contract cases
-ruff check .
+uv run pytest                  # the whole suite, including the contract cases
+uv run ruff check .
+uv run ruff format --check .
+uv run basedpyright
 ```
 
-Tests may not be skipped in CI. Install the extras above so that the tests for MCP and pydantic run.
+Tests may not be skipped in CI. `uv sync` installs the extras above so that the tests for MCP and pydantic run.
 
 ## How the code is organised
 

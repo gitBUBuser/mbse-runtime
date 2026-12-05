@@ -8,9 +8,9 @@ import asyncio
 import pytest
 
 from mbse_runtime import runner
+from mbse_runtime.context import runtime as current
 from mbse_runtime.graph import Activity
 from mbse_runtime.keys import Key, table
-from mbse_runtime.context import runtime as current
 
 
 @pytest.fixture(autouse=True)

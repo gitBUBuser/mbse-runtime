@@ -80,11 +80,20 @@ class Exprs:
 
 def config(**fields: Any) -> dict[str, Any]:
     base = {
-        "instructions": "prompts/act/a.md", "instructions_from": None, "persona": {"role": "", "goal": "", "backstory": ""},
-        "model": None, "model_from": None, "fallbacks": None,
-        "context": [{"kind": "persona", "role": "system"}, {"kind": "instructions", "role": "system"},
-                    {"kind": "data", "role": "user", "keys": ["topic"]}],
-        "tools": [], "mcp_servers": [], "output": {"mode": "plain", "key": "answer"},
+        "instructions": "prompts/act/a.md",
+        "instructions_from": None,
+        "persona": {"role": "", "goal": "", "backstory": ""},
+        "model": None,
+        "model_from": None,
+        "fallbacks": None,
+        "context": [
+            {"kind": "persona", "role": "system"},
+            {"kind": "instructions", "role": "system"},
+            {"kind": "data", "role": "user", "keys": ["topic"]},
+        ],
+        "tools": [],
+        "mcp_servers": [],
+        "output": {"mode": "plain", "key": "answer"},
     }
     base.update(fields)
     return base
@@ -93,9 +102,17 @@ def config(**fields: Any) -> dict[str, Any]:
 def loader(keys=None, *, prompts=None, model=None, provider=None, activities=None) -> LoadContext:
     keys = keys if keys is not None else [Key("topic", ""), Key("answer", ""), Key("notes", [], reducer="append"), Key("brief", "")]
     texts = {"prompts/act/a.md": "Write about {{topic}}.", **(prompts or {})}
-    return LoadContext(package="p", root=".", model=model or {"capabilities": [], "blocks": [], "mcp": {}}, activity={},
-                       keys=table(keys), expressions=Exprs, code=provider or Provider(), prompts=texts.__getitem__,
-                       activities=activities if activities is not None else {})
+    return LoadContext(
+        package="p",
+        root=".",
+        model=model or {"capabilities": [], "blocks": [], "mcp": {}},
+        activity={},
+        keys=table(keys),
+        expressions=Exprs,
+        code=provider or Provider(),
+        prompts=texts.__getitem__,
+        activities=activities if activities is not None else {},
+    )
 
 
 def step(cfg, load=None, *, title="Writer", node_id="n_writer"):
@@ -111,16 +128,16 @@ class Recorder(EchoClient):
         self.tool_turns = list(tool_turns or [])
 
     async def complete(self, node, model, system, messages, tools=None, *, prompt=None, node_id=""):
-        self.calls.append(("complete", node, model, system, copy.deepcopy(messages),
-                           None if tools is None else [t.name for t in tools], prompt))
+        self.calls.append(
+            ("complete", node, model, system, copy.deepcopy(messages), None if tools is None else [t.name for t in tools], prompt)
+        )
         if tools and self.tool_turns:  # one scripted tool call per round while there are any
             return Reply(tool_calls=[ToolCall("c1", *self.tool_turns.pop(0))], stop_reason="tool_calls")
         return Reply(text=f"answer of {node}")
 
     async def complete_structured(self, node, model, system, messages, schema, *, prompt=None, node_id=""):
         fields = answers.fields(schema)
-        self.calls.append(("structured", node, model, system, copy.deepcopy(messages), fields,
-                           answers.first_is_text(schema), prompt))
+        self.calls.append(("structured", node, model, system, copy.deepcopy(messages), fields, answers.first_is_text(schema), prompt))
         return {name: f"{name} of {node}" if isinstance(value, str) else value for name, value in fields.items()}
 
 
@@ -132,6 +149,7 @@ def recording() -> Recorder:
 
 def turn_in_run(fn, state, *, node_id="n_writer", title="Writer"):
     """Runs a step function as the scheduler would (in a run, as the node), with its output for the requirements."""
+
     async def go():
         with in_run(state, node_id=node_id, title=title) as node:
             update = await fn(copy.deepcopy(state))
@@ -147,7 +165,7 @@ def test_a_plain_agent_fills_its_instructions_hands_its_data_and_writes_its_key(
     client = recording()
     update, output = turn_in_run(step(config()), {"topic": "bees", "answer": "", "notes": [], "brief": ""})
     assert update == {"answer": "answer of Writer"} and output == "answer of Writer"
-    ((kind, node, model, system, messages, tools, prompt),) = client.calls
+    ((kind, node, _model, system, messages, tools, prompt),) = client.calls
     assert (kind, node, system, tools, prompt) == ("complete", "Writer", "Write about bees.", None, "Write about bees.")
     assert messages == [{"role": "user", "content": 'Data store:\n{\n  "topic": "bees"\n}'}]
 
@@ -170,8 +188,12 @@ SCHEMA = {
         "lost": {"type": "string", "default": ""},
     },
 }
-STRUCTURED = {"mode": "structured", "key": None, "schema": SCHEMA,
-              "pins": [{"pin": "title", "key": "answer"}, {"pin": "tags", "key": "notes"}, {"pin": "lost", "key": "gone"}]}
+STRUCTURED = {
+    "mode": "structured",
+    "key": None,
+    "schema": SCHEMA,
+    "pins": [{"pin": "title", "key": "answer"}, {"pin": "tags", "key": "notes"}, {"pin": "lost", "key": "gone"}],
+}
 
 
 def test_a_structured_agent_fills_its_schema_and_writes_each_pin_to_its_key():
@@ -180,7 +202,7 @@ def test_a_structured_agent_fills_its_schema_and_writes_each_pin_to_its_key():
     # an append key gets one item; a pin whose key the activity does not have is not written
     assert update == {"answer": "title of Writer", "notes": [[]]}
     assert output == "title of Writer"  # the first field: what its requirements read as `output`
-    ((kind, node, _, system, messages, fields, first_is_text, _),) = client.calls
+    ((kind, _node, _, system, _messages, fields, first_is_text, _),) = client.calls
     assert (kind, system, first_is_text) == ("structured", "Write about bees.", True)
     assert fields == {"title": "", "tags": [], "score": 0, "lost": ""}
 
@@ -188,8 +210,10 @@ def test_a_structured_agent_fills_its_schema_and_writes_each_pin_to_its_key():
 def test_an_agent_with_tools_and_pins_answers_with_tools_then_structures_its_draft(events):
     client = recording()
     calls: list[Any] = []
-    load = loader(model={"capabilities": [{"id": "cap_search", "kind": "tool", "name": "search", "code": {}}], "blocks": [], "mcp": {}},
-                  provider=Provider(tools={"cap_search": tool_spec("search", calls=calls)}))
+    load = loader(
+        model={"capabilities": [{"id": "cap_search", "kind": "tool", "name": "search", "code": {}}], "blocks": [], "mcp": {}},
+        provider=Provider(tools={"cap_search": tool_spec("search", calls=calls)}),
+    )
     client.tool_turns = [("search", {"q": "bees"})]
     fn = step(config(output=STRUCTURED, tools=[{"kind": "capability", "id": "cap_search"}]), load)
     update, output = turn_in_run(fn, {"topic": "bees"})
@@ -201,15 +225,20 @@ def test_an_agent_with_tools_and_pins_answers_with_tools_then_structures_its_dra
     assert output == "answer of Writer"  # with tools: the draft, as the generated turn checked it
     assert update == {"answer": "title of Writer", "notes": [[]]}
     usage = [e for e in events if e["type"] == "llm_usage"]
-    assert usage[-1]["context"][-1] == {"role": "user", "source": "draft",
-                                        "text": "Draft answer (structure it into the fields):\nanswer of Writer"}
+    assert usage[-1]["context"][-1] == {
+        "role": "user",
+        "source": "draft",
+        "text": "Draft answer (structure it into the fields):\nanswer of Writer",
+    }
 
 
 def test_mcp_tools_come_after_the_agents_own_tools_and_the_tools_get_the_approval_key(monkeypatch):
     client = recording()
     current().offline.configure(OfflineData.of({"servers": {"exec": {"tools": {"git": None, "ls": None}}}}))
-    load = loader(model={"capabilities": [{"id": "cap_search", "kind": "tool", "name": "search", "code": {}}], "blocks": [], "mcp": {}},
-                  provider=Provider(tools={"cap_search": tool_spec("search")}))
+    load = loader(
+        model={"capabilities": [{"id": "cap_search", "kind": "tool", "name": "search", "code": {}}], "blocks": [], "mcp": {}},
+        provider=Provider(tools={"cap_search": tool_spec("search")}),
+    )
     seen: list[Any] = []
 
     async def gate(rt, node_name, tool, args, server=None, *, tool_id=None):
@@ -241,28 +270,51 @@ def test_the_context_splits_at_the_data_and_labels_each_part_by_source(events):
         read.append(f"review({code}, {level})")
         return ""  # an empty part leaves no gap
 
-    model = {"capabilities": [
-        {"id": "cap_guide", "kind": "resource", "name": "guide", "code": {}, "uri": "docs://guide/{topic}"},
-        {"id": "cap_review", "kind": "prompt", "name": "review", "code": {},
-         "parameters": {"type": "object", "properties": {"code": {"type": "string"}, "level": {"type": "string"}}}},
-    ], "blocks": [], "mcp": {}}
+    model = {
+        "capabilities": [
+            {"id": "cap_guide", "kind": "resource", "name": "guide", "code": {}, "uri": "docs://guide/{topic}"},
+            {
+                "id": "cap_review",
+                "kind": "prompt",
+                "name": "review",
+                "code": {},
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}, "level": {"type": "string"}}},
+            },
+        ],
+        "blocks": [],
+        "mcp": {},
+    }
     load = loader(model=model, provider=Provider(resources={"cap_guide": guide}, prompts={"cap_review": review}))
-    cfg = config(persona={"role": " Writer ", "goal": "", "backstory": "Old hand"}, context=[
-        {"kind": "persona", "role": "system"},
-        {"kind": "resource", "role": "system", "source": {"capability": "cap_guide"}, "args": {"topic": {"kind": "key", "key": "topic"}}},
-        {"kind": "instructions", "role": "system"},
-        {"kind": "prompt", "role": "user", "source": {"capability": "cap_review"}, "args": {"code": {"kind": "lit", "value": 7}}},
-        {"kind": "resource", "role": "user", "source": {"server": "docs"}, "uri": "docs://{topic}/{other}/{brief}",
-         "args": {"topic": {"kind": "expr", "id": "e_3", "source": "topic + '!'"}}},
-        {"kind": "data", "role": "user", "keys": ["topic", "brief"]},
-        {"kind": "instructions", "role": "user"},
-    ])
+    cfg = config(
+        persona={"role": " Writer ", "goal": "", "backstory": "Old hand"},
+        context=[
+            {"kind": "persona", "role": "system"},
+            {
+                "kind": "resource",
+                "role": "system",
+                "source": {"capability": "cap_guide"},
+                "args": {"topic": {"kind": "key", "key": "topic"}},
+            },
+            {"kind": "instructions", "role": "system"},
+            {"kind": "prompt", "role": "user", "source": {"capability": "cap_review"}, "args": {"code": {"kind": "lit", "value": 7}}},
+            {
+                "kind": "resource",
+                "role": "user",
+                "source": {"server": "docs"},
+                "uri": "docs://{topic}/{other}/{brief}",
+                "args": {"topic": {"kind": "expr", "id": "e_3", "source": "topic + '!'"}},
+            },
+            {"kind": "data", "role": "user", "keys": ["topic", "brief"]},
+            {"kind": "instructions", "role": "user"},
+        ],
+    )
     turn_in_run(step(cfg, load), {"topic": "bees", "brief": None})
     ((_, _, _, system, messages, _, _),) = client.calls
     assert system == "Role: Writer\nBackstory: Old hand\n\n# Resource docs://guide/{topic}\nGuide for bees\n\nWrite about bees."
     assert messages[0]["content"] == (
         "# Resource docs://{topic}/{other}/{brief}\n[read docs://bees!/{other}/{brief}]\n\n"
-        'Data store:\n{\n  "topic": "bees",\n  "brief": null\n}\n\nWrite about bees.')
+        'Data store:\n{\n  "topic": "bees",\n  "brief": null\n}\n\nWrite about bees.'
+    )
     assert read == ["guide(bees)", "review(7, )"]  # an unbound argument is ""
     (usage,) = [e for e in events if e["type"] == "llm_usage"]
     assert [(p["role"], p.get("source")) for p in usage["context"]] == [
@@ -270,7 +322,7 @@ def test_the_context_splits_at_the_data_and_labels_each_part_by_source(events):
         ("system", "«resource» docs://guide/{topic} (topic = topic)"),
         ("system", "instructions"),
         ("user", "«resource» docs://{topic}/{other}/{brief} (topic = topic + '!') via docs (user)"),
-        ("user", "in: topic, brief"),
+        ("user", "Input data: topic, brief"),
         ("user", "instructions (user)"),
     ]
 
@@ -314,19 +366,33 @@ def test_a_server_prompt_gets_its_arguments_as_text(monkeypatch):
         return "PROMPT"
 
     monkeypatch.setattr("mbse_runtime.mcp.mcp_get_prompt", get_prompt)
-    cfg = config(context=[{"kind": "prompt", "role": "system", "source": {"server": "docs"}, "name": "review",
-                           "args": {"code": {"kind": "key", "key": "topic"}, "n": {"kind": "lit", "value": 3}}}])
+    cfg = config(
+        context=[
+            {
+                "kind": "prompt",
+                "role": "system",
+                "source": {"server": "docs"},
+                "name": "review",
+                "args": {"code": {"kind": "key", "key": "topic"}, "n": {"kind": "lit", "value": 3}},
+            }
+        ]
+    )
     turn_in_run(step(cfg), {"topic": None})
     assert got == [("docs", "review", {"code": "None", "n": "3"})]
 
 
-@pytest.mark.parametrize(("entries", "expected"), [
-    ([], None),  # no data entry: no data section at all
-    ([{"kind": "data", "role": "user", "keys": []}], "Data store:\n{}"),
-    ([{"kind": "data", "role": "user"}], 'Data store:\n{\n  "topic": "t",\n  "extra": 1\n}'),  # every key
-    ([{"kind": "data", "role": "user", "keys": ["topic"]}, {"kind": "data", "role": "user", "keys": ["brief", "topic"]}],
-     'Data store:\n{\n  "topic": "t",\n  "brief": null\n}'),
-])
+@pytest.mark.parametrize(
+    ("entries", "expected"),
+    [
+        ([], None),  # no data entry: no data section at all
+        ([{"kind": "data", "role": "user", "keys": []}], "Data store:\n{}"),
+        ([{"kind": "data", "role": "user"}], 'Data store:\n{\n  "topic": "t",\n  "extra": 1\n}'),  # every key
+        (
+            [{"kind": "data", "role": "user", "keys": ["topic"]}, {"kind": "data", "role": "user", "keys": ["brief", "topic"]}],
+            'Data store:\n{\n  "topic": "t",\n  "brief": null\n}',
+        ),
+    ],
+)
 def test_the_data_section(entries, expected):
     client = recording()
     turn_in_run(step(config(context=[*entries])), {"topic": "t", "extra": 1})
@@ -340,16 +406,25 @@ def test_context_a_former_legacy_agent_gets_what_its_context_list_says():
     empty prompt leaves no blank paragraph, and the persona is a part like any other ("Role: x" then a blank line, as
     before). Legacy `state` and `dict(state)` read the same."""
     client = recording()
-    model = {"capabilities": [{"id": "cap_p", "kind": "prompt", "name": "p", "code": {}},
-                              {"id": "cap_q", "kind": "prompt", "name": "q", "code": {}}], "blocks": [], "mcp": {}}
+    model = {
+        "capabilities": [
+            {"id": "cap_p", "kind": "prompt", "name": "p", "code": {}},
+            {"id": "cap_q", "kind": "prompt", "name": "q", "code": {}},
+        ],
+        "blocks": [],
+        "mcp": {},
+    }
     load = loader(model=model, provider=Provider(prompts={"cap_p": lambda: "", "cap_q": lambda: "Q"}))
-    cfg = config(persona={"role": "Compactor", "goal": "", "backstory": ""}, context=[
-        {"kind": "persona", "role": "system"},
-        {"kind": "prompt", "role": "system", "source": {"capability": "cap_p"}},
-        {"kind": "prompt", "role": "system", "source": {"capability": "cap_q"}},
-        {"kind": "instructions", "role": "system"},
-        {"kind": "data", "role": "user"},
-    ])
+    cfg = config(
+        persona={"role": "Compactor", "goal": "", "backstory": ""},
+        context=[
+            {"kind": "persona", "role": "system"},
+            {"kind": "prompt", "role": "system", "source": {"capability": "cap_p"}},
+            {"kind": "prompt", "role": "system", "source": {"capability": "cap_q"}},
+            {"kind": "instructions", "role": "system"},
+            {"kind": "data", "role": "user"},
+        ],
+    )
     turn_in_run(step(cfg, load), {"topic": "t"})
     # legacy: "Role: Compactor\n\n" + "Q" + "\n\n" + "" + "\n\n" + prompt (last wired first, empty ones kept)
     assert client.calls[0][3] == "Role: Compactor\n\nQ\n\nWrite about t."
@@ -360,10 +435,15 @@ def test_context_a_former_legacy_agent_gets_what_its_context_list_says():
 
 def test_block_tokens_take_the_blocks_values_as_python_text_after_the_keys():
     client = recording()
-    model = {"capabilities": [], "mcp": {}, "blocks": [
-        {"id": "b1", "name": "Openclaw Json", "fields": {"max_spawn_depth": 5, "ratio": 1200.0, "strict": True, "tags": ["a"]}}]}
-    prompt = "{{topic}}: {{ openclaw json . max_spawn_depth }} {{Openclaw Json.ratio}} {{Openclaw Json.strict}} " \
-             "{{Openclaw Json.tags}} {{Openclaw Json.nope}} {{Other.x}}"
+    model = {
+        "capabilities": [],
+        "mcp": {},
+        "blocks": [{"id": "b1", "name": "Openclaw Json", "fields": {"max_spawn_depth": 5, "ratio": 1200.0, "strict": True, "tags": ["a"]}}],
+    }
+    prompt = (
+        "{{topic}}: {{ openclaw json . max_spawn_depth }} {{Openclaw Json.ratio}} {{Openclaw Json.strict}} "
+        "{{Openclaw Json.tags}} {{Openclaw Json.nope}} {{Other.x}}"
+    )
     load = loader(model=model, prompts={"prompts/act/a.md": prompt})
     turn_in_run(step(config(blocks=["b1"]), load), {"topic": "T"})
     assert client.calls[0][3] == "T: 5 1200.0 True ['a'] {{Openclaw Json.nope}} {{Other.x}}"
@@ -421,10 +501,21 @@ def test_an_activity_tool_calls_the_activity_on_the_run_state_and_answers_its_ou
         return {}, {"verdict": "ok", "score": 3}
 
     monkeypatch.setattr(compose, "call", call)
-    entry = {"kind": "activity", "name": "review", "activity": "act_review", "description": "Reviews.",
-             "parameters": {"type": "object", "properties": {"code": {"type": "string"}, "level": {"type": "integer", "default": 2}},
-                            "required": ["code"]},
-             "inputs": ["code", "level"], "outputs": ["verdict"], "max_depth": 3, "recursive": True}
+    entry = {
+        "kind": "activity",
+        "name": "review",
+        "activity": "act_review",
+        "description": "Reviews.",
+        "parameters": {
+            "type": "object",
+            "properties": {"code": {"type": "string"}, "level": {"type": "integer", "default": 2}},
+            "required": ["code"],
+        },
+        "inputs": ["code", "level"],
+        "outputs": ["verdict"],
+        "max_depth": 3,
+        "recursive": True,
+    }
     load = loader(activities={"act_review": "<the Review activity>"})
     one = agent.activity_tool(entry, load)
     both = agent.activity_tool({**entry, "outputs": ["verdict", "score"], "max_depth": 0, "recursive": False}, load)
@@ -435,8 +526,10 @@ def test_an_activity_tool_calls_the_activity_on_the_run_state_and_answers_its_ou
             return [await one.ainvoke({"code": "x"}), await both.ainvoke({"code": "y", "level": 5})]
 
     assert run(go()) == ["ok", '{"verdict": "ok", "score": 3}']
-    assert called == [("<the Review activity>", {"topic": "t"}, {"code": "x", "level": 2}, 3, True, True),
-                      ("<the Review activity>", {"topic": "t"}, {"code": "y", "level": 5}, 0, False, True)]
+    assert called == [
+        ("<the Review activity>", {"topic": "t"}, {"code": "x", "level": 2}, 3, True, True),
+        ("<the Review activity>", {"topic": "t"}, {"code": "y", "level": 5}, 0, False, True),
+    ]
     with pytest.raises(Exception, match="'code' is a required property"):
         run(one.ainvoke({}))
 
@@ -453,14 +546,23 @@ NESTED = {
         "maybe": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
         "anything": {},
     },
-    "$defs": {"Packet": {"type": "object", "properties": {"altitude": {"type": "number", "default": 120},
-                                                          "label": {"type": "string", "default": "x"}}}},
+    "$defs": {
+        "Packet": {
+            "type": "object",
+            "properties": {"altitude": {"type": "number", "default": 120}, "label": {"type": "string", "default": "x"}},
+        }
+    },
 }
 
 
 def test_fields_take_defaults_and_the_empty_value_of_their_type():
-    assert answers.fields(NESTED) == {"packet": {"altitude": 120.0, "label": "x"}, "packets": [], "ratio": 1.0,
-                                      "maybe": None, "anything": None}
+    assert answers.fields(NESTED) == {
+        "packet": {"altitude": 120.0, "label": "x"},
+        "packets": [],
+        "ratio": 1.0,
+        "maybe": None,
+        "anything": None,
+    }
     fields = answers.fields(NESTED)
     fields["packets"].append(1)
     assert answers.fields(NESTED)["packets"] == []  # copied
@@ -471,8 +573,12 @@ def test_an_answer_is_checked_filled_and_cut_to_the_schema():
     import jsonschema
 
     assert answers.answer(NESTED, {"packets": [{"altitude": 3}], "extra": 1}) == {
-        "packet": {"altitude": 120.0, "label": "x"}, "packets": [{"altitude": 3, "label": "x"}], "ratio": 1.0,
-        "maybe": None, "anything": None}
+        "packet": {"altitude": 120.0, "label": "x"},
+        "packets": [{"altitude": 3, "label": "x"}],
+        "ratio": 1.0,
+        "maybe": None,
+        "anything": None,
+    }
     with pytest.raises(jsonschema.ValidationError):
         answers.answer(NESTED, {"ratio": "3"})  # no coercion
     with pytest.raises(jsonschema.ValidationError):
@@ -486,9 +592,11 @@ def test_the_echo_and_the_scripted_client_answer_from_the_schema():
     current().llm.set_client(ScriptedClient(current().offline))
 
     async def go():
-        return [await call_llm_structured("Judge", "Judge.", None, SCHEMA, node_id="n_judge"),
-                await call_llm_structured("Judge", "Judge.", None, SCHEMA, node_id="n_judge"),
-                await call_llm_structured("Other", "Echo.", None, NESTED, node_id="n_other")]
+        return [
+            await call_llm_structured("Judge", "Judge.", None, SCHEMA, node_id="n_judge"),
+            await call_llm_structured("Judge", "Judge.", None, SCHEMA, node_id="n_judge"),
+            await call_llm_structured("Other", "Echo.", None, NESTED, node_id="n_other"),
+        ]
 
     first, second, echoed = run(go())
     assert first == {"title": "burning", "tags": [], "score": 0, "lost": ""}
@@ -500,26 +608,51 @@ def test_the_echo_and_the_scripted_client_answer_from_the_schema():
 
 
 def agent_node(node_id, title, **cfg):
-    return {"kind": "agent", "id": node_id, "name": node_id, "title": title, "category": "llm", "guard": True,
-            "agent": config(**cfg)}
+    return {"kind": "agent", "id": node_id, "name": node_id, "title": title, "category": "llm", "guard": True, "agent": config(**cfg)}
 
 
 def test_llm_tables_key_agents_tools_and_servers_by_id():
-    team = {"kind": "team", "id": "n_lead", "title": "Lead", "lead": config(model="lead/m"),
-            "workers": [{"kind": "agent", "id": "n_w", "title": "Worker", "agent": config(model="w/m")},
-                        {"kind": "call", "id": "n_c", "title": "Call"},
-                        {"kind": "team", "id": "n_inner", "title": "Inner", "lead": config(model="in/m"), "workers": [
-                            {"kind": "agent", "id": "n_iw", "title": "Inner worker",
-                             "agent": config(tools=[{"kind": "capability", "id": "cap_git"}])}]}]}
+    team = {
+        "kind": "team",
+        "id": "n_lead",
+        "title": "Lead",
+        "lead": config(model="lead/m"),
+        "workers": [
+            {"kind": "agent", "id": "n_w", "title": "Worker", "agent": config(model="w/m")},
+            {"kind": "call", "id": "n_c", "title": "Call"},
+            {
+                "kind": "team",
+                "id": "n_inner",
+                "title": "Inner",
+                "lead": config(model="in/m"),
+                "workers": [
+                    {
+                        "kind": "agent",
+                        "id": "n_iw",
+                        "title": "Inner worker",
+                        "agent": config(tools=[{"kind": "capability", "id": "cap_git"}]),
+                    }
+                ],
+            },
+        ],
+    }
     model = {
         "default_model": "d/m",
-        "capabilities": [{"id": "cap_git", "approval": {"mode": "unknown", "allow": ["git status*"], "memory_key": "allowed"},
-                          "fails_step": True},
-                         {"id": "cap_free", "approval": None}],
+        "capabilities": [
+            {"id": "cap_git", "approval": {"mode": "unknown", "allow": ["git status*"], "memory_key": "allowed"}, "fails_step": True},
+            {"id": "cap_free", "approval": None},
+        ],
         "mcp": {"exec": {"transport": "stdio", "approval": {"mode": "always", "allow": [], "memory_key": None}}},
-        "activities": [{"keys": [{"name": "allowed", "reducer": "append"}], "nodes": [
-            agent_node("n_a", "Twin", model="a/m", fallbacks={"models": ["f/1"], "on": ["rate-limit"]}),
-            agent_node("n_b", "Twin"), team]}],
+        "activities": [
+            {
+                "keys": [{"name": "allowed", "reducer": "append"}],
+                "nodes": [
+                    agent_node("n_a", "Twin", model="a/m", fallbacks={"models": ["f/1"], "on": ["rate-limit"]}),
+                    agent_node("n_b", "Twin"),
+                    team,
+                ],
+            }
+        ],
     }
     assert llm_tables(model) == {
         "default_model": "d/m",
@@ -597,16 +730,24 @@ def test_the_gate_and_failing_tools_go_by_the_capability_id(monkeypatch):
 def test_an_agents_server_resources_answer_from_offline_json_in_context_order(events):
     """The dry-run path of an agent reading its workspace files: each resource gives its node's answer, in context order."""
     client = recording()
-    current().offline.configure(OfflineData.of({
-        "answers": {"r_soul": ["I am the agent."], "r_user": ["Ann, who likes bees."]},
-        "servers": {"workspace": {"resources": [["workspace://SOUL.md", "r_soul"], ["workspace://USER.md", "r_user"]]}},
-    }))
-    workspace = [{"kind": "resource", "role": "system", "source": {"server": "workspace"}, "uri": f"workspace://{f}.md"}
-                 for f in ("SOUL", "USER", "TOOLS")]
+    current().offline.configure(
+        OfflineData.of(
+            {
+                "answers": {"r_soul": ["I am the agent."], "r_user": ["Ann, who likes bees."]},
+                "servers": {"workspace": {"resources": [["workspace://SOUL.md", "r_soul"], ["workspace://USER.md", "r_user"]]}},
+            }
+        )
+    )
+    workspace = [
+        {"kind": "resource", "role": "system", "source": {"server": "workspace"}, "uri": f"workspace://{f}.md"}
+        for f in ("SOUL", "USER", "TOOLS")
+    ]
     turn_in_run(step(config(context=[*workspace, {"kind": "instructions", "role": "system"}])), {"topic": "bees"})
-    assert client.calls[0][3] == ("# Resource workspace://SOUL.md\nI am the agent.\n\n# Resource workspace://USER.md\n"
-                                  "Ann, who likes bees.\n\n# Resource workspace://TOOLS.md\n[read workspace://TOOLS.md]\n\n"
-                                  "Write about bees.")  # a resource without answers reads the stub
+    assert client.calls[0][3] == (
+        "# Resource workspace://SOUL.md\nI am the agent.\n\n# Resource workspace://USER.md\n"
+        "Ann, who likes bees.\n\n# Resource workspace://TOOLS.md\n[read workspace://TOOLS.md]\n\n"
+        "Write about bees."
+    )  # a resource without answers reads the stub
     assert [e["node"] for e in events if e["type"] == "answered"] == ["r_soul", "r_user"]
 
 
@@ -618,17 +759,28 @@ def golden_node(name):
     (activity,) = model["activities"]
     node = next(n for n in activity["nodes"] if n["name"] == name)
     keys = table(Key(k["name"], k["default"], reducer=k["reducer"]) for k in activity["keys"])
-    texts = {p: (GOLDEN_PACKAGE / p).read_text(encoding="utf-8") for p in
-             (f"prompts/main/{n}.md" for n in ("milestone_matcher", "warn_about_open_items", "commit_writer"))}
-    load = LoadContext(package="milestone_committer", root=".", model=model, activity=activity, keys=keys,
-                       code=Provider(), prompts=texts.__getitem__)
+    texts = {
+        p: (GOLDEN_PACKAGE / p).read_text(encoding="utf-8")
+        for p in (f"prompts/main/{n}.md" for n in ("milestone_matcher", "warn_about_open_items", "commit_writer"))
+    }
+    load = LoadContext(
+        package="milestone_committer", root=".", model=model, activity=activity, keys=keys, code=Provider(), prompts=texts.__getitem__
+    )
     return node, load
 
 
 COMMITTER_STATE = {
-    "changed_files": [" M TODO.md"], "diff_summary": " TODO.md | 2 +-", "repo_root": ".", "todo_content": "## Milestone Two",
-    "milestone": "Milestone Two", "done_items": ["Design note"], "open_items": ["Prototype"], "warning": "",
-    "commit_message": "", "approval": "", "commit_sha": "",
+    "changed_files": [" M TODO.md"],
+    "diff_summary": " TODO.md | 2 +-",
+    "repo_root": ".",
+    "todo_content": "## Milestone Two",
+    "milestone": "Milestone Two",
+    "done_items": ["Design note"],
+    "open_items": ["Prototype"],
+    "warning": "",
+    "commit_message": "",
+    "approval": "",
+    "commit_sha": "",
 }
 
 
@@ -653,16 +805,21 @@ def test_the_golden_committers_agents_ask_with_their_filled_prompts_and_their_da
     assert update == {"warning": "answer of Warn about open items"}
     kind, title, system, data, update, output, _ = asked["commit_writer"]
     assert (kind, title, data) == ("complete", "Commit writer", ["diff_summary", "milestone", "done_items"])
-    assert system.startswith("Write a git commit message for Milestone Two. The changes complete: ['Design note'].\n"
-                             "Diff summary:\n TODO.md | 2 +-\n\nFormat: ")
+    assert system.startswith(
+        "Write a git commit message for Milestone Two. The changes complete: ['Design note'].\nDiff summary:\n TODO.md | 2 +-\n\nFormat: "
+    )
     assert update == {"commit_message": "answer of Commit writer"}
 
 
 def test_the_golden_committer_runs_its_dry_run_answers_by_node_id():
     """offline.json's answers are found by the agent's id."""
-    for name, expected in (("milestone_matcher", {"milestone": "Milestone Two: Data Store redesign",
-                                                   "done_items": ["Design note", "Paper prototype"], "open_items": []}),
-                           ("commit_writer", {"commit_message": "Milestone Two: Data Store redesign - design note and paper prototype"})):
+    for name, expected in (
+        (
+            "milestone_matcher",
+            {"milestone": "Milestone Two: Data Store redesign", "done_items": ["Design note", "Paper prototype"], "open_items": []},
+        ),
+        ("commit_writer", {"commit_message": "Milestone Two: Data Store redesign - design note and paper prototype"}),
+    ):
         node, load = golden_node(name)
         current().offline.configure(OfflineData.read(str(GOLDEN_PACKAGE / "offline.json")))
         current().llm.set_client(ScriptedClient(current().offline))

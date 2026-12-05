@@ -24,45 +24,45 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: astral-sh/setup-uv@v10
         with:
+          enable-cache: true
           python-version: ${{ matrix.python }}
       - name: Install
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[llm,mcp,test]" pydantic
+        run: uv sync --locked --no-dev --group test
       - name: Test
-        run: python -m pytest -o faulthandler_timeout=120  # a hung test prints its stack instead of waiting for the job limit
+        run: uv run --no-sync pytest -o faulthandler_timeout=120  # a hung test prints its stack instead of waiting for the job limit
       - name: The README example, as the README runs it
         working-directory: examples/self_healing_import
         shell: bash
         run: |
-          python -m mbse_runtime self_healing_import --events events.jsonl > state.json
-          python ../trace.py events.jsonl
-          python -c "import json; s = json.load(open('state.json', encoding='utf-8')); assert s['total'] == 1299.5, s"
+          uv run --no-sync python -m mbse_runtime self_healing_import --events events.jsonl > state.json
+          uv run --no-sync python ../trace.py events.jsonl
+          uv run --no-sync python -c "import json; s = json.load(open('state.json', encoding='utf-8')); assert s['total'] == 1299.5, s"
 
   lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: astral-sh/setup-uv@v10
         with:
-          python-version: "3.13"
-      - run: python -m pip install ruff
-      - run: ruff check .
+          enable-cache: true  # uv reads .python-version automatically
+      - name: Install
+        run: uv sync --locked
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync basedpyright
 
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.13"
-      - run: python -m pip install build
-      - run: python -m build
+      - uses: astral-sh/setup-uv@v10
+      - run: uv build
       - name: The wheel carries the schemas, the protocol and the license files
-        shell: python
+        shell: bash
         run: |
+          uv run --no-project python - <<'PY'
           import glob, zipfile
           (wheel,) = glob.glob("dist/*.whl")
           names = set(zipfile.ZipFile(wheel).namelist())
@@ -77,3 +77,4 @@ jobs:
           missing = [n for n in required if n not in names]
           assert not missing, f"{wheel} lacks {missing}"
           print(wheel, "carries", ", ".join(required))
+          PY

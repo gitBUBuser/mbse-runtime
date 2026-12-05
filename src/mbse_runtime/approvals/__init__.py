@@ -12,7 +12,8 @@ helpers step code, hooks and custom channels call: they find the broker through 
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 from mbse_runtime import context
 from mbse_runtime.approvals.broker import ApprovalBroker
@@ -47,8 +48,16 @@ async def ask(
 ) -> Any:
     """Asks a person and waits for the answer (see `ApprovalBroker.ask`): the «approval» step's helper."""
     return await context.runtime().approvals.ask(
-        node, name, question, options=options, strict=strict, default=default, timeout=timeout, channels=channels,
-        fail_on_timeout=fail_on_timeout, echo_answer=echo_answer,
+        node,
+        name,
+        question,
+        options=options,
+        strict=strict,
+        default=default,
+        timeout=timeout,
+        channels=channels,
+        fail_on_timeout=fail_on_timeout,
+        echo_answer=echo_answer,
     )
 
 

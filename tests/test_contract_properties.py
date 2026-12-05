@@ -34,6 +34,7 @@ def generated(seed: int, conflict: bool = False):
 
 def delays(seed: int, run: int):
     """A duration per step (turns of the event loop), fixed for the run: every run of a model has its own timing."""
+
     def pause(name: str) -> int:
         return random.Random(f"{seed}/{run}/{name}").choice([0, 0, 1, 2, 5, 12])
 

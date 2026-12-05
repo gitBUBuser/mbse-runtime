@@ -22,12 +22,13 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import logging
-from contextvars import ContextVar
 import dataclasses
+import logging
+from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Generic, Mapping, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 if TYPE_CHECKING:
     from mbse_runtime.runtime import Runtime
@@ -53,7 +54,8 @@ class Frame:
     structured_usage: Any = None  # llm.protocol.Usage | None
 
 
-FRAME: ContextVar[Frame] = ContextVar("mbse_frame", default=Frame())
+_EMPTY_FRAME = Frame()
+FRAME: ContextVar[Frame] = ContextVar("mbse_frame", default=_EMPTY_FRAME)
 
 
 class FrameField(Generic[T]):
@@ -96,7 +98,7 @@ class RunResources:
     runs included. Examples: MCP sessions (one per server per run), tool listings, budget counters."""
 
     def __init__(self) -> None:
-        self.values: dict[str, Any] = {}
+        self.values: dict[Any, Any] = {}
         self._closers: list[Callable[[], Awaitable[None]]] = []
         self.closed = False
 

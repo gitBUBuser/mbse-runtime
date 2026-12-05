@@ -33,12 +33,13 @@ Who uses them:
 from __future__ import annotations
 
 import builtins
-import os
 import json
+import os
 import re
 import threading
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 from mbse_runtime import context
 from mbse_runtime.failures import CATEGORIES
@@ -75,7 +76,7 @@ def failure_of(line: str | None) -> Exception | None:
     `!error: tool` (a category), `!error: ValueError: message` (a Python class, the step's own category)."""
     if line is None or not line.lstrip().startswith(ERROR_PREFIX):
         return None
-    rest = line.lstrip()[len(ERROR_PREFIX):].lstrip()
+    rest = line.lstrip()[len(ERROR_PREFIX) :].lstrip()
     if rest and rest[0] != ":":
         return None  # "!errors are fine" is an ordinary answer
     parts = [part.strip() for part in rest.lstrip(":").split(":", 1)]
@@ -107,12 +108,12 @@ def turn_of(line: str | None) -> Turn | None:
     """The turn of an `!calls` line (None for any other line, or a malformed one; as the IDE parses it)."""
     if line is None or not line.lstrip().startswith(CALLS_PREFIX):
         return None
-    rest = line.lstrip()[len(CALLS_PREFIX):].strip()
+    rest = line.lstrip()[len(CALLS_PREFIX) :].strip()
     at = rest.find("=>")
     while at >= 0:
         calls = _calls(rest[:at].strip())
         if calls is not None:
-            return Turn(calls, rest[at + 2:].strip())
+            return Turn(calls, rest[at + 2 :].strip())
         at = rest.find("=>", at + 2)
     calls = _calls(rest)
     return Turn(calls, "") if calls is not None else None
@@ -187,12 +188,14 @@ class Offline:
 
     def next_line(self, node: str | None) -> str | None:
         """The line `node` answers with now, counted as one use (None: it has no answers)."""
-        lines = self.data.answers.get(node or "")
+        if not node:
+            return None
+        lines = self.data.answers.get(node)
         if not lines:
             return None
         with self._lock:
-            used = self.uses.get(node, 0)  # type: ignore[arg-type]
-            self.uses[node] = used + 1  # type: ignore[index]
+            used = self.uses.get(node, 0)
+            self.uses[node] = used + 1
         line = min(used, len(lines) - 1)
         self._rt.events.emit("answered", node=node, line=line + 1, lines=len(lines), uses=used + 1)
         return lines[line]
@@ -285,7 +288,7 @@ class ScriptedCode:
         node = context.current_node()
         offline = _offline()
         step = offline.data.steps.get(node.id) if node is not None else None
-        if node is None or step is None and node.id not in offline.data.answers:
+        if node is None or (step is None and node.id not in offline.data.answers):
             return None  # the stub: the step's outputs stay as they are
         line = offline.next_line(node.id)
         if line is None:
@@ -323,15 +326,26 @@ class ScriptedTool(ToolSpec):
     line raises). A tool whose body is a «code» step runs through `usercode.run_tool_code` around it, which marks a
     failure with the body's code and the call's inputs, as for a real one (`handlers.capability.capability_tool`)."""
 
-    def __init__(self, name: str, answers: str | None, metadata: dict[str, Any] | None = None,
-                 description: str = "", parameters: Mapping[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        answers: str | None,
+        metadata: dict[str, Any] | None = None,
+        description: str = "",
+        parameters: Mapping[str, Any] | None = None,
+    ) -> None:
         self.answers = answers
 
         async def run(args: dict[str, Any]) -> Any:
             return self._answer()
 
-        super().__init__(name=name, description=description, run=run, metadata=metadata or {},
-                         parameters=dict(parameters) if parameters else {"type": "object", "properties": {}})
+        super().__init__(
+            name=name,
+            description=description,
+            run=run,
+            metadata=metadata or {},
+            parameters=dict(parameters) if parameters else {"type": "object", "properties": {}},
+        )
 
     def _answer(self) -> Any:
         return _offline().answer(self.answers, stub_call(self.name))

@@ -25,8 +25,9 @@ def counter(name: str = "Main", key: str = "payload") -> Activity:
     def step(state: dict[str, Any]) -> dict[str, Any]:
         return {"n": state["n"] + 1}
 
-    return Activity(name, table([Key("n", 0), Key(key, None)]), [Node("count", step, id=f"{name}-count")],
-                    edges=[("count", END)], entries=("count",))
+    return Activity(
+        name, table([Key("n", 0), Key(key, None)]), [Node("count", step, id=f"{name}-count")], edges=[("count", END)], entries=("count",)
+    )
 
 
 def run(manifest: Manifest) -> dict[str, Any]:
@@ -161,11 +162,18 @@ def test_alone_the_other_activities_only_listen_for_signals():
         send_signal("go", 7)
         return {"n": state["n"] + 1}
 
-    listener = Activity("A", table([Key("n", 0), Key("payload", None)]), [Node("listen", listen, id="A-listen")],
-                        edges=[("listen", END)], entries=("listen",))
+    listener = Activity(
+        "A",
+        table([Key("n", 0), Key("payload", None)]),
+        [Node("listen", listen, id="A-listen")],
+        edges=[("listen", END)],
+        entries=("listen",),
+    )
     sender = Activity("B", table([Key("n", 0)]), [Node("send", send, id="B-send")], edges=[("send", END)], entries=("send",))
-    plans = (ActivityPlan("A", listener, start=True, triggers=(OnSignal("go", payload_key="payload"), Every(10))),
-             ActivityPlan("B", sender))
+    plans = (
+        ActivityPlan("A", listener, start=True, triggers=(OnSignal("go", payload_key="payload"), Every(10))),
+        ActivityPlan("B", sender),
+    )
     rt = Runtime(RuntimeConfig(activity="B", alone=True, environ={"MBSE_MAX_RUNS": "1", "MBSE_TIME_SCALE": "0"}))
     assert asyncio.run(rt.run_program(Manifest("t", plans))) == {"B": {"n": 1}}
     assert heard == [7]  # one run, by the signal: not at the start, not by the timer
@@ -194,8 +202,10 @@ def test_a_fire_before_the_program_ran_is_run_1_before_any_timer(monkeypatch, ca
 
     monkeypatch.setenv("MBSE_IDE", IDE)
     monkeypatch.setenv("MBSE_MAX_RUNS", "1")
-    plans = (ActivityPlan("Clock", counter("Clock"), triggers=(Every(60, id="timer"),)),
-             ActivityPlan("Inbox", counter("Inbox"), triggers=(Every(60, id="tick"), Webhook("/w", payload_key="payload", id="hook"))))
+    plans = (
+        ActivityPlan("Clock", counter("Clock"), triggers=(Every(60, id="timer"),)),
+        ActivityPlan("Inbox", counter("Inbox"), triggers=(Every(60, id="tick"), Webhook("/w", payload_key="payload", id="hook"))),
+    )
 
     async def go():
         rt = current()

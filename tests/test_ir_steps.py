@@ -198,7 +198,9 @@ PATCH = {"signature": "def f(a: int) -> int:", "pins": ["a"], "examples": [{"inp
 
 def patched(text: Any, **override: Any) -> Any:
     node = code_node(
-        inputs=[bind("a", "x")], outputs=[{"pin": "r", "key": "y"}], source="return a",
+        inputs=[bind("a", "x")],
+        outputs=[{"pin": "r", "key": "y"}],
+        source="return a",
         patch={**PATCH, "value": {"kind": "key", "key": "seen"}, **override},
     )
     return step_of(node, Functions(f=lambda a: -1)), text
@@ -220,12 +222,15 @@ def test_a_step_without_a_patch_text_or_with_its_own_code_as_the_patch_runs_its_
     assert run_patch("return a") == {"y": -1}  # equal to the step's own code
 
 
-@pytest.mark.parametrize("text, message", [
-    ("return (", "patched code rejected: syntax error:"),
-    ("def f(b):\n    return b", "patched code rejected: the patched function takes (b), the step's inputs are (a)"),
-    ("return a + 1", "patched code rejected: test case 1 failed: expected 4, got 3"),
-    ("return 1 / 0", "patched code rejected: test case 1 raised ZeroDivisionError: division by zero"),
-])
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        ("return (", "patched code rejected: syntax error:"),
+        ("def f(b):\n    return b", "patched code rejected: the patched function takes (b), the step's inputs are (a)"),
+        ("return a + 1", "patched code rejected: test case 1 failed: expected 4, got 3"),
+        ("return 1 / 0", "patched code rejected: test case 1 raised ZeroDivisionError: division by zero"),
+    ],
+)
 def test_a_patch_the_gate_refuses_fails_the_step_with_a_reason(text, message):
     with pytest.raises(CodeRejected) as caught:
         run_patch(text)
@@ -239,15 +244,18 @@ def test_patched_code_that_fails_or_runs_too_long_fails_the_step():
     assert "ValueError: no way" in caught.value.mbse_traceback
     rt = context.runtime()
     rt_config = RuntimeConfig(environ={"MBSE_CODE_TIMEOUT": "0.5"})
-    with Runtime(rt_config).activate():
-        with pytest.raises(TimeoutError, match="ran longer than 0.5 s"):
-            run_patch("import time\ntime.sleep(5)\nreturn 1", examples=[])
+    with Runtime(rt_config).activate(), pytest.raises(TimeoutError, match=r"ran longer than 0\.5 s"):
+        run_patch("import time\ntime.sleep(5)\nreturn 1", examples=[])
     assert context.runtime() is rt
 
 
 def test_in_the_dry_run_a_patch_is_checked_but_never_run():
-    node = code_node(inputs=[bind("a", "x")], outputs=[{"pin": "r", "key": "y"}], source="return a",
-                     patch={**PATCH, "value": {"kind": "key", "key": "seen"}})
+    node = code_node(
+        inputs=[bind("a", "x")],
+        outputs=[{"pin": "r", "key": "y"}],
+        source="return a",
+        patch={**PATCH, "value": {"kind": "key", "key": "seen"}},
+    )
     marker = Path(__file__).with_name("never-written")
     ran = []
     step = step_of(node, Functions(f=lambda a: ran.append(a) or "answer"))
@@ -365,13 +373,16 @@ def test_a_raise_step_keeps_the_type_message_and_step_of_an_error_dict():
     assert (str(error), error.mbse_type, error.mbse_step) == ("disk", "tool", "Writer")
 
 
-@pytest.mark.parametrize("error_type, category, name", [
-    ("llm", "llm", "RaisedError"),
-    ("any", "python", "RaisedError"),
-    ("ValueError", "python", "ValueError"),
-    ("my.pkg.QuotaError", "python", "QuotaError"),
-    ("routing", "routing", "RaisedError"),
-])
+@pytest.mark.parametrize(
+    "error_type, category, name",
+    [
+        ("llm", "llm", "RaisedError"),
+        ("any", "python", "RaisedError"),
+        ("ValueError", "python", "ValueError"),
+        ("my.pkg.QuotaError", "python", "QuotaError"),
+        ("routing", "routing", "RaisedError"),
+    ],
+)
 def test_a_raise_steps_type_names_a_category_or_an_exception_class(error_type, category, name):
     error = raising({"kind": "lit", "value": "x"}, error_type)
     assert (error.mbse_type, type(error).__name__) == (category, name)
@@ -405,19 +416,43 @@ def test_the_scripted_provider_never_imports_user_code_and_answers_from_the_dry_
     monkeypatch.syspath_prepend(str(tmp_path))
     provider = ScriptedCode("scripted_pkg")
     function = provider.function({"module": "steps.f", "function": "f"})
-    data = offline.OfflineData.of({
-        "answers": {"id_f": ["5"], "tool_id": ["3 hits"], "res_id": ["notes"]},
-        "steps": {"id_f": {"outputs": [["r", 0, False]]}},
-    })
+    data = offline.OfflineData.of(
+        {
+            "answers": {"id_f": ["5"], "tool_id": ["3 hits"], "res_id": ["notes"]},
+            "steps": {"id_f": {"outputs": [["r", 0, False]]}},
+        }
+    )
     rt = Runtime(RuntimeConfig(environ={}, code="scripted"))
     rt.offline.configure(data)
-    tool = provider.tool({"id": "tool_id", "kind": "tool", "name": "search", "code": {"module": "capabilities.s", "function": "s"},
-                          "description": "Searches.", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}})
+    tool = provider.tool(
+        {
+            "id": "tool_id",
+            "kind": "tool",
+            "name": "search",
+            "code": {"module": "capabilities.s", "function": "s"},
+            "description": "Searches.",
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+        }
+    )
     stub_tool = provider.tool({"id": "none", "kind": "tool", "name": "ping", "code": {"module": "capabilities.p", "function": "p"}})
-    resource = provider.resource({"id": "res_id", "kind": "resource", "name": "notes", "uri": "notes://{topic}",
-                                  "code": {"module": "capabilities.n", "function": "notes"}})
-    stub_resource = provider.resource({"id": "none", "kind": "resource", "name": "notes", "uri": "notes://{topic}",
-                                       "code": {"module": "capabilities.n", "function": "notes"}})
+    resource = provider.resource(
+        {
+            "id": "res_id",
+            "kind": "resource",
+            "name": "notes",
+            "uri": "notes://{topic}",
+            "code": {"module": "capabilities.n", "function": "notes"},
+        }
+    )
+    stub_resource = provider.resource(
+        {
+            "id": "none",
+            "kind": "resource",
+            "name": "notes",
+            "uri": "notes://{topic}",
+            "code": {"module": "capabilities.n", "function": "notes"},
+        }
+    )
     prompt = provider.prompt({"id": "none", "kind": "prompt", "name": "review", "code": {"module": "capabilities.r", "function": "review"}})
     with rt.activate():
         token = context.NODE.set(context.NodeInfo(name="f", title="F", id="id_f", state={}))
@@ -439,23 +474,41 @@ def test_the_live_provider_makes_a_tool_of_a_decorated_or_plain_function_with_th
     (package / "capabilities").mkdir(parents=True)
     (package / "__init__.py").write_text("", encoding="utf-8")
     (package / "capabilities" / "__init__.py").write_text("", encoding="utf-8")
-    (package / "capabilities" / "decorated.py").write_text(textwrap.dedent('''
+    (package / "capabilities" / "decorated.py").write_text(
+        textwrap.dedent('''
         from mbse_runtime.tools import tool
 
         @tool
         def lookup(query: str) -> str:
             """Looks it up."""
             return "found " + query
-        '''), encoding="utf-8")
-    (package / "capabilities" / "plain.py").write_text("def count(text: str, times: int = 1) -> int:\n    return len(text) * times\n",
-                                                       encoding="utf-8")
+        '''),
+        encoding="utf-8",
+    )
+    (package / "capabilities" / "plain.py").write_text(
+        "def count(text: str, times: int = 1) -> int:\n    return len(text) * times\n", encoding="utf-8"
+    )
     monkeypatch.syspath_prepend(str(tmp_path))
     provider = LiveCode("live_pkg")
     schema = {"type": "object", "properties": {"query": {"type": "string", "description": "from the IR"}}, "required": ["query"]}
-    decorated = provider.tool({"id": "t1", "kind": "tool", "name": "lookup_tool", "parameters": schema,
-                               "code": {"module": "capabilities.decorated", "function": "lookup"}})
-    plain = provider.tool({"id": "t2", "kind": "tool", "name": "count", "description": "Counts.",
-                           "code": {"module": "capabilities.plain", "function": "count"}})
+    decorated = provider.tool(
+        {
+            "id": "t1",
+            "kind": "tool",
+            "name": "lookup_tool",
+            "parameters": schema,
+            "code": {"module": "capabilities.decorated", "function": "lookup"},
+        }
+    )
+    plain = provider.tool(
+        {
+            "id": "t2",
+            "kind": "tool",
+            "name": "count",
+            "description": "Counts.",
+            "code": {"module": "capabilities.plain", "function": "count"},
+        }
+    )
     try:
         assert (decorated.name, decorated.description, decorated.parameters) == ("lookup_tool", "Looks it up.", schema)
         assert asyncio.run(decorated.ainvoke({"query": "x"})) == "found x"
@@ -537,8 +590,15 @@ def test_warn_mode_reports_a_violation_but_a_strict_check_still_fails():
 
 
 def test_requirements_are_checked_in_order_and_the_first_violation_stops_the_rest():
-    node = Node("a", stepping(), requirements=(checked(lambda s: True, requirement_id="A"), checked(lambda s: False, requirement_id="B"),
-                                               checked(lambda s: True, requirement_id="C")))
+    node = Node(
+        "a",
+        stepping(),
+        requirements=(
+            checked(lambda s: True, requirement_id="A"),
+            checked(lambda s: False, requirement_id="B"),
+            checked(lambda s: True, requirement_id="C"),
+        ),
+    )
     with pytest.raises(RequirementViolation, match="B violated"):
         requirement_run(node)
     assert context.runtime().requirements.results == {"A": True, "B": False}
@@ -552,8 +612,12 @@ def test_a_violation_is_one_attempt_of_the_retry_and_the_output_is_fresh_each_at
         outputs.append(1)
         return {"x": len(outputs)}
 
-    node = Node("a", fn, requirements=(checked(lambda s: s["output"] == 2 and s["x"] == 3),),
-                retry=Retry(attempts=3, interval=0, backoff=1, on=("requirement-violated",)))
+    node = Node(
+        "a",
+        fn,
+        requirements=(checked(lambda s: s["output"] == 2 and s["x"] == 3),),
+        retry=Retry(attempts=3, interval=0, backoff=1, on=("requirement-violated",)),
+    )
     with pytest.raises(RequirementViolation):  # attempt 1: output 0, x 1; attempt 2: output 1, x 2; attempt 3: output 2, x 3 holds
         requirement_run(Node("a", fn, requirements=(checked(lambda s: False),), retry=node.retry))
     assert len(outputs) == 3
@@ -569,11 +633,29 @@ def test_set_output_outside_a_step_does_nothing():
 
 
 def two_step_model(name: str) -> dict[str, Any]:
-    first = envelope("code", id="n1", name="first", title="First", code={"module": "steps.first", "function": "first"}, form="pins",
-                     inputs=[], outputs=[{"pin": "n", "key": "n"}], source="return 5")
-    second = envelope("code", id="n2", name="second", title="Second", code={"module": "steps.second", "function": "second"},
-                      form="state", inputs=[], outputs=[], source="return {'text': 'n=' + str(state['n'])}",
-                      requirements=[{"id": "REQ-1", "text": "n is big", "rule": {"kind": "expr", "id": "e_1"}, "strict": False}])
+    first = envelope(
+        "code",
+        id="n1",
+        name="first",
+        title="First",
+        code={"module": "steps.first", "function": "first"},
+        form="pins",
+        inputs=[],
+        outputs=[{"pin": "n", "key": "n"}],
+        source="return 5",
+    )
+    second = envelope(
+        "code",
+        id="n2",
+        name="second",
+        title="Second",
+        code={"module": "steps.second", "function": "second"},
+        form="state",
+        inputs=[],
+        outputs=[],
+        source="return {'text': 'n=' + str(state['n'])}",
+        requirements=[{"id": "REQ-1", "text": "n is big", "rule": {"kind": "expr", "id": "e_1"}, "strict": False}],
+    )
     return tiny_model(name, [first, second], [("n1", "n2")], ("n", "text", "log"))
 
 
@@ -601,8 +683,10 @@ def test_the_loader_fills_a_nodes_requirements_and_handlers_build_from_the_model
 def test_block_checks_run_once_before_the_first_run_against_the_blocks_fields_and_the_key_defaults(tmp_path, monkeypatch, capsys):
     model = two_step_model("ir_blk_pkg")
     model["blocks"] = [{"id": "blk", "name": "Limits", "fields": {"n": 9}}]
-    model["block_checks"] = [{"id": "REQ-B", "text": "n is big", "rule": {"kind": "expr", "id": "e_1"}, "block": "blk"},
-                             {"id": "REQ-C", "text": "output is none", "rule": {"kind": "expr", "id": "e_2"}, "block": "blk"}]
+    model["block_checks"] = [
+        {"id": "REQ-B", "text": "n is big", "rule": {"kind": "expr", "id": "e_1"}, "block": "blk"},
+        {"id": "REQ-C", "text": "output is none", "rule": {"kind": "expr", "id": "e_2"}, "block": "blk"},
+    ]
     write_package(tmp_path, "ir_blk_pkg", model, STEPS)
     monkeypatch.syspath_prepend(str(tmp_path))
     try:
@@ -634,8 +718,13 @@ def test_a_block_check_naming_a_missing_block_is_refused_at_load(tmp_path, monke
 
 
 def test_an_exported_package_runs_through_its_three_line_main_live_and_scripted(tmp_path):
-    answers = {"answers": {"n1": ["9"], "n2": ['{"text": "scripted"}']}, "agents": {}, "capabilities": {}, "servers": {},
-               "steps": {"n1": {"outputs": [["n", 0, False]]}, "n2": None}}
+    answers = {
+        "answers": {"n1": ["9"], "n2": ['{"text": "scripted"}']},
+        "agents": {},
+        "capabilities": {},
+        "servers": {},
+        "steps": {"n1": {"outputs": [["n", 0, False]]}, "n2": None},
+    }
     write_package(tmp_path, "ir_run_pkg", two_step_model("ir_run_pkg"), STEPS, answers)
     (tmp_path / "ir_run_pkg" / "__main__.py").write_text('from mbse_runtime.cli import main\n\nmain("ir_run_pkg")\n', encoding="utf-8")
     live = run_module("ir_run_pkg", tmp_path)
@@ -649,8 +738,9 @@ def test_an_exported_package_runs_through_its_three_line_main_live_and_scripted(
 def test_scripted_loading_never_imports_the_users_modules(tmp_path):
     model = two_step_model("ir_trap_pkg")
     del model["activities"][0]["nodes"][1]["requirements"]
-    write_package(tmp_path, "ir_trap_pkg", model,
-                  {"first": "raise RuntimeError('imported')\n", "second": "raise RuntimeError('imported')\n"})
+    write_package(
+        tmp_path, "ir_trap_pkg", model, {"first": "raise RuntimeError('imported')\n", "second": "raise RuntimeError('imported')\n"}
+    )
     (tmp_path / "ir_trap_pkg" / "__main__.py").write_text('from mbse_runtime.cli import main\n\nmain("ir_trap_pkg")\n', encoding="utf-8")
     done = run_module("ir_trap_pkg", tmp_path, "--code", "scripted")
     assert json.loads(done.stdout)["text"] is None  # no answers: the steps change nothing
@@ -677,7 +767,7 @@ def test_breakpoints_come_from_the_command_line_when_the_model_has_none():
 def test_the_golden_committers_code_steps_answer_from_its_offline_json(monkeypatch):
     purge("milestone_committer")
     monkeypatch.syspath_prepend(str(GOLDEN))
-    stub = {kind: (lambda node, load: (lambda state: {})) for kind in ("agent", "approval")}
+    stub = {kind: (lambda node, load: lambda state: {}) for kind in ("agent", "approval")}
     handlers = {**{k: v for k, v in HANDLERS.items()}, **stub}
     try:
         manifest = ir_load.load("milestone_committer", scripted=True, handlers=handlers)
@@ -694,8 +784,16 @@ def test_the_golden_committers_code_steps_answer_from_its_offline_json(monkeypat
 
 def test_the_schema_accepts_a_capability_with_answers_and_source():
     model = json.loads((GOLDEN / "milestone_committer" / "model.json").read_text(encoding="utf-8"))
-    model["capabilities"] = [{"id": "cap", "kind": "tool", "name": "t", "code": {"module": "capabilities.t", "function": "t"},
-                              "answers": "node_body", "source": "return 1"}]
+    model["capabilities"] = [
+        {
+            "id": "cap",
+            "kind": "tool",
+            "name": "t",
+            "code": {"module": "capabilities.t", "function": "t"},
+            "answers": "node_body",
+            "source": "return 1",
+        }
+    ]
     check(model)
 
 

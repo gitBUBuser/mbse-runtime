@@ -14,8 +14,8 @@ from llm_support import clean, tool_spec
 
 import mbse_runtime
 from mbse_runtime import llm
-from mbse_runtime.llm import offline
 from mbse_runtime.context import runtime as current
+from mbse_runtime.llm import offline
 
 SRC = str(pathlib.Path(mbse_runtime.__file__).resolve().parent.parent)
 
@@ -78,8 +78,13 @@ def test_a_structured_answer_is_the_defaults_with_every_str_field_echoed():
 def test_the_client_is_picked_once_from_mbse_llm(monkeypatch):
     assert isinstance(current().llm.client(), llm.EchoClient)
     assert current().llm.client() is current().llm.client()
-    for mode, expected in (("", llm.EchoClient), ("offline", llm.EchoClient), ("fake", llm.FakeClient),
-                           ("live", llm.LiteLLMClient), ("claude", llm.LiteLLMClient)):
+    for mode, expected in (
+        ("", llm.EchoClient),
+        ("offline", llm.EchoClient),
+        ("fake", llm.FakeClient),
+        ("live", llm.LiteLLMClient),
+        ("claude", llm.LiteLLMClient),
+    ):
         current().llm.set_client(None)
         monkeypatch.setenv("MBSE_LLM", mode)
         assert type(current().llm.client()) is expected, mode

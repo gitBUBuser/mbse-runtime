@@ -211,7 +211,7 @@ def test_a_chunked_body_is_read_like_a_content_length_one():
         current().webhooks.register("/hook", queue)
         port = await current().webhooks.start(0)
         try:
-            assert await post(port, b"5\r\n{\"id\"\r\n4;ext=1\r\n: 1}\r\n0\r\nX-Trailer: t\r\n\r\n") == b"HTTP/1.1 202 Accepted"
+            assert await post(port, b'5\r\n{"id"\r\n4;ext=1\r\n: 1}\r\n0\r\nX-Trailer: t\r\n\r\n') == b"HTTP/1.1 202 Accepted"
             assert await post(port, b"0\r\n\r\n") == b"HTTP/1.1 202 Accepted"  # an empty chunked body queues None
             too_big = webhooks.MAX_BODY + 1
             assert await post(port, f"{too_big:x}\r\n".encode() + b"x" * too_big + b"\r\n0\r\n\r\n") == b"HTTP/1.1 413 Payload Too Large"

@@ -19,6 +19,16 @@ if TYPE_CHECKING:
 ROOT = "mbse_runtime"
 _FORMAT = "%(levelname)s %(name)s: %(message)s"
 _MARK = "_mbse_runtime_handler"
+_LEVELS: dict[str, int] = {
+    "CRITICAL": logging.CRITICAL,
+    "FATAL": logging.FATAL,
+    "ERROR": logging.ERROR,
+    "WARN": logging.WARNING,
+    "WARNING": logging.WARNING,
+    "INFO": logging.INFO,
+    "DEBUG": logging.DEBUG,
+    "NOTSET": logging.NOTSET,
+}
 
 
 def setup(settings: Settings | None = None, level: str | int | None = None) -> logging.Logger:
@@ -29,8 +39,7 @@ def setup(settings: Settings | None = None, level: str | int | None = None) -> l
     if chosen is None:
         chosen = settings.setting("log.level", env="MBSE_LOG_LEVEL", model="WARNING") if settings is not None else "WARNING"
     if isinstance(chosen, str):
-        number = logging.getLevelName(chosen.strip().upper())
-        chosen = number if isinstance(number, int) else logging.WARNING
+        chosen = _LEVELS.get(chosen.strip().upper(), logging.WARNING)
     logger.setLevel(chosen)
     if not any(getattr(handler, _MARK, False) for handler in logger.handlers):
         handler = logging.StreamHandler(sys.stderr)

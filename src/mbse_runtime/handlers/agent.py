@@ -27,8 +27,9 @@ import asyncio
 import copy
 import json
 import re
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Mapping, Sequence
+from typing import Any
 
 from mbse_runtime import compose, context, mcp, pipeline
 from mbse_runtime.handlers import LoadContext, StepFunction
@@ -54,8 +55,11 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
 def persona_text(persona: Mapping[str, str] | None) -> str:
     """`Role: ...`, `Goal: ...`, `Backstory: ...` lines (blank ones left out), "" when none (Teams.Persona, trimmed)."""
     persona = persona or {}
-    lines = [f"{label}: {str(persona.get(field, '')).strip()}" for field, label in
-             (("role", "Role"), ("goal", "Goal"), ("backstory", "Backstory")) if str(persona.get(field, "")).strip()]
+    lines = [
+        f"{label}: {str(persona.get(field, '')).strip()}"
+        for field, label in (("role", "Role"), ("goal", "Goal"), ("backstory", "Backstory"))
+        if str(persona.get(field, "")).strip()
+    ]
     return "\n".join(lines)
 
 
@@ -105,8 +109,9 @@ def _block_fills(text: str, blocks: Sequence[Mapping[str, Any]]) -> list[tuple[s
     for token, name, prop in block_references(text):
         if any(token == seen for seen, _ in fills):
             continue
-        block = next((b for b in blocks if b["name"].strip() == name), None) or \
-            next((b for b in blocks if b["name"].strip().casefold() == name.casefold()), None)
+        block = next((b for b in blocks if b["name"].strip() == name), None) or next(
+            (b for b in blocks if b["name"].strip().casefold() == name.casefold()), None
+        )
         if block is not None and prop in block["fields"]:
             fills.append((token, str(block["fields"][prop])))
     return fills
@@ -140,7 +145,7 @@ class _Context:
         remote = [part for part in ordered if part.remote]
         fetched: dict[int, str] = {}
         if len(remote) > 1:  # every MCP fetch first, together, as the generated `asyncio.gather` did
-            for part, text in zip(remote, await asyncio.gather(*(part.fetch(state) for part in remote))):
+            for part, text in zip(remote, await asyncio.gather(*(part.fetch(state) for part in remote)), strict=True):
                 fetched[id(part)] = text
         texts: dict[int, str] = {}
         for part in ordered:
@@ -173,7 +178,7 @@ def _context(config: Mapping[str, Any], load: LoadContext, *, title: str, prompt
             system.append(part)
     first = next((i for i, (entry, _) in enumerate(user) if entry["kind"] == "data"), None)
     before = [part for _, part in (user if first is None else user[:first]) if part is not None]
-    after = [part for entry, part in ([] if first is None else user[first + 1:]) if entry["kind"] != "data" and part is not None]
+    after = [part for entry, part in ([] if first is None else user[first + 1 :]) if entry["kind"] != "data" and part is not None]
     data, label = _data([e for e in entries if e["kind"] == "data"])
     return _Context(system, before, after, data, label)
 
@@ -182,9 +187,9 @@ def _data(entries: list[Mapping[str, Any]]) -> tuple[Callable[[State], Any], str
     if not entries:
         return (lambda state: None), ""
     if any("keys" not in e for e in entries):
-        return (lambda state: dict(state)), "in: all data"
+        return (lambda state: dict(state)), "Input data: all data"
     keys = tuple(dict.fromkeys(k for e in entries for k in e["keys"]))
-    label = "in: " + ", ".join(keys) if keys else "in: (no data)"
+    label = "Input data: " + ", ".join(keys) if keys else "Input data: (no data)"
     return (lambda state: {key: state.get(key) for key in keys}), label
 
 
@@ -192,8 +197,9 @@ def _role(entry: Mapping[str, Any]) -> str:
     return " (user)" if entry["role"] == "user" else ""
 
 
-def _part(entry: Mapping[str, Any], load: LoadContext, capabilities: Mapping[str, Mapping[str, Any]], *, title: str,
-          prompt: Text, persona: str) -> _Part | None:
+def _part(
+    entry: Mapping[str, Any], load: LoadContext, capabilities: Mapping[str, Mapping[str, Any]], *, title: str, prompt: Text, persona: str
+) -> _Part | None:
     kind = entry["kind"]
     if kind == "persona":
         if not persona:
@@ -256,7 +262,9 @@ def _sync(text: Text) -> Callable[[State], Awaitable[str]]:
 
 
 def _local(
-    function: Callable[..., Any], parameters: list[str], args: Mapping[str, Callable[[State], Any]],
+    function: Callable[..., Any],
+    parameters: list[str],
+    args: Mapping[str, Callable[[State], Any]],
 ) -> Callable[[State], Awaitable[str]]:
     """The user's resource / prompt function, in a worker thread, each parameter as text ("" when unbound)."""
 
@@ -278,6 +286,7 @@ def _header(uri: str) -> Callable[[str], str]:
 def _uri_filler(uri: str, args: Mapping[str, Callable[[State], Any]]) -> Text:
     """A resource URI with each `{p}` that names an argument (or its snake_case does) filled with its text; any other
     `{x}` stays as it is (AgentContext.UriSegments)."""
+
     def fill(state: State) -> str:
         def one(match: re.Match[str]) -> str:
             raw = match.group(1)
@@ -331,8 +340,9 @@ def activity_tool(entry: Mapping[str, Any], load: LoadContext) -> ToolSpec:
     async def run(args: dict[str, Any]) -> str:
         args = check_arguments(args, parameters)
         values = {name: args[name] if name in args else copy.deepcopy(defaults.get(name)) for name in inputs}
-        _, final = await compose.call(lambda: load.activities[activity_id], context.run_state(), args=values,
-                                      max_depth=max_depth, recursive=recursive, as_tool=True)
+        _, final = await compose.call(
+            lambda: load.activities[activity_id], context.run_state(), args=values, max_depth=max_depth, recursive=recursive, as_tool=True
+        )
         if len(outputs) == 1:
             return str(final.get(outputs[0]))
         return json.dumps({name: final.get(name) for name in outputs}, ensure_ascii=False, default=str)
@@ -343,7 +353,7 @@ def activity_tool(entry: Mapping[str, Any], load: LoadContext) -> ToolSpec:
 def _tools(config: Mapping[str, Any], load: LoadContext) -> Callable[[], Awaitable[list[ToolSpec]]] | None:
     """The agent's tools, in order: its capability and activity tools, then its MCP servers' (None: it has none)."""
     refs = list(config.get("tools") or ())
-    servers = list(config.get("mcp_servers") or ())
+    servers: list[str] = list(config.get("mcp_servers") or ())
     if not refs and not servers:
         return None
     capabilities = {c["id"]: c for c in load.model.get("capabilities") or ()}
@@ -379,10 +389,11 @@ def turn(config: Mapping[str, Any], load: LoadContext, *, title: str, node_id: s
     tools = _tools(config, load)
     output = config["output"]
     structured = output["mode"] == "structured"
-    schema = (output.get("schema") or {}) if structured else None
-    first = next(iter((schema or {}).get("properties") or {}), None)
-    writes = [(w["pin"], w["key"], _appends(load, w["key"])) for w in output.get("pins") or () if w["key"] in load.keys] \
-        if structured else []
+    schema: Mapping[str, Any] = (output.get("schema") or {}) if structured else {}
+    first = next(iter(schema.get("properties") or {}), None)
+    writes = (
+        [(w["pin"], w["key"], _appends(load, w["key"])) for w in output.get("pins") or () if w["key"] in load.keys] if structured else []
+    )
     plain_key = None if structured else output.get("key") or None
     plain_append = plain_key is not None and _appends(load, plain_key)
 
@@ -390,18 +401,21 @@ def turn(config: Mapping[str, Any], load: LoadContext, *, title: str, node_id: s
         if model is not None:
             bind_model(node_id, (bound_text(model(state)) or "").strip())
         system, data, request, after, parts = await turn_context.render(state)
-        texts = dict(request=request, after=after, node_id=node_id, parts=parts)
         response = None
         if tools is not None:
-            response = await llm.call_llm_with_tools(title, system, data, await tools(), **texts)
+            response = await llm.call_llm_with_tools(
+                title, system, data, await tools(), request=request, after=after, node_id=node_id, parts=parts
+            )
         if structured:
-            fields = await llm.call_llm_structured(title, system, data, schema, draft=response or "", **texts)
+            fields = await llm.call_llm_structured(
+                title, system, data, schema, request=request, after=after, draft=response or "", node_id=node_id, parts=parts
+            )
             if response is None and first is not None:
                 response = fields[first]  # what the requirements check
             pipeline.set_output(response)
             return {key: [fields[pin]] if append else fields[pin] for pin, key, append in writes}
         if response is None:
-            response = await llm.call_llm(title, system, data, **texts)
+            response = await llm.call_llm(title, system, data, request=request, after=after, node_id=node_id, parts=parts)
         pipeline.set_output(response)
         if plain_key is None:
             return {}

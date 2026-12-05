@@ -9,16 +9,15 @@ caller and the callee counts its own steps against its own limit; a wait for a p
 from __future__ import annotations
 
 import asyncio
+from itertools import pairwise
 from typing import Any
-
-from mbse_runtime import approvals, compose, context, scheduler
-from mbse_runtime.errors import StepLimitError
-from mbse_runtime.graph import Activity, Node, Retry
-
-from mbse_runtime.keys import Key
 
 from contracts.case import Group
 from contracts.support import KEYS, S, act, fork, join, key_table
+from mbse_runtime import approvals, compose, context, scheduler
+from mbse_runtime.errors import StepLimitError
+from mbse_runtime.graph import Activity, Node, Retry
+from mbse_runtime.keys import Key
 
 TEAM_KEYS = key_table(Key("items", []), Key("item", ""))
 
@@ -51,8 +50,9 @@ def chain(prefix: str, length: int, limit: int, wait: str, at: int | None, call:
 
         return Node(name, body)
 
-    return Activity(prefix.upper(), KEYS, [step(i, n) for i, n in enumerate(names)], edges=list(zip(names, names[1:])),
-                    entries=(names[0],), max_steps=limit)
+    return Activity(
+        prefix.upper(), KEYS, [step(i, n) for i, n in enumerate(names)], edges=list(pairwise(names)), entries=(names[0],), max_steps=limit
+    )
 
 
 def build(placement: str, length: int, limit: int, wait: str, at: int | None) -> tuple[Activity, str, str]:
@@ -65,8 +65,18 @@ def build(placement: str, length: int, limit: int, wait: str, at: int | None) ->
         return chain("t", length, limit, wait, at, call=inner), "T", held
     inner = chain("c", length, limit, wait, at)
     if placement == "called":
-        return Activity("O", KEYS, [Node("pre", lambda s: {}), Node("call", _calls(inner)), Node("post", lambda s: {})],
-                        edges=[("pre", "call"), ("call", "post")], entries=("pre",), max_steps=3), "C", held
+        return (
+            Activity(
+                "O",
+                KEYS,
+                [Node("pre", lambda s: {}), Node("call", _calls(inner)), Node("post", lambda s: {})],
+                edges=[("pre", "call"), ("call", "post")],
+                entries=("pre",),
+                max_steps=3,
+            ),
+            "C",
+            held,
+        )
 
     async def worker(state: dict[str, Any]) -> dict[str, Any]:
         await compose.call(inner, state)
@@ -110,7 +120,7 @@ def run(placement: str, length: int, limit: int, wait: str, at: int | None) -> s
             return f"failed within its limit: {error}"
         wanted = TEXT.format(name=hit, n=limit)
         return None if str(error) == wanted else f"message {str(error)!r}, expected {wanted!r}"
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:
         return f"failed with {type(error).__name__}: {error}"
     return f"succeeded with {length} steps over its limit of {limit}" if length > limit else None
 
@@ -123,36 +133,56 @@ RULE = "every step that starts counts 1, so a chain of L steps under a limit of 
 
 def _chain(p, length, limit):
     names = [f"s{i}" for i in range(1, length + 1)]
-    return act([S(p, n) for n in names], *zip(names, names[1:]), entries=("s1",), max_steps=limit)
+    return act([S(p, n) for n in names], *pairwise(names), entries=("s1",), max_steps=limit)
 
 
 for _length in range(1, 6):
     if _length <= 4:
         cases.case(f"a chain of {_length} under a limit of 4 runs", rule=RULE, ran={f"s{i}": 1 for i in range(1, _length + 1)})(
-            lambda p, n=_length: _chain(p, n, 4))
+            lambda p, n=_length: _chain(p, n, 4)
+        )
     else:
-        cases.case("a chain of 5 under a limit of 4 stops before its fifth step", rule=RULE, error=StepLimitError,
-                   message=TEXT.format(name="A", n=4), ran={f"s{i}": 1 for i in range(1, 5)})(lambda p: _chain(p, 5, 4))
+        cases.case(
+            "a chain of 5 under a limit of 4 stops before its fifth step",
+            rule=RULE,
+            error=StepLimitError,
+            message=TEXT.format(name="A", n=4),
+            ran={f"s{i}": 1 for i in range(1, 5)},
+        )(lambda p: _chain(p, 5, 4))
 
 
-@cases.case("a retry does not count as a step", rule="a step counts once however often it is tried",
-            ran={"a": 1, "b": 1}, final={"log": ["a", "b"]}, state={})
+@cases.case(
+    "a retry does not count as a step",
+    rule="a step counts once however often it is tried",
+    ran={"a": 1, "b": 1},
+    final={"log": ["a", "b"]},
+    state={},
+)
 def _(p):
     return act([S(p, "a", fail=ValueError, times=2, retry=Retry(3, 0.0, 1.0)), S(p, "b")], ("a", "b"), max_steps=2)
 
 
-@cases.case("control nodes never count, a router does",
-            rule="a fork, a join and a merge are not steps; each step that starts is one, a router among them",
-            ran={"a": 1, "b": 1, "r": 1}, final={"log": ["a", "b", "r"]}, state={})
+@cases.case(
+    "control nodes never count, a router does",
+    rule="a fork, a join and a merge are not steps; each step that starts is one, a router among them",
+    ran={"a": 1, "b": 1, "r": 1},
+    final={"log": ["a", "b", "r"]},
+    state={},
+)
 def _(p):
     nodes = [fork("f"), S(p, "a"), S(p, "b"), join("j"), S(p, "r")]
     return act(nodes, ("f", "a"), ("f", "b"), ("a", "j"), ("b", "j"), ("j", "r"), entries=("f",), max_steps=3)
 
 
-@cases.case("a run that needs one step more than its limit fails at that step",
-            rule="the step that would start beyond the limit raises StepLimitError, and no clause of its own catches it",
-            error=StepLimitError, message=TEXT.format(name="A", n=3), ran={"a": 1, "b": 1, "r": 1})
+@cases.case(
+    "a run that needs one step more than its limit fails at that step",
+    rule="the step that would start beyond the limit raises StepLimitError, and no clause of its own catches it",
+    error=StepLimitError,
+    message=TEXT.format(name="A", n=3),
+    ran={"a": 1, "b": 1, "r": 1},
+)
 def _(p):
     from mbse_runtime.graph import END, Catch
+
     nodes = [fork("f"), S(p, "a"), S(p, "b"), join("j"), S(p, "r"), S(p, "z", catch=(Catch(("any",), END),))]
     return act(nodes, ("f", "a"), ("f", "b"), ("a", "j"), ("b", "j"), ("j", "r"), ("r", "z"), entries=("f",), max_steps=3)

@@ -11,12 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from ir_support import agent_step, capability, code_step, read_step, tiny_model, write_package
 
 from mbse_runtime import Runtime, RuntimeConfig, offline
+from mbse_runtime.context import NODE, NodeInfo
 from mbse_runtime.ir.load import load as ir_load
-from mbse_runtime.context import NodeInfo, NODE
 from mbse_runtime.llm import call_llm, call_llm_structured, call_llm_with_tools
 from mbse_runtime.llm.offline import ScriptedClient
 from mbse_runtime.mcp import load_mcp_tools, mcp_call_tool, mcp_get_prompt, mcp_read_resource
@@ -79,8 +78,9 @@ def test_each_use_takes_the_next_line_and_the_last_repeats(rt):
 
 
 def _agents(rt: Runtime, lines: dict[str, list[str]]) -> None:
-    rt.offline.configure(OfflineData.of({"answers": {f"id_{name}": v for name, v in lines.items()},
-                                         "agents": {name: f"id_{name}" for name in lines}}))
+    rt.offline.configure(
+        OfflineData.of({"answers": {f"id_{name}": v for name, v in lines.items()}, "agents": {name: f"id_{name}" for name in lines}})
+    )
     rt.llm.configure(default_model="m")
 
 
@@ -99,8 +99,7 @@ def test_an_agent_with_answers_takes_them_and_the_others_echo(rt):
 
 
 def test_a_structured_answer_is_a_json_object_or_the_first_field(rt):
-    verdict = {"type": "object", "properties": {"label": {"type": "string", "default": ""},
-                                                "score": {"type": "integer", "default": 0}}}
+    verdict = {"type": "object", "properties": {"label": {"type": "string", "default": ""}, "score": {"type": "integer", "default": 0}}}
 
     _agents(rt, {"Judge": ['{"score": 9}', "burning"]})
 
@@ -122,8 +121,10 @@ def test_a_calls_line_runs_the_tools_then_answers(rt):
     _agents(rt, {"Researcher": ['!calls [{"name": "search", "args": {"q": "bees"}}] => bees found', "done"]})
 
     async def go() -> list[str]:
-        return [await call_llm_with_tools("Researcher", "Find.", None, [search]),
-                await call_llm_with_tools("Researcher", "Find.", None, [search])]
+        return [
+            await call_llm_with_tools("Researcher", "Find.", None, [search]),
+            await call_llm_with_tools("Researcher", "Find.", None, [search]),
+        ]
 
     assert asyncio.run(go()) == ["bees found", "done"]
     assert seen == ["bees"]
@@ -133,16 +134,25 @@ def test_a_calls_line_runs_the_tools_then_answers(rt):
 def test_an_agent_with_tools_and_pins_structures_its_turns_own_answer(rt):
     """The export's turn of an agent with tools and output pins: the tool loop's draft, then a structured pass that
     fills the pins from it. Offline both take the turn's one line (as the IDE's dry run always did)."""
-    pins = {"type": "object", "properties": {"reply": {"type": "string", "default": ""},
-                                             "spawn": {"type": "array", "items": {"type": "string"}, "default": []}}}
+    pins = {
+        "type": "object",
+        "properties": {"reply": {"type": "string", "default": ""}, "spawn": {"type": "array", "items": {"type": "string"}, "default": []}},
+    }
 
     @tool
     def search(q: str) -> str:
         """Searches."""
         return "3 hits"
 
-    _agents(rt, {"Main": ['!calls [{"name": "search", "args": {"q": "x"}}] => {"reply": "", "spawn": ["a", "b"]}',
-                          '{"reply": "Friday", "spawn": []}']})
+    _agents(
+        rt,
+        {
+            "Main": [
+                '!calls [{"name": "search", "args": {"q": "x"}}] => {"reply": "", "spawn": ["a", "b"]}',
+                '{"reply": "Friday", "spawn": []}',
+            ]
+        },
+    )
 
     async def turn() -> dict[str, Any]:
         draft = await call_llm_with_tools("Main", "Help.", None, [search])
@@ -157,11 +167,20 @@ def test_an_agent_with_tools_and_pins_structures_its_turns_own_answer(rt):
 
 
 def test_mcp_offline_answers_from_the_modelled_primitives_else_stubs(rt):
-    rt.offline.configure(OfflineData.of({
-        "answers": {"r1": ["the notes"], "t1": ['{"ok": true}'], "p1": ["a prompt"]},
-        "servers": {"docs": {"tools": {"lookup": "t1", "plain": None}, "resources": [["notes://{topic}", "r1"]],
-                             "prompts": {"review": "p1"}}},
-    }))
+    rt.offline.configure(
+        OfflineData.of(
+            {
+                "answers": {"r1": ["the notes"], "t1": ['{"ok": true}'], "p1": ["a prompt"]},
+                "servers": {
+                    "docs": {
+                        "tools": {"lookup": "t1", "plain": None},
+                        "resources": [["notes://{topic}", "r1"]],
+                        "prompts": {"review": "p1"},
+                    }
+                },
+            }
+        )
+    )
 
     async def go() -> list[Any]:
         tools = await load_mcp_tools(["docs", "elsewhere"])
@@ -177,8 +196,14 @@ def test_mcp_offline_answers_from_the_modelled_primitives_else_stubs(rt):
         ]
 
     assert asyncio.run(go()) == [
-        "the notes", "[read other://x]", '{"ok": true}', "[call plain]", "a prompt", "[prompt missing(code = x)]",  # text, as from a server
-        [("lookup", "docs"), ("plain", "docs")], "[call plain]",
+        "the notes",
+        "[read other://x]",
+        '{"ok": true}',
+        "[call plain]",
+        "a prompt",
+        "[prompt missing(code = x)]",  # text, as from a server
+        [("lookup", "docs"), ("plain", "docs")],
+        "[call plain]",
     ]
 
 
@@ -193,24 +218,48 @@ CAPABILITIES = {"notes": TRAP, "search": TRAP}
 def _package(root: Path, name: str, answers: dict[str, Any]) -> None:
     """A package whose user modules and hooks fail when imported: a scripted run must never import them."""
     steps = [
-        code_step("s1", "score", title="Score", inputs=[{"name": "x", "value": {"kind": "lit", "value": 1}}],
-                  outputs=[("score", "score")]),
+        code_step("s1", "score", title="Score", inputs=[{"name": "x", "value": {"kind": "lit", "value": 1}}], outputs=[("score", "score")]),
         read_step("res", "read", "cap_notes", "notes://{topic}", "notes", bindings={"topic": {"kind": "lit", "value": "bees"}}),
-        agent_step("a1", "Agent", instructions="prompts/main/agent.md", tools=[{"kind": "capability", "id": "cap_search"}],
-                   output={"mode": "plain", "key": "reply"}),
-        code_step("s2", "again", title="Again", module="score", function="score",
-                  inputs=[{"name": "x", "value": {"kind": "lit", "value": 2}}], outputs=[("again", "again")]),
+        agent_step(
+            "a1",
+            "Agent",
+            instructions="prompts/main/agent.md",
+            tools=[{"kind": "capability", "id": "cap_search"}],
+            output={"mode": "plain", "key": "reply"},
+        ),
+        code_step(
+            "s2",
+            "again",
+            title="Again",
+            module="score",
+            function="score",
+            inputs=[{"name": "x", "value": {"kind": "lit", "value": 2}}],
+            outputs=[("again", "again")],
+        ),
     ]
     model = tiny_model(name, steps, [("s1", "res"), ("res", "a1"), ("a1", "s2")], ("score", "notes", "reply", "again"), default_model="m")
     model["capabilities"] = [
-        capability("cap_notes", "resource", "notes", uri="notes://{topic}", answers=answers.get("resource"),
-                   parameters={"type": "object", "properties": {"topic": {"type": "string"}}, "required": ["topic"]}),
-        capability("cap_search", "tool", "search", description="Searches.", answers="tool",
-                   parameters={"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}),
+        capability(
+            "cap_notes",
+            "resource",
+            "notes",
+            uri="notes://{topic}",
+            answers=answers.get("resource"),
+            parameters={"type": "object", "properties": {"topic": {"type": "string"}}, "required": ["topic"]},
+        ),
+        capability(
+            "cap_search",
+            "tool",
+            "search",
+            description="Searches.",
+            answers="tool",
+            parameters={"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]},
+        ),
     ]
     model["capabilities"][0] = {k: v for k, v in model["capabilities"][0].items() if v is not None}
-    write_package(root, name, model, USER_CODE, answers["offline"], capabilities=CAPABILITIES, hooks=TRAP,
-                  prompts={"main/agent.md": "Answer."})
+    write_package(
+        root, name, model, USER_CODE, answers["offline"], capabilities=CAPABILITIES, hooks=TRAP, prompts={"main/agent.md": "Answer."}
+    )
 
 
 @pytest.fixture
@@ -223,9 +272,15 @@ def package(tmp_path, monkeypatch, request):
 
 
 OFFLINE = {
-    "answers": {"s1": ['{"score": 7}'], "s2": ["!error: tool: the disk is full"], "res": ["notes about bees"],
-                "a1": ['!calls [{"name": "search", "args": {"q": "x"}}] => found it'], "tool": ["3 hits"]},
-    "agents": {"Agent": "a1"}, "steps": {"s1": {"outputs": [["score", 0, False]]}, "s2": {"outputs": [["again", 0, False]]}},
+    "answers": {
+        "s1": ['{"score": 7}'],
+        "s2": ["!error: tool: the disk is full"],
+        "res": ["notes about bees"],
+        "a1": ['!calls [{"name": "search", "args": {"q": "x"}}] => found it'],
+        "tool": ["3 hits"],
+    },
+    "agents": {"Agent": "a1"},
+    "steps": {"s1": {"outputs": [["score", 0, False]]}, "s2": {"outputs": [["again", 0, False]]}},
 }
 
 

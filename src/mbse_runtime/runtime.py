@@ -25,9 +25,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from collections.abc import Awaitable, Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator
+from typing import TYPE_CHECKING, Any
 
 from mbse_runtime import compose, context, ide, program
 from mbse_runtime.approvals.broker import ApprovalBroker
@@ -83,8 +84,8 @@ class Runtime:
         self.ide: ide.IdeConnection | None = None  # the IDE channel while a program runs with --ide
         self.wired = False  # the program's triggers, ⚡ Fire table and webhooks are set up (`program.run`)
         self.stop_reason: str | None = None  # why the program was stopped: "stop", "signal" or "disconnected"
-        self._program: asyncio.Task | None = None
-        self._tasks: set[asyncio.Task] = set()  # runs started on the side (⚡ Fire on a timer): cancelled at the end
+        self._program: asyncio.Task[Any] | None = None
+        self._tasks: set[asyncio.Future[Any]] = set()  # runs started on the side (⚡ Fire on a timer): cancelled at the end
         self._listed: set[int] = set()  # ids of the runners whose first run listed the overrides (self.runners keeps them)
         self._printed: set[str] = set()  # override lines already on stderr: each once
 
@@ -93,16 +94,18 @@ class Runtime:
         """The threads the user's sync steps and sync `@tool`s run on (`mbse-step`), so that they can never starve the
         default executor asyncio and the runtime's own helpers use. Size: limits.step_workers."""
         if self._step_executor is None:
-            self._step_executor = ThreadPoolExecutor(self._workers("limits.step_workers", "MBSE_STEP_WORKERS", default_step_workers()),
-                                                     thread_name_prefix="mbse-step")
+            self._step_executor = ThreadPoolExecutor(
+                self._workers("limits.step_workers", "MBSE_STEP_WORKERS", default_step_workers()), thread_name_prefix="mbse-step"
+            )
         return self._step_executor
 
     @property
     def hook_executor(self) -> ThreadPoolExecutor:
         """The threads sync hooks and user event sinks run on (`mbse-hook`). Size: limits.hook_workers."""
         if self._hook_executor is None:
-            self._hook_executor = ThreadPoolExecutor(self._workers("limits.hook_workers", "MBSE_HOOK_WORKERS", DEFAULT_HOOK_WORKERS),
-                                                     thread_name_prefix="mbse-hook")
+            self._hook_executor = ThreadPoolExecutor(
+                self._workers("limits.hook_workers", "MBSE_HOOK_WORKERS", DEFAULT_HOOK_WORKERS), thread_name_prefix="mbse-hook"
+            )
         return self._hook_executor
 
     def _workers(self, name: str, env: str, default: int) -> int:
@@ -122,7 +125,7 @@ class Runtime:
         self._hook_executor = None
 
     @contextmanager
-    def activate(self) -> Iterator[Runtime]:
+    def activate(self) -> Generator[Runtime, None, None]:
         """Makes this the runtime of the code that runs inside (tasks started there inherit it)."""
         token = context.CURRENT.set(self)
         try:
@@ -171,7 +174,7 @@ class Runtime:
         if self._program is not None:
             self._program.cancel()
 
-    def spawn(self, work: Awaitable[Any]) -> asyncio.Task:
+    def spawn(self, work: Awaitable[Any]) -> asyncio.Future[Any]:
         """Starts work on the side of the program (a run ⚡ Fire adds); cancelled when the program ends or stops."""
         task = asyncio.ensure_future(work)
         self._tasks.add(task)

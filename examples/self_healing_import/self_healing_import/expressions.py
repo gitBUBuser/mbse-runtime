@@ -3,24 +3,24 @@
 
 
 def e_1(s):  # total + amount
-    return (s.get("total") + s.get("amount"))
+    return s.get("total") + s.get("amount")
 
 
 def e_2(s):  # len(output) <= 60
-    return (len(s.get("output")) <= 60)
+    return len(s.get("output")) <= 60
 
 
 def e_3(s):  # parse_amount_repairs + 1
-    return (s.get("parse_amount_repairs") + 1)
+    return s.get("parse_amount_repairs") + 1
 
 
 def e_4(s):  # summary_critiques + 1
-    return (s.get("summary_critiques") + 1)
+    return s.get("summary_critiques") + 1
 
 
 def e_5(s):  # parse_amount_repairs < 3
-    return (s.get("parse_amount_repairs") < 3)
+    return s.get("parse_amount_repairs") < 3
 
 
 def e_6(s):  # summary_critiques < 3
-    return (s.get("summary_critiques") < 3)
+    return s.get("summary_critiques") < 3

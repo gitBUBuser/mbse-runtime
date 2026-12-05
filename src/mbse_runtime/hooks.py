@@ -23,9 +23,9 @@ import contextvars
 import importlib.util
 import inspect
 import logging
-import threading
 import os
 import sys
+import threading
 import uuid
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
@@ -36,6 +36,10 @@ if TYPE_CHECKING:
 log = logging.getLogger("mbse_runtime.hooks")
 
 _STRICT = ("before_tool", "before_llm")  # their errors propagate: a policy that fails must not let the call through
+
+
+def _is_async(fn: Any) -> bool:
+    return inspect.iscoroutinefunction(fn) or (callable(fn) and inspect.iscoroutinefunction(fn.__call__))
 
 
 def load_module(path: str, package: str | None = None) -> ModuleType | None:
@@ -94,7 +98,7 @@ class Hooks:
         if hook is None:
             return None
         try:
-            if inspect.iscoroutinefunction(hook) or inspect.iscoroutinefunction(getattr(hook, "__call__", None)):
+            if _is_async(hook):
                 return await hook(*args, **kwargs)
             ctx = contextvars.copy_context()
             rt = self._rt
@@ -117,4 +121,3 @@ class Hooks:
                 raise
             log.exception("hook %s failed", name)
             return None
-

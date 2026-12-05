@@ -6,14 +6,13 @@ import json
 import types
 
 import pytest
-
 from core_support import IDE, main_with, wire, without_order
 
 from mbse_runtime import ide, runner
+from mbse_runtime.context import runtime as current
 from mbse_runtime.errors import BudgetExceeded, RunBudgetExceeded
 from mbse_runtime.graph import Activity, Node
 from mbse_runtime.keys import Key, table
-from mbse_runtime.context import runtime as current
 
 
 @pytest.fixture(autouse=True)
@@ -124,10 +123,23 @@ def test_live_events(monkeypatch):
     r = runner.ActivityRunner(current(), "Main", act, run=run)
     asyncio.run(r.run({"n": 3}, ("a",), "trig-1"))
     assert [e["type"] for e in got] == ["run_started", "run_finished"]  # `state` per superstep comes from the scheduler
-    assert without_order(got[0]) == {"type": "run_started", "run_path": "Main#1", "activity": "Main", "run": 1, "trigger": "trig-1",
-                                     "calls": [], "state": {"n": 3}}
-    assert without_order(got[1]) == {"type": "run_finished", "run_path": "Main#1", "activity": "Main", "run": 1,
-                                     "state": {"n": 7}, "error": None}
+    assert without_order(got[0]) == {
+        "type": "run_started",
+        "run_path": "Main#1",
+        "activity": "Main",
+        "run": 1,
+        "trigger": "trig-1",
+        "calls": [],
+        "state": {"n": 3},
+    }
+    assert without_order(got[1]) == {
+        "type": "run_finished",
+        "run_path": "Main#1",
+        "activity": "Main",
+        "run": 1,
+        "state": {"n": 7},
+        "error": None,
+    }
     assert r.state == {"n": 7}
 
 
@@ -264,8 +276,15 @@ def test_a_runners_breakpoints_hold_its_steps_until_resume(monkeypatch):
 
     asyncio.run(go())
     assert [without_order(e) for e in seen] == [
-        {"type": "paused", "run_path": "Main#1", "activity": "Main", "node": "id-a", "reason": "breakpoint",
-         "held": [{"run_path": "Main#1", "activity": "Main", "node": "id-a"}]}]
+        {
+            "type": "paused",
+            "run_path": "Main#1",
+            "activity": "Main",
+            "node": "id-a",
+            "reason": "breakpoint",
+            "held": [{"run_path": "Main#1", "activity": "Main", "node": "id-a"}],
+        }
+    ]
 
 
 def test_fire_handlers_of_a_live_run(monkeypatch):
@@ -334,7 +353,9 @@ def test_a_run_budget_stop_ends_the_run_not_the_runner(monkeypatch, capsys):
     assert [e.get("error") for e in finished] == [None, message, None]
     assert finished[1]["state"] == {"n": 1}
     assert [(path, type(error)) for path, _, error in ended] == [
-        ("Main#1", type(None)), ("Main#2", RunBudgetExceeded), ("Main#3", type(None)),
+        ("Main#1", type(None)),
+        ("Main#2", RunBudgetExceeded),
+        ("Main#3", type(None)),
     ]
 
 
@@ -431,8 +452,9 @@ def test_offline_the_overrides_in_force_are_printed_once_per_runtime(monkeypatch
 
     monkeypatch.setenv("MBSE_DEFAULT_MODEL", "openai/other")
     current().llm.configure(default_model="openai/gpt-4o-mini")
-    act = graph.Activity("Main", keys=keys.table([keys.Key("x", 0)]), nodes=[graph.Node("a", lambda s: {"x": 1})],
-                         edges=[("a", graph.END)], entries=("a",))
+    act = graph.Activity(
+        "Main", keys=keys.table([keys.Key("x", 0)]), nodes=[graph.Node("a", lambda s: {"x": 1})], edges=[("a", graph.END)], entries=("a",)
+    )
     asyncio.run(runner.ActivityRunner(current(), "Main", act).run())
     asyncio.run(runner.ActivityRunner(current(), "Other", act).run())
     err = capsys.readouterr().err

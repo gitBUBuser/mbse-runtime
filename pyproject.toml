@@ -53,10 +53,55 @@ markers = [
     "unchecked_events: the test emits made-up events to test the bus itself; they are not checked against events.schema.json",
 ]
 
+[dependency-groups]
+test = [
+    "mbse-runtime[llm,mcp,test]",
+    "pydantic>=2",
+]
+lint = [
+    "ruff",
+    "basedpyright",
+]
+dev = [
+    { include-group = "test" },
+    { include-group = "lint" },
+    "pip",  # wheel-install verification
+]
+
 [tool.ruff]
 line-length = 140
 target-version = "py310"
 
 [tool.ruff.lint]
-# the quality target: unused imports and variables, undefined names, line length, syntax errors
-select = ["E", "F", "W"]
+select = ["E", "W", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+exclude = ["**/tests/fixtures/ir/**"]
+
+[tool.basedpyright]
+typeCheckingMode = "strict"
+pythonVersion = "3.10"
+pythonPlatform = "All"
+exclude = [".venv", "**/__pycache__", "build", "dist", "benchmarks"]
+reportMissingTypeStubs = "none"
+reportUnknownMemberType = "none"
+reportUnknownArgumentType = "none"
+reportUnknownVariableType = "none"
+reportUnknownLambdaType = "none"
+reportPrivateImportUsage = "none"
+reportUnusedImport = "none"
+reportUnusedVariable = "none"
+reportDuplicateImport = "none"
+reportUnreachable = "error"
+reportInvalidCast = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
+reportIgnoreCommentWithoutRule = "error"
+reportImplicitRelativeImport = "error"
+enableTypeIgnoreComments = false
+executionEnvironments = [
+    { root = "tests", extraPaths = ["src", ".", "tests"] },
+    { root = ".", extraPaths = ["src", "."] },
+]

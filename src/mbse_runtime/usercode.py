@@ -18,11 +18,12 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from typing import Any, Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any
 
 from mbse_runtime import context
 from mbse_runtime.errors import CodeRejected
-from mbse_runtime.failures import CATEGORIES
+from mbse_runtime.failures import CATEGORIES, attach
 
 DEFAULT_CODE_TIMEOUT = 10.0  # seconds patched code may run (MBSE_CODE_TIMEOUT)
 
@@ -39,11 +40,7 @@ def code_update(node_name: str, result: Any, keys: Mapping[str, Any], known: fro
     unknown = sorted(str(key) for key in result if key not in known)
     if unknown:
         logging.getLogger("mbse_runtime.model").warning(f"[{node_name}] ignored keys that are not in the state: {', '.join(unknown)}")
-    return {
-        key: [value] if key in keys and keys[key].reducer == "append" else value
-        for key, value in result.items()
-        if key in known
-    }
+    return {key: [value] if key in keys and keys[key].reducer == "append" else value for key, value in result.items() if key in known}
 
 
 def pin_result(node_name: str, result: Any, pins: Mapping[str, str]) -> dict[str, Any]:
@@ -54,8 +51,7 @@ def pin_result(node_name: str, result: Any, pins: Mapping[str, str]) -> dict[str
         return {next(iter(pins.values())): result}
     if not isinstance(result, dict):
         raise TypeError(
-            f"{node_name} has {len(pins)} outputs ({', '.join(pins)}) and must return a dict of them, "
-            f"not {type(result).__name__}"
+            f"{node_name} has {len(pins)} outputs ({', '.join(pins)}) and must return a dict of them, not {type(result).__name__}"
         )
     missing = sorted(pin for pin in pins if pin not in result)
     if missing:
@@ -88,17 +84,24 @@ def code_failed(error: BaseException, code: str, inputs: Mapping[str, Any]) -> N
     import traceback
 
     try:
-        error.mbse_code = code  # type: ignore[attr-defined]
-        error.mbse_inputs = json.loads(json.dumps(dict(inputs), default=str))  # type: ignore[attr-defined]
+        attrs: dict[str, Any] = {"mbse_code": code, "mbse_inputs": json.loads(json.dumps(dict(inputs), default=str))}
         if getattr(error, "mbse_traceback", None) is None:
-            error.mbse_traceback = "".join(  # type: ignore[attr-defined]
-                traceback.format_exception(type(error), error, error.__traceback__)).rstrip()
+            attrs["mbse_traceback"] = "".join(traceback.format_exception(type(error), error, error.__traceback__)).rstrip()
+        attach(error, **attrs)
     except AttributeError:
         pass
 
 
-def run_code(step: str, function: Callable[..., Any], inputs: Mapping[str, Any], code: str, patch: str | None = None,
-             signature: str = "", pins: tuple[str, ...] = (), examples: tuple[Any, ...] = ()) -> Any:
+def run_code(
+    step: str,
+    function: Callable[..., Any],
+    inputs: Mapping[str, Any],
+    code: str,
+    patch: str | None = None,
+    signature: str = "",
+    pins: tuple[str, ...] = (),
+    examples: tuple[Any, ...] = (),
+) -> Any:
     """Runs a <<code>> step's function: its own code in this process, or - when its code comes from data - the patch,
     once it passed the safety gate, in a separate process."""
     source = strip_fences(patch) if patch else code
@@ -111,9 +114,16 @@ def run_code(step: str, function: Callable[..., Any], inputs: Mapping[str, Any],
         raise
 
 
-async def run_tool_code(step: str, run: Callable[[dict[str, Any]], Awaitable[Any]], inputs: Mapping[str, Any], code: str,
-                        patch: str | None = None, signature: str = "", pins: tuple[str, ...] = (),
-                        examples: tuple[Any, ...] = ()) -> Any:
+async def run_tool_code(
+    step: str,
+    run: Callable[[dict[str, Any]], Awaitable[Any]],
+    inputs: Mapping[str, Any],
+    code: str,
+    patch: str | None = None,
+    signature: str = "",
+    pins: tuple[str, ...] = (),
+    examples: tuple[Any, ...] = (),
+) -> Any:
     """`run_code` for a tool whose body is a <<code>> step: `run` is the tool's own run (called with the model's
     arguments), the patch runs as a step's does - through the same gate, in a separate process (waited for in the
     step executor) - and a failure is marked with the code and its inputs the same way."""
@@ -144,7 +154,7 @@ def _runs_patch(step: str, source: str, code: str, signature: str, pins: tuple[s
 
 _GATED: dict[str, str] = {}  # patched functions that passed the gate -> their name
 
-_ISOLATED = r'''
+_ISOLATED = r"""
 import json, sys, traceback
 from typing import Any
 sys.stdin.reconfigure(encoding="utf-8")
@@ -157,7 +167,7 @@ try:
 except BaseException as error:
     reply = {"error": type(error).__name__, "message": str(error), "traceback": traceback.format_exc().rstrip()}
 sys.stdout.write("\n@@mbse-code " + json.dumps(reply, default=str) + "\n")
-'''
+"""
 
 
 def _timeout() -> float:
@@ -183,8 +193,9 @@ def _call_isolated(step: str, function_source: str, name: str, inputs: Mapping[s
     timeout = _timeout()
     request = json.dumps({"source": function_source, "name": name, "inputs": inputs}, default=str)
     try:
-        run = subprocess.run([sys.executable, "-I", "-c", _ISOLATED], input=request, capture_output=True,
-                             text=True, encoding="utf-8", timeout=timeout)
+        run = subprocess.run(
+            [sys.executable, "-I", "-c", _ISOLATED], input=request, capture_output=True, text=True, encoding="utf-8", timeout=timeout
+        )
     except subprocess.TimeoutExpired:
         raise TimeoutError(f"the patched code of {step} ran longer than {timeout:g} s") from None
     marker = run.stdout.rfind("\n@@mbse-code ")
@@ -192,7 +203,7 @@ def _call_isolated(step: str, function_source: str, name: str, inputs: Mapping[s
         raise RuntimeError(f"the patched code of {step} ended without an answer: {run.stderr.strip()[-500:]}")
     if run.stdout[:marker].strip():
         logging.getLogger("mbse_runtime.model").warning(run.stdout[:marker].strip())  # what the patched code printed
-    reply = json.loads(run.stdout[marker + len("\n@@mbse-code "):])
+    reply = json.loads(run.stdout[marker + len("\n@@mbse-code ") :])
     if "error" not in reply:
         return reply["result"]
     cls = getattr(builtins, reply["error"], None)
@@ -202,7 +213,7 @@ def _call_isolated(step: str, function_source: str, name: str, inputs: Mapping[s
         error = cls(reply["message"])
     except Exception:
         error = type(reply["error"], (Exception,), {})(reply["message"])
-    error.mbse_traceback = reply["traceback"]  # type: ignore[attr-defined]
+    attach(error, mbse_traceback=reply["traceback"])
     raise error
 
 
@@ -220,8 +231,9 @@ def _gate(step: str, function_source: str, pins: tuple[str, ...], examples: tupl
     arguments = functions[0].args
     names = [a.arg for a in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]]
     if sorted(names) != sorted(pins):
-        raise CodeRejected(f"patched code rejected: the patched function takes ({', '.join(names)}), "
-                           f"the step's inputs are ({', '.join(pins)})")
+        raise CodeRejected(
+            f"patched code rejected: the patched function takes ({', '.join(names)}), the step's inputs are ({', '.join(pins)})"
+        )
     for number, (given, expected) in enumerate(examples, 1):
         try:
             got = _call_isolated(step, function_source, functions[0].name, given)
@@ -232,8 +244,9 @@ def _gate(step: str, function_source: str, pins: tuple[str, ...], examples: tupl
     return functions[0].name
 
 
-def _run_patched(step: str, source: str, signature: str, pins: tuple[str, ...], inputs: Mapping[str, Any],
-                 examples: tuple[Any, ...]) -> Any:
+def _run_patched(
+    step: str, source: str, signature: str, pins: tuple[str, ...], inputs: Mapping[str, Any], examples: tuple[Any, ...]
+) -> Any:
     """Patched code: through the gate once, then run in a separate process."""
     function_source = _patched_function(source, signature)
     name = _GATED.get(function_source)
@@ -265,6 +278,5 @@ def raised_error(value: Any, type_: str, step: str) -> Exception:
     elif type_ and type_ != "any":
         category, cls = "python", type(type_.rsplit(".", 1)[-1], (RaisedError,), {})
     error = cls(message)
-    error.mbse_type = category  # type: ignore[attr-defined]
-    error.mbse_step = origin  # type: ignore[attr-defined]
+    attach(error, mbse_type=category, mbse_step=origin)
     return error

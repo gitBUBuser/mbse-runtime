@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from typing import Any
 
-
 # <<code>> Get git status: its inputs are bound to state keys, its outputs are written to keys.
 
 

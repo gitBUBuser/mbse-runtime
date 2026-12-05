@@ -93,13 +93,13 @@ class WebhookServer:
     def __init__(self, rt: Runtime, host: str = "127.0.0.1") -> None:
         self._rt = rt
         self.host = host
-        self._triggers: dict[str, asyncio.Queue] = {}
+        self._triggers: dict[str, asyncio.Queue[Any]] = {}
         self._server: asyncio.AbstractServer | None = None
         self._port: int | None = None
 
     # --- routes --------------------------------------------------------------------------------------------------
 
-    def register(self, path: str, queue: asyncio.Queue) -> None:
+    def register(self, path: str, queue: asyncio.Queue[Any]) -> None:
         """A webhook trigger: a POST to `path` puts its body (JSON when it parses, else the text) on `queue`."""
         self._triggers[path] = queue
 
@@ -132,8 +132,9 @@ class WebhookServer:
         The caller stops it (`stop`)."""
         server = await asyncio.start_server(self._handle, self.host, self.configured_port() if port is None else port)
         self._server = server
-        self._port = server.sockets[0].getsockname()[1]
-        return self._port
+        bound: int = server.sockets[0].getsockname()[1]
+        self._port = bound
+        return bound
 
     async def stop(self) -> None:
         if self._server is not None:
@@ -202,7 +203,7 @@ class WebhookServer:
                 if method != "POST":
                     status = "405 Method Not Allowed"
                 else:
-                    status, payload = self._approval_route(path[len("/approvals/"):], headers, body)
+                    status, payload = self._approval_route(path[len("/approvals/") :], headers, body)
             else:
                 events = self._triggers.get(path)
                 if events is None:

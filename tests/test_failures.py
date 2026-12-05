@@ -9,10 +9,10 @@ import pytest
 from core_support import activity, control, fails, keys, record, run, writes
 
 from mbse_runtime import context, failures
+from mbse_runtime.context import runtime as current
 from mbse_runtime.errors import ApprovalTimeout, BudgetExceeded, RecursionLimitError, RequirementViolation, StepLimitError
 from mbse_runtime.graph import END, Catch, Node, Retry
 from mbse_runtime.keys import Key
-from mbse_runtime.context import runtime as current
 
 
 @pytest.fixture
@@ -112,8 +112,14 @@ def test_a_handlers_error_write_is_a_record_of_the_failed_step_and_the_flow_goes
 
 def test_a_failed_step_does_not_arrive_at_its_join_which_then_never_fires():
     seen = record("log")
-    nodes = [control("f", "fork"), Node("a", fails(ValueError("bad")), catch=(Catch(("any",), "h"),)), writes("b"),
-             control("j", "join"), writes("c"), writes("h")]
+    nodes = [
+        control("f", "fork"),
+        Node("a", fails(ValueError("bad")), catch=(Catch(("any",), "h"),)),
+        writes("b"),
+        control("j", "join"),
+        writes("c"),
+        writes("h"),
+    ]
     act = activity(nodes, ("f", "a"), ("f", "b"), ("a", "j"), ("b", "j"), ("j", "c"), entries=("f",))
     assert run(act)["log"] == ["h", "b"]  # branch order: a's branch (its handler) comes first
     assert [event["message"] for event in seen] == ["join 'j' never fired: 1 of 2 flows arrived"]

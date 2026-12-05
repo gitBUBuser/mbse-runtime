@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run in a process of its own by test_quality.py: what must hold for a whole program.
 
-    offline   the Personal Agent port, every fixture scenario (with PYTHONASYNCIODEBUG=1 asyncio reports a blocked loop)
-    live      first use of LiteLLM and of the MCP SDK: imported before the loop runs, or off its thread
+offline   the Personal Agent port, every fixture scenario (with PYTHONASYNCIODEBUG=1 asyncio reports a blocked loop)
+live      first use of LiteLLM and of the MCP SDK: imported before the loop runs, or off its thread
 """
 
 from __future__ import annotations

@@ -17,8 +17,10 @@ import gc
 import json
 import logging
 import re
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
+from mbse_runtime import failures
 from mbse_runtime.errors import LlmError
 from mbse_runtime.llm import schema as answers
 from mbse_runtime.llm.config import normalize_model
@@ -46,13 +48,23 @@ def _note_missing_key(litellm: Any, error: BaseException, model: str) -> None:
         return
     if missing:
         names = " and ".join(missing)
-        error.mbse_missing_key = f"mbse_runtime: {names} {'is' if len(missing) == 1 else 'are'} not set; the model {model} needs it"  # type: ignore[attr-defined]
+        failures.attach(
+            error,
+            mbse_missing_key=f"mbse_runtime: {names} {'is' if len(missing) == 1 else 'are'} not set; the model {model} needs it",
+        )
 
 
 def preload() -> None:
     """Imports LiteLLM now, for a program to call before its event loop runs, and takes that large, permanent heap out
     of later garbage collections (each full one would pause the loop for over 100 ms)."""
     _litellm()
+    gc.collect()
+    gc.freeze()
+
+
+async def preload_async() -> None:
+    """`preload` on a running event loop: imports LiteLLM in a worker thread, then freezes the heap."""
+    await asyncio.to_thread(_litellm)
     gc.collect()
     gc.freeze()
 
@@ -68,10 +80,7 @@ def _get(obj: Any, name: str, default: Any = None) -> Any:
 
 def tool_schemas(tools: list[ToolSpec]) -> list[dict[str, Any]]:
     """The OpenAI-shaped tool list LiteLLM takes (and translates for each provider)."""
-    return [
-        {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}
-        for t in tools
-    ]
+    return [{"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}} for t in tools]
 
 
 def _text(content: Any) -> str:
@@ -128,8 +137,15 @@ class LiteLLMClient:
             raise
 
     async def complete(
-        self, node: str, model: str, system: str, messages: list[dict[str, Any]],
-        tools: list[ToolSpec] | None = None, *, prompt: str | None = None, node_id: str = "",
+        self,
+        node: str,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[ToolSpec] | None = None,
+        *,
+        prompt: str | None = None,
+        node_id: str = "",
     ) -> Reply:
         options = {"tools": tool_schemas(tools)} if tools else {}
         response = await self._call(node, model, system, messages, node_id, **options)
@@ -154,8 +170,15 @@ class LiteLLMClient:
         return Reply(_text(_get(message, "content")), calls, _usage(response), "tool_calls" if calls else stop)
 
     async def complete_structured(
-        self, node: str, model: str, system: str, messages: list[dict[str, Any]], schema: dict[str, Any], *,
-        prompt: str | None = None, node_id: str = "",
+        self,
+        node: str,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        schema: dict[str, Any],
+        *,
+        prompt: str | None = None,
+        node_id: str = "",
     ) -> dict[str, Any]:
         title = answers.title_of(schema)
         name = re.sub(r"[^A-Za-z0-9_-]", "_", title)[:64] or "answer"

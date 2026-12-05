@@ -11,10 +11,9 @@ import sys
 from pathlib import Path
 
 import pytest
-from test_ide import TOKEN, FakeIde
-
 from ir_support import code_step, tiny_model
 from ir_support import write_package as write_package_files
+from test_ide import TOKEN, FakeIde
 
 from mbse_runtime import ide, warm
 
@@ -73,7 +72,7 @@ def test_the_warm_process_steps_a_dry_run_from_its_first_step(tmp_path):
         await fake.until(lambda: fake.hello is not None)
         await fake.request("load", {"package": "warm_step", "path": str(tmp_path), "mode": "dry", "stepping": True})
         for node in ("s1", "s2"):
-            await fake.until(lambda: any(e["node"] == node for e in fake.of("paused")))
+            await fake.until(lambda node=node: any(e["node"] == node for e in fake.of("paused")))
             assert (await fake.request("step"))["result"]["node"] == node
         await fake.until(finished(fake))
         await fake.request("stop")
@@ -128,8 +127,13 @@ def test_a_load_may_carry_a_fire_made_before_the_program_ran(tmp_path):
 
 @pytest.mark.parametrize("args", [["--ide"], ["--ide", "127.0.0.1:9", "--more"]])
 def test_the_command_line_of_the_warm_process(args):
-    run = subprocess.run([sys.executable, "-m", "mbse_runtime", *args], capture_output=True, text=True, timeout=60,
-                         env={**os.environ, "PYTHONPATH": str(SRC)})
+    run = subprocess.run(
+        [sys.executable, "-m", "mbse_runtime", *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "PYTHONPATH": str(SRC)},
+    )
     assert run.returncode == 2 and "--ide HOST:PORT" in run.stderr
 
 
@@ -139,9 +143,15 @@ def test_a_warm_process_runs_one_program_and_exits_with_its_code(tmp_path):
     async def go() -> tuple[int, list[dict]]:
         fake = await FakeIde().start()
         process = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "mbse_runtime", "--ide", fake.address,
+            sys.executable,
+            "-m",
+            "mbse_runtime",
+            "--ide",
+            fake.address,
             env={**os.environ, "PYTHONPATH": str(SRC), "MBSE_IDE_TOKEN": TOKEN},
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
         await fake.until(lambda: fake.hello is not None)
         await fake.request("load", {"package": "warm_once", "path": str(tmp_path), "mode": "live"})
         code = await asyncio.wait_for(process.wait(), 30)
@@ -150,4 +160,4 @@ def test_a_warm_process_runs_one_program_and_exits_with_its_code(tmp_path):
 
     code, events = asyncio.run(go())
     assert code == 0
-    assert [e for e in events if e["type"] == "finished"][0]["states"] == {"Main": {"score": 4}}
+    assert next(e for e in events if e["type"] == "finished")["states"] == {"Main": {"score": 4}}

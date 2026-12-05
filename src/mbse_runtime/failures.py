@@ -11,6 +11,7 @@ every retry and clause untouched.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -51,21 +52,21 @@ def catches(error: BaseException, kind: str, types: tuple[str, ...] | list[str])
     found = category(error, kind)
     mro = type(error).__mro__
     classes = {cls.__name__ for cls in mro} | {f"{cls.__module__}.{cls.__qualname__}" for cls in mro}
-    return any(
-        t in ("any", found) or (t not in CATEGORIES and (t in classes or t.rsplit(".", 1)[-1] in classes))
-        for t in types
-    )
+    return any(t in ("any", found) or (t not in CATEGORIES and (t in classes or t.rsplit(".", 1)[-1] in classes)) for t in types)
+
+
+def attach(error: BaseException, **attrs: Any) -> None:
+    """Attaches runtime metadata attributes (`mbse_type`, `mbse_step`, ...) to an exception."""
+    for name, value in attrs.items():
+        setattr(error, name, value)
 
 
 def tag(error: BaseException, kind: str, step: str) -> None:
     """Marks a failure with its category and step. The first tag wins, so the step that raised it stays named on the
     way out of every call around it (an untaggable one stays as it is)."""
     if getattr(error, "mbse_type", None) is None:
-        try:
-            error.mbse_type = category(error, kind)  # type: ignore[attr-defined]
-            error.mbse_step = step  # type: ignore[attr-defined]
-        except AttributeError:
-            pass
+        with contextlib.suppress(AttributeError):
+            attach(error, mbse_type=category(error, kind), mbse_step=step)
 
 
 def error_info(error: BaseException, kind: str, step: str, attempts: int = 1) -> dict[str, Any]:
@@ -77,8 +78,9 @@ def error_info(error: BaseException, kind: str, step: str, attempts: int = 1) ->
         "step": getattr(error, "mbse_step", step),
         "attempts": max(attempts, 1),
     }
-    if getattr(error, "mbse_code", None) is not None:
-        info["code"] = error.mbse_code  # type: ignore[attr-defined]
+    code = getattr(error, "mbse_code", None)
+    if code is not None:
+        info["code"] = code
         info["inputs"] = getattr(error, "mbse_inputs", {})
         info["traceback"] = getattr(error, "mbse_traceback", "")
     return info

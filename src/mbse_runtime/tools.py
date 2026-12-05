@@ -35,8 +35,9 @@ import re
 import sys
 import types
 import typing
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, Union
+from typing import Any, Literal, Union
 
 from mbse_runtime import context
 from mbse_runtime.toolspec import ToolSpec, check_arguments
@@ -124,8 +125,11 @@ def _described(schema: dict[str, Any], cls: Any) -> dict[str, Any]:
 
 def _is_model(annotation: Any) -> bool:
     """A class with `model_json_schema()` and `model_validate()`: a pydantic model, recognised without importing pydantic."""
-    return inspect.isclass(annotation) and callable(getattr(annotation, "model_json_schema", None)) \
+    return (
+        inspect.isclass(annotation)
+        and callable(getattr(annotation, "model_json_schema", None))
         and callable(getattr(annotation, "model_validate", None))
+    )
 
 
 def _model_schema(annotation: Any) -> dict[str, Any]:
@@ -174,8 +178,10 @@ def schema_of(annotation: Any, seen: tuple[Any, ...] = ()) -> dict[str, Any]:
     if typing.is_typeddict(annotation):
         hints = _typed_dict_hints(annotation)
         required = getattr(annotation, "__required_keys__", frozenset())
-        schema: dict[str, Any] = {"properties": {name: schema_of(hint, (*seen, annotation)) for name, hint in hints.items()},
-                                  "type": "object"}
+        schema: dict[str, Any] = {
+            "properties": {name: schema_of(hint, (*seen, annotation)) for name, hint in hints.items()},
+            "type": "object",
+        }
         if any(name in required for name in hints):
             schema["required"] = [name for name in hints if name in required]
         return _described(schema, annotation)
@@ -199,7 +205,7 @@ def schema_of(annotation: Any, seen: tuple[Any, ...] = ()) -> dict[str, Any]:
     if container is tuple:
         if args == ((),):  # `tuple[()]` before Python 3.11
             args = ()
-        if _fixed_tuple(args) or (origin is tuple and not args and annotation is not typing.Tuple):  # `tuple[int, str]`, `tuple[()]`
+        if _fixed_tuple(args) or (origin is tuple and not args and annotation is not tuple):  # `tuple[int, str]`, `tuple[()]`
             places = {"prefixItems": [schema_of(a, seen) for a in args]} if args else {}
             return {"maxItems": len(args), "minItems": len(args), **places, "type": "array"}
         return {"items": schema_of(args[0] if args else Any, seen), "type": "array"}
@@ -225,9 +231,10 @@ def _jsonable(value: Any) -> tuple[bool, Any]:
     if isinstance(value, dict) and all(isinstance(key, str) for key in value):
         entries = {key: _jsonable(item) for key, item in value.items()}
         return all(ok for ok, _ in entries.values()), {key: item for key, (_, item) in entries.items()}
-    if _is_model(type(value)) and callable(getattr(value, "model_dump", None)):
+    model_dump = getattr(value, "model_dump", None)
+    if _is_model(type(value)) and callable(model_dump):
         try:
-            return _jsonable(value.model_dump(mode="json"))
+            return _jsonable(model_dump(mode="json"))
         except Exception:
             return False, None
     return False, None
@@ -259,7 +266,7 @@ def _as_declared(annotation: Any, value: Any) -> Any:
     if isinstance(value, list):
         if container is tuple:
             if _fixed_tuple(args) and args != ((),):
-                return tuple(_as_declared(arg, item) for arg, item in zip(args, value))
+                return tuple(_as_declared(arg, item) for arg, item in zip(args, value, strict=False))
             return tuple(_as_declared(args[0], item) for item in value) if args else tuple(value)
         if container in _SETS:
             items = [_as_declared(args[0], item) for item in value] if args else value
@@ -313,7 +320,7 @@ def _hints(func: Callable[..., Any]) -> dict[str, Any]:
             annotation = parameter.annotation
             if isinstance(annotation, str):
                 try:
-                    annotation = eval(annotation, getattr(func, "__globals__", {}))  # noqa: S307  (the tool's own annotation)
+                    annotation = eval(annotation, getattr(func, "__globals__", {}))  # the tool's own annotation
                 except Exception:
                     annotation = Any
             if annotation is not inspect.Parameter.empty:
@@ -321,8 +328,9 @@ def _hints(func: Callable[..., Any]) -> dict[str, Any]:
         return hints
 
 
-def parameters_of(func: Callable[..., Any], descriptions: dict[str, str] | None = None,
-                  hints: dict[str, Any] | None = None) -> dict[str, Any]:
+def parameters_of(
+    func: Callable[..., Any], descriptions: dict[str, str] | None = None, hints: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """The JSON Schema object of a function's parameters (`*args` / `**kwargs` are left out), with `descriptions`."""
     hints = _hints(func) if hints is None else hints
     properties: dict[str, Any] = {}
@@ -338,8 +346,8 @@ def parameters_of(func: Callable[..., Any], descriptions: dict[str, str] | None 
             ok, default = _jsonable(parameter.default)
             if ok:  # a default JSON cannot carry stays the function's own
                 prop = {**prop, "default": default} if _named(annotation) else dict(sorted({**prop, "default": default}.items()))
-        if (descriptions or {}).get(parameter_name):
-            prop = {**prop, "description": descriptions[parameter_name]}  # type: ignore[index]
+        if descriptions and (desc := descriptions.get(parameter_name)):
+            prop = {**prop, "description": desc}
         properties[parameter_name] = prop
     return {"properties": properties, **({"required": required} if required else {}), "type": "object"}
 

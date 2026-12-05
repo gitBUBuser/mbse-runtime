@@ -23,7 +23,6 @@ from mbse_runtime.graph import Node
 from mbse_runtime.keys import Key, table
 from mbse_runtime.store import MemoryStore
 
-
 pytestmark = pytest.mark.unchecked_events  # the sink tests emit made-up events
 
 

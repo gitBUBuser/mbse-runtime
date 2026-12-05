@@ -13,8 +13,18 @@ from mbse_runtime.graph import Catch, Node
 
 def test_the_layers_are_in_their_documented_order():
     assert [layer.__name__ for layer in pipeline.LAYERS] == [
-        "step_limit", "debug_gate", "state_event", "hooks", "finished_events", "catch", "route", "commit", "retry", "work",
-        "requirements"]
+        "step_limit",
+        "debug_gate",
+        "state_event",
+        "hooks",
+        "finished_events",
+        "catch",
+        "route",
+        "commit",
+        "retry",
+        "work",
+        "requirements",
+    ]
 
 
 def test_a_new_layer_applies_to_every_step_including_failed_and_caught_ones(monkeypatch):

@@ -22,8 +22,8 @@ import pytest
 
 from mbse_runtime import approvals, context, scheduler
 from mbse_runtime.clock import POLL
-from mbse_runtime.errors import StepLimitError
 from mbse_runtime.context import runtime as current
+from mbse_runtime.errors import StepLimitError
 
 FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "personal_agent_dry_run.json"
 SCENARIOS = {scenario["name"]: scenario for scenario in json.loads(FIXTURE.read_text(encoding="utf-8"))["scenarios"]}
@@ -129,7 +129,7 @@ def test_sub_agents_wait_at_exec_approval_together_and_are_answered_in_any_order
         assert [request.key for request in requests] == [
             (f"Agent Loop#1/sessions_spawn[{item}]/sub_agent_session", port.EXEC_APPROVAL, 1) for item in range(3)
         ]
-        for left, item in zip((2, 1, 0), order):
+        for left, item in zip((2, 1, 0), order, strict=True):
             assert approvals.answer(requests[item].id, "allow-once", channel="ide") == "answered"
             if left:
                 await waiting(left)

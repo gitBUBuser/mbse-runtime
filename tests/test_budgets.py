@@ -10,9 +10,8 @@ from llm_support import clean, in_run, with_hooks, with_settings
 
 from mbse_runtime import context, llm
 from mbse_runtime.clock import POLL
-from mbse_runtime.errors import BudgetExceeded, RunBudgetExceeded
 from mbse_runtime.context import runtime as current
-
+from mbse_runtime.errors import BudgetExceeded, RunBudgetExceeded
 
 OUT = {"type": "object", "title": "Out", "properties": {"reply": {"type": "string", "default": ""}}}  # a JSON Schema
 
@@ -48,8 +47,16 @@ def test_every_offline_call_counts_and_emits_usage(_clean):
     assert [e["calls"] for e in _clean if e["type"] == "llm_usage"] == [1, 2, 3]
     first = {name: value for name, value in _clean[0].items() if name not in ("seq", "model", "context")}
     assert first == {
-        "type": "llm_usage", "run_path": "", "node": "A", "step": "A", "calls": 1, "input_tokens": 0, "output_tokens": 0,
-        "cached_tokens": 0, "cost": 0.0, "call": {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cost": 0.0},
+        "type": "llm_usage",
+        "run_path": "",
+        "node": "A",
+        "step": "A",
+        "calls": 1,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cached_tokens": 0,
+        "cost": 0.0,
+        "call": {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cost": 0.0},
     }
     assert _clean[0]["context"][0] == {"role": "system", "text": "p"}
 
@@ -61,7 +68,8 @@ def test_the_process_budget_stops_before_the_call_that_would_exceed_it(monkeypat
     with pytest.raises(BudgetExceeded, match=r"MBSE_MAX_LLM_CALLS=2 reached before Third"):
         run(llm.call_llm("Third", "p", {}))
     assert {"type": "error", "run_path": "", "message": "LLM call budget of 2 reached before Third"} in [
-        {name: value for name, value in event.items() if name != "seq"} for event in _clean]
+        {name: value for name, value in event.items() if name != "seq"} for event in _clean
+    ]
     assert current().llm.budget.totals()["calls"] == 2
 
 
@@ -171,7 +179,9 @@ def test_before_llm_may_change_the_call_and_after_llm_sees_the_reply(monkeypatch
     current().llm.configure(default_model="claude-a")
     assert run(llm.call_llm("Agent", "the secret", {})) == "answer"
     assert seen == [
-        ("before", "Agent", "claude-a", "the secret"), ("client", "swapped/model", "the ***"), ("after", "swapped/model", "answer"),
+        ("before", "Agent", "claude-a", "the secret"),
+        ("client", "swapped/model", "the ***"),
+        ("after", "swapped/model", "answer"),
     ]
 
 

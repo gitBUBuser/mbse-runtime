@@ -5,10 +5,12 @@ instructions as `system`, one user message of the request, the data store as JSO
 
 from __future__ import annotations
 
+import contextlib
 import json
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
-from mbse_runtime import context
+from mbse_runtime import context, failures
 from mbse_runtime.llm import engine
 from mbse_runtime.llm.gate import tool_gate
 from mbse_runtime.llm.protocol import DRAFT_MARKER, ToolRequest
@@ -38,25 +40,46 @@ def _prompt(system_prompt: str, request: str, after: str) -> str:
 
 
 async def call_llm(
-    node_name: str, system_prompt: str, state: Any, request: str = "", after: str = "", *,
-    node_id: str | None = None, parts: Sequence[Mapping[str, str]] | None = None,
+    node_name: str,
+    system_prompt: str,
+    state: Any,
+    request: str = "",
+    after: str = "",
+    *,
+    node_id: str | None = None,
+    parts: Sequence[Mapping[str, str]] | None = None,
 ) -> str:
     messages = [{"role": "user", "content": user_message(state, request, after)}]
-    reply = await engine.invoke(context.runtime(), node_name, system_prompt, messages, prompt=_prompt(system_prompt, request, after),
-                                node_id=node_id, parts=parts)
+    reply = await engine.invoke(
+        context.runtime(), node_name, system_prompt, messages, prompt=_prompt(system_prompt, request, after), node_id=node_id, parts=parts
+    )
     return reply.text
 
 
 async def call_llm_structured(
-    node_name: str, system_prompt: str, state: Any, schema: Mapping[str, Any], request: str = "", after: str = "", draft: str = "", *,
-    node_id: str | None = None, parts: Sequence[Mapping[str, str]] | None = None,
+    node_name: str,
+    system_prompt: str,
+    state: Any,
+    schema: Mapping[str, Any],
+    request: str = "",
+    after: str = "",
+    draft: str = "",
+    *,
+    node_id: str | None = None,
+    parts: Sequence[Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Runs one agent turn that fills the fields of `schema` (a JSON Schema object, one property per output pin)
     and returns them as a dict."""
     messages = [{"role": "user", "content": user_message(state, request, after, draft)}]
     return await engine.invoke(
-        context.runtime(), node_name, system_prompt, messages, schema=schema, prompt=_prompt(system_prompt, request, after),
-        node_id=node_id, parts=_with_draft(parts, draft),
+        context.runtime(),
+        node_name,
+        system_prompt,
+        messages,
+        schema=schema,
+        prompt=_prompt(system_prompt, request, after),
+        node_id=node_id,
+        parts=_with_draft(parts, draft),
     )
 
 
@@ -67,8 +90,15 @@ def _with_draft(parts: Sequence[Mapping[str, str]] | None, draft: str) -> Sequen
 
 
 async def call_llm_with_tools(
-    node_name: str, system_prompt: str, state: Any, tools: list[ToolSpec], request: str = "", after: str = "", *,
-    node_id: str | None = None, parts: Sequence[Mapping[str, str]] | None = None,
+    node_name: str,
+    system_prompt: str,
+    state: Any,
+    tools: list[ToolSpec],
+    request: str = "",
+    after: str = "",
+    *,
+    node_id: str | None = None,
+    parts: Sequence[Mapping[str, str]] | None = None,
 ) -> str:
     """Runs one agent turn with tools, executing tool calls until it answers (at most `max_tool_rounds` model calls).
     When the rounds run out it returns the last reply's text, which is often empty: the model still wanted a tool."""
@@ -109,9 +139,7 @@ async def _call_tool(rt: Runtime, node_name: str, by_name: dict[str, ToolSpec], 
     except Exception as error:  # report tool failures back to the model
         if (tool_id or name) in rt.llm.tables.failing_tools:  # ... or fail the agent's step, so its exception flow can catch it
             if getattr(error, "mbse_type", None) is None:
-                try:
-                    error.mbse_type, error.mbse_step = "tool", node_name  # type: ignore[attr-defined]
-                except AttributeError:
-                    pass
+                with contextlib.suppress(AttributeError):
+                    failures.attach(error, mbse_type="tool", mbse_step=node_name)
             raise
         return f"Tool {name!r} failed: {error}"

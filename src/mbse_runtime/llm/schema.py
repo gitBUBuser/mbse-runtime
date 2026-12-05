@@ -12,7 +12,8 @@ answer) look like, as the IR carries it - `{"type": "object", "title": ..., "pro
 from __future__ import annotations
 
 import copy
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 _EMPTY = {"string": "", "integer": 0, "number": 0.0, "boolean": False, "array": [], "null": None}
 
@@ -63,8 +64,9 @@ def _filled(value: Any, node: Any, root: Mapping[str, Any]) -> Any:
     if not isinstance(node, Mapping):
         return value
     if isinstance(value, dict) and node.get("properties"):
-        return {name: _filled(value[name], sub, root) if name in value else default_of(sub, root)
-                for name, sub in node["properties"].items()}
+        return {
+            name: _filled(value[name], sub, root) if name in value else default_of(sub, root) for name, sub in node["properties"].items()
+        }
     if isinstance(value, list) and node.get("items") is not None:
         return [_filled(item, node["items"], root) for item in value]
     return value

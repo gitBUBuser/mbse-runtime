@@ -42,14 +42,15 @@ import inspect
 import logging
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 from mbse_runtime import context, failures, pipeline
 from mbse_runtime import keys as keys_mod
 from mbse_runtime.context import RUN, NodeInfo, RunInfo
-from mbse_runtime.errors import ParallelWriteError
+from mbse_runtime.errors import ParallelWriteError, ReadOnlyKeyError
 from mbse_runtime.graph import END, Activity, Catch, Control, Node
 from mbse_runtime.keys import Key
 
@@ -90,8 +91,13 @@ async def run_activity(
             return await execute(rt, activity, state, run=run, entry=entry, top=True)
         finally:
             await run.resources.aclose()
-    run = RunInfo(path=f"{parent.path}/{activity.name}", activity=activity.name, depth=parent.depth + 1, resources=parent.resources,
-                  calls=parent.calls)
+    run = RunInfo(
+        path=f"{parent.path}/{activity.name}",
+        activity=activity.name,
+        depth=parent.depth + 1,
+        resources=parent.resources,
+        calls=parent.calls,
+    )
     return await execute(rt, activity, state, run=run, entry=entry)
 
 
@@ -133,7 +139,7 @@ def input_state(keys: Mapping[str, Key], state: Mapping[str, Any]) -> dict[str, 
 
 
 def is_async(fn: Callable[..., Any]) -> bool:
-    return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None))
+    return inspect.iscoroutinefunction(fn) or (callable(fn) and inspect.iscoroutinefunction(fn.__call__))
 
 
 async def call_fn(fn: Callable[..., Any], *args: Any) -> Any:
@@ -185,14 +191,6 @@ async def gather_or_cancel(coros: Iterable[Awaitable[Any]]) -> list[Any]:
             task.cancel()
         if unfinished:
             await asyncio.gather(*unfinished, return_exceptions=True)
-
-
-def _targets(value: Any) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [value]
-    return list(value)
 
 
 # --- one run ------------------------------------------------------------------------------------------------------
@@ -428,7 +426,15 @@ class _Run:
     # records ----------------------------------------------------------------------------------------------------
 
     def _write(self, token: _Token, label: str, update: Mapping[str, Any]) -> None:
-        """Applies a step's update to its token's state as records."""
+        """Applies a step's update to its token's state as records. The one place a step's writes (its result, a caught
+        error's key) reach the state, so the one place that refuses a write to a read-only key (an `in` parameter)."""
+        for name in update:
+            key = self.keys.get(name)
+            if key is not None and key.read_only:
+                raise ReadOnlyKeyError(
+                    f"step {label!r} wrote {name!r}, an in parameter of the activity: in parameters are read-only. "
+                    "Assign it to a new local and write that."
+                )
         for name, value in update.items():
             self.records.append((len(self.records), token.lineage, name, value, label))
             token.state[name] = keys_mod.apply_write(self.keys.get(name), token.state.get(name), value)
@@ -458,7 +464,7 @@ class _Run:
         position = {record: index for index, record in enumerate(ordered)}
         first: tuple[int, int] | None = None
         for found in by_key.values():
-            pair = next(((a, b) for index, a in enumerate(found) for b in found[index + 1:] if self._parallel(a, b)), None)
+            pair = next(((a, b) for index, a in enumerate(found) for b in found[index + 1 :] if self._parallel(a, b)), None)
             if pair is not None and (first is None or (position[pair[0]], position[pair[1]]) < (position[first[0]], position[first[1]])):
                 first = pair
         if first is not None:
@@ -513,8 +519,14 @@ class _Run:
     def _finished(self, node: Node, keys: list[str], error: BaseException | None, started: float, after: Sequence[str] = ()) -> None:
         """`node_finished`; `next`: where the token goes on to (the IDE lights the edges taken), "__end__" for its end."""
         goes = [self._id(target) for target in dict.fromkeys(after)] or ([END] if error is None else [])
-        self._emit("node_finished", node=node.id or node.name, keys=keys, error=str(error) if error is not None else None,
-                   duration=time.perf_counter() - started, next=goes)
+        self._emit(
+            "node_finished",
+            node=node.id or node.name,
+            keys=keys,
+            error=str(error) if error is not None else None,
+            duration=time.perf_counter() - started,
+            next=goes,
+        )
 
     async def _route(self, node: Node, token: _Token) -> list[str]:
         """Where the step's token goes on: its edge, or its route's choice on the token's new state."""
@@ -524,8 +536,9 @@ class _Run:
             return list(activity.out.get(node.name, ()))
         chosen = await call_route(route, copy.deepcopy(token.state))
         if chosen[0] != END and chosen[0] not in activity.out.get(node.name, ()):
-            raise ValueError(f"the route after {node.label!r} chose {chosen[0]!r}, "
-                             f"which is not one of its ways out in «activity» {activity.name}")
+            raise ValueError(
+                f"the route after {node.label!r} chose {chosen[0]!r}, which is not one of its ways out in «activity» {activity.name}"
+            )
         return chosen
 
 

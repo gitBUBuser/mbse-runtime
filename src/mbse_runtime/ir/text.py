@@ -11,7 +11,8 @@ replaced again. `{{Block.prop}}` reads a SysML block's property (`block_referenc
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
+from typing import Any
 
 PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")  # WorkflowTopology.PlaceholderRegex
 BLOCK_TOKEN = re.compile(r"\{\{\s*([^{}.]+?)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")  # PromptTokens.BlockTokenRegex

@@ -12,12 +12,14 @@ and `cli.main` exits 1 with the traceback. Only a per-run budget stop lets the o
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import dataclasses
 import json
 import logging
 import sys
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 from mbse_runtime import context, scheduler
 from mbse_runtime import keys as keys_mod
@@ -72,8 +74,13 @@ class ActivityRunner:
         """Saves the state in the runtime's store (`Runtime.store`): what survives from one run to the next."""
         self.rt.store.save_activity(self.name, self.state)
 
-    async def run(self, updates: Mapping[str, Any] | None = None, entry: Sequence[str] | None = None, trigger: str = "",
-                  delivery: Delivery | None = None) -> bool:
+    async def run(
+        self,
+        updates: Mapping[str, Any] | None = None,
+        entry: Sequence[str] | None = None,
+        trigger: str = "",
+        delivery: Delivery | None = None,
+    ) -> bool:
         """Starts one run (at the trigger's start nodes). Returns False once MBSE_MAX_RUNS runs are done. `delivery`: the
         signal that started it (its sender goes into `run_started`)."""
         rt = self.rt
@@ -82,8 +89,9 @@ class ActivityRunner:
         finally:
             rt.debug.settle(delivery)  # a run that never reached a gate: nothing waits for it any more
 
-    async def _one_run(self, updates: Mapping[str, Any] | None, entry: Sequence[str] | None, trigger: str,
-                       delivery: Delivery | None) -> bool:
+    async def _one_run(
+        self, updates: Mapping[str, Any] | None, entry: Sequence[str] | None, trigger: str, delivery: Delivery | None
+    ) -> bool:
         rt = self.rt
         async with self.lock:
             limit = rt.config.max_runs
@@ -109,10 +117,13 @@ class ActivityRunner:
             await rt.hooks.call("on_run_start", info)
             sender: dict[str, Any] = {}
             if delivery is not None:  # who sent it: the IDE follows a stepped-into Send Signal into this run
-                sender = {"signal": delivery.signal,
-                          "sent_by": {"run_path": delivery.origin[0], "node": delivery.origin[1]} if delivery.origin else None}
-            rt.events.emit("run_started", run_path=path, activity=self.name, run=self.runs, trigger=trigger, calls=[],
-                           state=dict(self.state), **sender)
+                sender = {
+                    "signal": delivery.signal,
+                    "sent_by": {"run_path": delivery.origin[0], "node": delivery.origin[1]} if delivery.origin else None,
+                }
+            rt.events.emit(
+                "run_started", run_path=path, activity=self.name, run=self.runs, trigger=trigger, calls=[], state=dict(self.state), **sender
+            )
             rt.debug.began(path, delivery)
             try:
                 run = self._run or scheduler.run_activity
@@ -127,28 +138,30 @@ class ActivityRunner:
                 except RunBudgetExceeded as error:
                     print(f"[{self.name}] run {self.runs} stopped: {error}", file=sys.stderr)
                     rt.stopped_runs.append(f"{path}: {error}")
-                    rt.events.emit("run_finished", run_path=path, activity=self.name, run=self.runs, state=dict(self.state),
-                                   error=str(error))
+                    rt.events.emit(
+                        "run_finished", run_path=path, activity=self.name, run=self.runs, state=dict(self.state), error=str(error)
+                    )
                     await rt.hooks.call("on_run_end", info, dict(self.state), error)
                     if limit and self.runs >= limit:
                         self.done.set()
                         return False
                     return True
                 except asyncio.CancelledError as stop:  # the program was stopped: the run's writes are lost, as after a failure
-                    rt.events.emit("run_finished", run_path=path, activity=self.name, run=self.runs, state=dict(self.state),
-                                   error="stopped")
+                    rt.events.emit(
+                        "run_finished", run_path=path, activity=self.name, run=self.runs, state=dict(self.state), error="stopped"
+                    )
                     await rt.hooks.call("on_run_end", info, dict(self.state), stop)
                     raise
                 except BaseException as error:  # anything else ends the program (module docstring)
-                    rt.events.emit("run_finished", run_path=path, activity=self.name, run=self.runs, state=dict(self.state),
-                                   error=str(error))
+                    rt.events.emit(
+                        "run_finished", run_path=path, activity=self.name, run=self.runs, state=dict(self.state), error=str(error)
+                    )
                     await rt.hooks.call("on_run_end", info, dict(self.state), error)
                     raise
                 self.state = dict(result)
                 self._keep()
                 dropped = {"cancelled": top.cancelled} if top.cancelled else {}
-                rt.events.emit("run_finished", run_path=path, activity=self.name, run=self.runs, state=dict(result),
-                               error=None, **dropped)
+                rt.events.emit("run_finished", run_path=path, activity=self.name, run=self.runs, state=dict(result), error=None, **dropped)
                 await rt.hooks.call("on_run_end", info, dict(self.state), None)
                 if limit and self.runs >= limit:
                     self.done.set()
@@ -185,7 +198,7 @@ async def after(runner: ActivityRunner, seconds: float, payload_key: str | None,
 
 
 async def on_event(
-    runner: ActivityRunner, queue: asyncio.Queue, payload_key: str | None, entry: Sequence[str] | None, skip: bool, trigger: str = ""
+    runner: ActivityRunner, queue: asyncio.Queue[Any], payload_key: str | None, entry: Sequence[str] | None, skip: bool, trigger: str = ""
 ) -> None:
     """Event trigger: a run per event, in order; with skip, events that arrive during a run are dropped."""
     while True:
@@ -216,13 +229,11 @@ async def supervise(runner: ActivityRunner, jobs: Sequence[Any]) -> None:
         if not everything.done():
             ended_here = True
             everything.cancel()  # e.g. listeners that would wait forever
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await everything
-            except asyncio.CancelledError:
-                pass
-    if not ended_here and everything.exception() is not None:
+    if not ended_here and (exc := everything.exception()) is not None:
         # A run failed. gather() does not cancel the other jobs: the program's end does.
-        raise everything.exception()  # type: ignore[misc]
+        raise exc
 
 
 # --- signals ----------------------------------------------------------------------------------------------------
@@ -247,12 +258,12 @@ class SignalBus:
 
     def __init__(self, rt: Runtime) -> None:
         self._rt = rt
-        self._listeners: dict[str, list[asyncio.Queue]] = {}
+        self._listeners: dict[str, list[asyncio.Queue[Any]]] = {}
         self._triggers: set[int] = set()  # the queues of triggers (`listen(trigger=True)`): they get `Delivery` items
 
-    def listen(self, signal: str, trigger: bool = False) -> asyncio.Queue:
+    def listen(self, signal: str, trigger: bool = False) -> asyncio.Queue[Any]:
         """Subscribes a trigger or wait to a signal; every send lands in the queue (a trigger's as a `Delivery`)."""
-        queue: asyncio.Queue = asyncio.Queue()
+        queue: asyncio.Queue[Any] = asyncio.Queue()
         self._listeners.setdefault(signal, []).append(queue)
         if trigger:
             self._triggers.add(id(queue))
@@ -262,7 +273,7 @@ class SignalBus:
         """How many triggers and waits listen for the signal right now."""
         return len(self._listeners.get(signal, []))
 
-    def unlisten(self, signal: str, queue: asyncio.Queue) -> None:
+    def unlisten(self, signal: str, queue: asyncio.Queue[Any]) -> None:
         listeners = self._listeners.get(signal, [])
         if queue in listeners:
             listeners.remove(queue)

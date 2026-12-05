@@ -68,8 +68,9 @@ def _remember(rt: Runtime, node: context.NodeInfo | None, memory: str, text: str
     node.extra[memory] = added
 
 
-async def tool_gate(rt: Runtime, node_name: str, tool: str, args: dict[str, Any], server: str | None = None, *,
-                    tool_id: str | None = None) -> bool:
+async def tool_gate(
+    rt: Runtime, node_name: str, tool: str, args: dict[str, Any], server: str | None = None, *, tool_id: str | None = None
+) -> bool:
     """Whether a call may run: free, known (allowlist, remembered), or a person's answer. `node_name`: the agent's title
     (the question); `tool`: the name the model called (the call text); `tool_id`: its capability id (the rule)."""
     tables = rt.llm.tables
@@ -85,8 +86,13 @@ async def tool_gate(rt: Runtime, node_name: str, tool: str, args: dict[str, Any]
             return True
     question = f"{node_name} wants to call {text}. Allow once, allow always or deny?"
     answer = await rt.approvals.ask(
-        node=node.id if node is not None else node_name, name=node_name, question=question,
-        options=OPTIONS, strict=False, default="deny", echo_answer=True,
+        node=node.id if node is not None else node_name,
+        name=node_name,
+        question=question,
+        options=OPTIONS,
+        strict=False,
+        default="deny",
+        echo_answer=True,
     )
     decided = verdict(answer)
     if decided == "always":

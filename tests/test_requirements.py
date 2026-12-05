@@ -7,8 +7,8 @@ import pytest
 from core_support import wire, without_order
 
 from mbse_runtime import requirements
-from mbse_runtime.errors import RequirementViolation
 from mbse_runtime.context import runtime as current
+from mbse_runtime.errors import RequirementViolation
 
 
 @pytest.fixture(autouse=True)

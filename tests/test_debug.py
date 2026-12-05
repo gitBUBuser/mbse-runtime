@@ -35,7 +35,7 @@ async def step_until_done(task: asyncio.Task, seen: list[dict[str, Any]], comman
     """Steps whenever a new step is held, until the run ends."""
     for _ in range(limit):
         count = len(paused(seen))
-        await until(lambda: task.done() or len(paused(seen)) > count)
+        await until(lambda count=count: task.done() or len(paused(seen)) > count)
         if task.done():
             return
         ide.command(current(), command, {})
@@ -70,8 +70,15 @@ def test_stepping_holds_every_step_and_announces_it_once_the_last_one_ended():
 def test_parallel_steps_are_released_one_at_a_time_in_the_forks_branch_order():
     seen = record("paused", "node_finished")
     current().debug.stepping = True
-    act = activity([writes("a"), control("f", "fork"), writes("b"), writes("c"), control("j", "join"), writes("d")],
-                   ("a", "f"), ("f", "b"), ("f", "c"), ("b", "j"), ("c", "j"), ("j", "d"))
+    act = activity(
+        [writes("a"), control("f", "fork"), writes("b"), writes("c"), control("j", "join"), writes("d")],
+        ("a", "f"),
+        ("f", "b"),
+        ("f", "c"),
+        ("b", "j"),
+        ("c", "j"),
+        ("j", "d"),
+    )
 
     async def go() -> None:
         task = asyncio.create_task(scheduler.run_activity(current(), act, {}))
@@ -91,8 +98,7 @@ def _called() -> tuple[Activity, Activity]:
         update, _ = await compose.call(inner, state)
         return update
 
-    outer = activity([writes("before"), Node("sub", calls), writes("after")], ("before", "sub"), ("sub", "after"),
-                     entries=("before",))
+    outer = activity([writes("before"), Node("sub", calls), writes("after")], ("before", "sub"), ("sub", "after"), entries=("before",))
     return inner, outer
 
 
@@ -105,7 +111,7 @@ def test_step_runs_a_call_in_one_go_and_step_into_holds_its_first_step():
         task = asyncio.create_task(scheduler.run_activity(current(), outer, {}))
         for _ in range(12):
             count = len(paused(over))
-            await until(lambda: task.done() or len(paused(over)) > count)
+            await until(lambda count=count: task.done() or len(paused(over)) > count)
             if task.done():
                 break
             ide.command(current(), command_at_call if paused(over)[-1][1] == "sub" else "step", {})
@@ -116,8 +122,13 @@ def test_step_runs_a_call_in_one_go_and_step_into_holds_its_first_step():
 
     over.clear()
     assert asyncio.run(go("step_into"))["log"] == ["before", "i1", "i2", "after"]
-    assert paused(over) == [("Main#1", "before", "step"), ("Main#1", "sub", "step"), ("Main#1/sub", "i1", "step"),
-                            ("Main#1/sub", "i2", "step"), ("Main#1", "after", "step")]
+    assert paused(over) == [
+        ("Main#1", "before", "step"),
+        ("Main#1", "sub", "step"),
+        ("Main#1/sub", "i1", "step"),
+        ("Main#1/sub", "i2", "step"),
+        ("Main#1", "after", "step"),
+    ]
 
 
 def test_a_breakpoint_inside_a_call_stepped_over_holds_it_there():
@@ -132,8 +143,12 @@ def test_a_breakpoint_inside_a_call_stepped_over_holds_it_there():
         return await task
 
     assert asyncio.run(go())["log"] == ["before", "i1", "i2", "after"]
-    assert paused(seen) == [("Main#1", "before", "step"), ("Main#1", "sub", "step"), ("Main#1/sub", "i2", "breakpoint"),
-                            ("Main#1", "after", "step")]
+    assert paused(seen) == [
+        ("Main#1", "before", "step"),
+        ("Main#1", "sub", "step"),
+        ("Main#1/sub", "i2", "breakpoint"),
+        ("Main#1", "after", "step"),
+    ]
 
 
 def test_a_breakpoint_holds_a_playing_run_and_resume_lets_it_go_on():
@@ -180,11 +195,17 @@ def test_a_released_step_that_waits_lets_the_next_held_step_be_announced():
 
 def test_without_a_breakpoint_or_stepping_no_gate_is_awaited_and_events_keep_their_order():
     seen = record("node_started", "node_finished")
-    act = activity([writes("a"), control("f", "fork"), writes("b"), writes("c")], ("a", "f"), ("f", "b"), ("f", "c"),
-                   entries=("a",), keys=keys())
+    act = activity(
+        [writes("a"), control("f", "fork"), writes("b"), writes("c")], ("a", "f"), ("f", "b"), ("f", "c"), entries=("a",), keys=keys()
+    )
     asyncio.run(scheduler.run_activity(current(), act, {}))
     assert [(e["type"][5:], e["node"]) for e in seen] == [
-        ("started", "a"), ("finished", "a"), ("started", "b"), ("finished", "b"), ("started", "c"), ("finished", "c")
+        ("started", "a"),
+        ("finished", "a"),
+        ("started", "b"),
+        ("finished", "b"),
+        ("started", "c"),
+        ("finished", "c"),
     ]
 
 
@@ -200,8 +221,7 @@ def _producer_consumer(listeners: int = 1) -> Any:
         send_signal("go", 1)
         return {"log": ["send"]}
 
-    producer = Activity("Producer", keys(), [Node("send", send, id="send"), writes("after")], edges=[("send", "after")],
-                        entries=("send",))
+    producer = Activity("Producer", keys(), [Node("send", send, id="send"), writes("after")], edges=[("send", "after")], entries=("send",))
     plans = [ActivityPlan("Producer", producer, start=True)]
     for index in range(listeners):
         name = "Consumer" if index == 0 else f"Consumer{index + 1}"
@@ -214,7 +234,7 @@ async def _step_through(program: asyncio.Task, seen: list[dict[str, Any]], comma
     """Steps every announced step (`commands` names another command for some (run path, node)), until the end."""
     for _ in range(30):
         count = len(paused(seen))
-        await until(lambda: program.done() or len(paused(seen)) > count)
+        await until(lambda count=count: program.done() or len(paused(seen)) > count)
         if program.done():
             return
         run_path, node, _ = paused(seen)[-1]
@@ -238,8 +258,12 @@ def test_step_on_a_send_signal_stays_on_the_sender_and_the_listener_run_waits_he
 
     _program(seen, 1, {})
 
-    assert paused(seen) == [("Producer#1", "send", "step"), ("Producer#1", "after", "step"),
-                            ("Consumer#1", "log1", "step"), ("Consumer#1", "log2", "step")]
+    assert paused(seen) == [
+        ("Producer#1", "send", "step"),
+        ("Producer#1", "after", "step"),
+        ("Consumer#1", "log1", "step"),
+        ("Consumer#1", "log2", "step"),
+    ]
     second = [e for e in seen if e["type"] == "paused"][1]
     assert {h["run_path"] for h in second["held"]} == {"Producer#1", "Consumer#1"}  # the run switcher's list
     started = next(e for e in seen if e["type"] == "run_started" and e["run_path"] == "Consumer#1")
@@ -253,8 +277,12 @@ def test_step_into_a_send_signal_goes_to_the_listener_and_the_sender_waits_held(
 
     _program(seen, 1, {("Producer#1", "send"): "step_into"})
 
-    assert paused(seen) == [("Producer#1", "send", "step"), ("Consumer#1", "log1", "step"),
-                            ("Consumer#1", "log2", "step"), ("Producer#1", "after", "step")]
+    assert paused(seen) == [
+        ("Producer#1", "send", "step"),
+        ("Consumer#1", "log1", "step"),
+        ("Consumer#1", "log2", "step"),
+        ("Producer#1", "after", "step"),
+    ]
 
 
 def test_a_broadcast_goes_to_the_first_listener_and_focus_picks_another(monkeypatch):
@@ -284,5 +312,12 @@ def test_a_broadcast_goes_to_the_first_listener_and_focus_picks_another(monkeypa
 
     asyncio.run(go())
     # the picked run is stepped to its end first, then the other listener, then the sender
-    assert [path for path, _, _ in paused(seen)] == ["Producer#1", "Consumer#1", "Consumer2#1", "Consumer2#1",
-                                                     "Consumer#1", "Consumer#1", "Producer#1"]
+    assert [path for path, _, _ in paused(seen)] == [
+        "Producer#1",
+        "Consumer#1",
+        "Consumer2#1",
+        "Consumer2#1",
+        "Consumer#1",
+        "Consumer#1",
+        "Producer#1",
+    ]

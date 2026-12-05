@@ -43,9 +43,9 @@ class Clock:
     def __init__(self, rt: Runtime) -> None:
         self._rt = rt
         self._now = 0.0
-        self._waiters: list[tuple[float, int, asyncio.Future, bool]] = []  # (deadline, order, future, own)
+        self._waiters: list[tuple[float, int, asyncio.Future[Any], bool]] = []  # (deadline, order, future, own)
         self._seq = 0
-        self._jumper: asyncio.Task | None = None
+        self._jumper: asyncio.Task[None] | None = None
         self._allowed = 0
         self.busy = 0  # steps running in a worker thread right now (`scheduler.call_fn`)
 
@@ -79,7 +79,7 @@ class Clock:
             return
         await self._until(self._now + seconds, own)
 
-    async def wait(self, future: asyncio.Future, seconds: float) -> bool:
+    async def wait(self, future: asyncio.Future[Any], seconds: float) -> bool:
         """Waits for `future` at most a model duration; returns whether it is done."""
         if not self.virtual:
             await asyncio.wait({future}, timeout=max(0.0, seconds * self.scale))
@@ -106,8 +106,7 @@ class Clock:
             return False
         ready = getattr(asyncio.get_running_loop(), "_ready", ())
         jumper = self._jumper  # its own look while blocked (a 10 ms poll) is not work: it must not keep `idle` away
-        return all(jumper is not None and getattr(getattr(handle, "_callback", None), "__self__", None) is jumper
-                   for handle in ready)
+        return all(jumper is not None and getattr(getattr(handle, "_callback", None), "__self__", None) is jumper for handle in ready)
 
     def allow(self) -> None:
         """Lets the virtual clock make one jump although a step is held, the program is stepping or a person is asked
@@ -129,7 +128,7 @@ class Clock:
             if not future.done():
                 future.cancel()  # a cancelled wait: the jumper skips it
 
-    def _live(self) -> list[tuple[float, int, asyncio.Future, bool]]:
+    def _live(self) -> list[tuple[float, int, asyncio.Future[Any], bool]]:
         self._waiters = [waiter for waiter in self._waiters if not waiter[2].done()]
         heapq.heapify(self._waiters)
         return self._waiters

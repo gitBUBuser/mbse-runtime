@@ -8,7 +8,8 @@ Its Python helper text used to be copied into every script by the exporter; it l
 from __future__ import annotations
 
 import inspect
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 
 def install_subscriptions(mcp: Any, hook: Callable[[], Callable[[str], Any] | None] | None = None) -> Callable[[str], Awaitable[None]]:

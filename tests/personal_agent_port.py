@@ -34,25 +34,27 @@ SHARED_KEYS = [
     Key("pairing", ""),
     Key("error", {}),
 ]
-AGENT_LOOP_KEYS = table([
-    *SHARED_KEYS,
-    Key("history", "", shared=False),
-    Key("runtime", "", shared=False),
-    Key("reply", "", shared=False),
-    Key("spawn", [], shared=False),
-    Key("elevated", "", shared=False),
-    Key("approval", "", shared=False),
-    Key("announcements", "", shared=False),
-    Key("subtask", "", shared=False),
-    Key("part", "", shared=False),
-    Key("rounds", 0, shared=False),
-    Key("compaction", "", shared=False),
-    Key("persisted", "", shared=False),
-    Key("message", "", shared=False),
-    Key("session", "", shared=False),
-    Key("result", "", shared=False),
-    Key("depth", 0, shared=False),
-])
+AGENT_LOOP_KEYS = table(
+    [
+        *SHARED_KEYS,
+        Key("history", "", shared=False),
+        Key("runtime", "", shared=False),
+        Key("reply", "", shared=False),
+        Key("spawn", [], shared=False),
+        Key("elevated", "", shared=False),
+        Key("approval", "", shared=False),
+        Key("announcements", "", shared=False),
+        Key("subtask", "", shared=False),
+        Key("part", "", shared=False),
+        Key("rounds", 0, shared=False),
+        Key("compaction", "", shared=False),
+        Key("persisted", "", shared=False),
+        Key("message", "", shared=False),
+        Key("session", "", shared=False),
+        Key("result", "", shared=False),
+        Key("depth", 0, shared=False),
+    ]
+)
 EXEC_APPROVAL = "node_0ac6596ae049"
 COMPACTION = "region_482ebbd0a5cc"
 
@@ -79,7 +81,7 @@ def context_near_the_limit(state):
 
 
 MEMORY_FLUSH_PROMPT = """Session nearing compaction. Store durable memories now: append what must survive to today's note in memory/ (write with append = true). Reply NO_REPLY.
-Transcript: {{history}}"""  # noqa: E501
+Transcript: {{history}}"""
 
 
 async def memory_flush(state):
@@ -90,7 +92,7 @@ async def memory_flush(state):
 
 
 COMPACT_THE_HISTORY_PROMPT = """Summarise the older turns of this session in at most 15 lines: decisions, names, dates, open tasks. Keep the last 6 turns verbatim.
-Transcript: {{history}}"""  # noqa: E501
+Transcript: {{history}}"""
 
 
 async def compact_the_history(state):
@@ -133,9 +135,9 @@ AGENT_OUTPUT = {  # the agents' structured answer (a JSON Schema, not a pydantic
 
 
 WORKSPACE_FILES = ("SOUL.md", "IDENTITY.md", "AGENTS.md", "USER.md", "MEMORY.md")
-MAIN_AGENT_PROMPT = """You run in the main session. Use your tools. For a big job, spawn sub-agents (spawn) and continue when they announce. A command off the exec allowlist: name it in elevated and wait for the owner. Reply NO_REPLY when there is nothing to say."""  # noqa: E501
-FALLBACK_MODEL_PROMPT = """The primary model is unavailable; you are the fallback (agents.defaults.model.fallbacks). Same rules: tools, spawn, elevated, NO_REPLY."""  # noqa: E501
-SUB_AGENT_PROMPT = """You are a sub-agent spawned for one task (minimal prompt). Do it with your tools and put the result in reply - a real result, never NO_REPLY. You cannot message anyone: your parent receives your announcement."""  # noqa: E501
+MAIN_AGENT_PROMPT = """You run in the main session. Use your tools. For a big job, spawn sub-agents (spawn) and continue when they announce. A command off the exec allowlist: name it in elevated and wait for the owner. Reply NO_REPLY when there is nothing to say."""
+FALLBACK_MODEL_PROMPT = """The primary model is unavailable; you are the fallback (agents.defaults.model.fallbacks). Same rules: tools, spawn, elevated, NO_REPLY."""
+SUB_AGENT_PROMPT = """You are a sub-agent spawned for one task (minimal prompt). Do it with your tools and put the result in reply - a real result, never NO_REPLY. You cannot message anyone: your parent receives your announcement."""
 
 
 async def _main_session_agent(name, prompt, state):
@@ -202,9 +204,11 @@ def command_failed(state):
 
 async def sub_agent_session(state):
     update, final = await call(
-        AGENT_LOOP, state,
+        AGENT_LOOP,
+        state,
         args={"message": state.get("subtask"), "session": state.get("session") + ":subagent"},
-        max_depth=5, recursive=True,
+        max_depth=5,
+        recursive=True,
     )
     update["part"] = final.get("result")  # part = result
     return update
@@ -229,10 +233,13 @@ async def sessions_spawn_aggregate(state):
 
 
 SESSIONS_SPAWN_TEAM = Team(
-    "sessions_spawn", "map",
+    "sessions_spawn",
+    "map",
     max_steps=50,
     workers=[Node("sub_agent_session", sessions_spawn__sub_agent_session, title="Sub-agent session")],
-    aggregate=sessions_spawn_aggregate, over="spawn", item_key="subtask",
+    aggregate=sessions_spawn_aggregate,
+    over="spawn",
+    item_key="subtask",
 )
 
 
@@ -296,8 +303,13 @@ AGENT_LOOP = Activity(
         Node("what_next", what_next, "What next?", guard=False),
         Node("exec_approval", exec_approval, "Exec approval", id=EXEC_APPROVAL),
         Node("allowed", allowed, "Allowed?", guard=False),
-        Node("run_the_approved_command", run_the_approved_command, "Run the approved command", "tool",
-             catch=(Catch(("tool", "timeout"), "command_failed"),)),
+        Node(
+            "run_the_approved_command",
+            run_the_approved_command,
+            "Run the approved command",
+            "tool",
+            catch=(Catch(("tool", "timeout"), "command_failed"),),
+        ),
         Node("denied", denied, "Denied", guard=False),
         Node("command_failed", command_failed, "Command failed", guard=False),
         Node("sessions_spawn", sessions_spawn, "sessions_spawn", "llm", catch=(Catch(("any",), "a_sub_agent_failed"),)),
@@ -386,7 +398,7 @@ class Answers:
         self.uses[title] = number + 1
         answer = entries[min(number, len(entries) - 1)]
         if isinstance(answer, str) and answer.startswith("!error"):
-            kind, _, text = answer[len("!error"):].lstrip(": ").partition(":")
+            kind, _, text = answer[len("!error") :].lstrip(": ").partition(":")
             named = getattr(builtins, kind.strip(), None)
             cls = named if isinstance(named, type) and issubclass(named, Exception) else Exception
             raise (TimeoutError if kind.strip() == "timeout" else cls)(text.strip() or kind.strip())

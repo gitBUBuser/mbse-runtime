@@ -11,8 +11,8 @@ from core_support import wire
 
 import mbse_runtime
 from mbse_runtime import context, events
-from mbse_runtime.keys import Key, apply_payload, apply_write, initial, table
 from mbse_runtime.context import runtime as current
+from mbse_runtime.keys import Key, apply_payload, apply_write, initial, table
 
 SRC = pathlib.Path(mbse_runtime.__file__).resolve().parent
 
@@ -24,11 +24,13 @@ def test_no_langgraph_or_langchain_import_anywhere():
 
 
 def test_writes_go_through_the_key_reducers():
-    keys = table([
-        Key("n", 0),
-        Key("log", [], reducer="append", window=3),
-        Key("seen", {}, reducer="merge"),
-    ])
+    keys = table(
+        [
+            Key("n", 0),
+            Key("log", [], reducer="append", window=3),
+            Key("seen", {}, reducer="merge"),
+        ]
+    )
     assert apply_write(keys["n"], 1, 2) == 2
     assert apply_write(keys["log"], [1, 2], [3, 4]) == [2, 3, 4]
     assert apply_write(keys["seen"], {"a": 1}, {"b": 2}) == {"a": 1, "b": 2}

@@ -15,15 +15,15 @@ others may lie between; `exact=True`: exactly these among the events of the type
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
 
+from contracts.support import START, Probe
 from mbse_runtime import context, scheduler
 from mbse_runtime.clock import POLL
 from mbse_runtime.context import RunInfo
 from mbse_runtime.graph import Activity
-
-from contracts.support import START, Probe
 
 
 @dataclass(frozen=True)
@@ -142,7 +142,7 @@ def _event_problems(case: Case, events: list[dict[str, Any]]) -> list[str]:
     kinds = {event["type"] for event in wanted}
     seen = [event for event in events if event["type"] in kinds]
     if case.exact:
-        shown = [{name: event.get(name) for name in wanted_one} for event, wanted_one in zip(seen, wanted)]
+        shown = [{name: event.get(name) for name in wanted_one} for event, wanted_one in zip(seen, wanted, strict=False)]
         if len(seen) != len(wanted) or shown != wanted:
             return [f"events: expected exactly {wanted}, got {[_short(e, wanted) for e in seen]}"]
         return []

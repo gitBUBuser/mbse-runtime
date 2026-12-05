@@ -28,6 +28,7 @@ keeps its in-memory state for the rest of the run (and a server that crashes mid
 from __future__ import annotations
 
 import asyncio
+import importlib
 import inspect
 import logging
 import os
@@ -35,8 +36,9 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from contextlib import AsyncExitStack
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from mbse_runtime import context, offline
@@ -110,9 +112,8 @@ class McpManager:
 
 def _import_sdk() -> None:
     """The SDK's modules. Their first import takes a third of a second, so it runs in a worker thread."""
-    import mcp.client.sse  # noqa: F401
-    import mcp.client.stdio  # noqa: F401
-    import mcp.client.streamable_http  # noqa: F401
+    for module in ("mcp.client.sse", "mcp.client.stdio", "mcp.client.streamable_http"):
+        importlib.import_module(module)
 
 
 class _Server:
@@ -162,7 +163,7 @@ class _Server:
                 if not ready.done():
                     ready.set_result(None)
                 await self._closing.wait()
-        except BaseException as exc:  # noqa: BLE001 - handed to the waiting caller, then the task ends
+        except BaseException as exc:  # handed to the waiting caller, then the task ends
             if not ready.done():
                 ready.set_exception(exc if isinstance(exc, Exception) else McpError(repr(exc)))
             elif not isinstance(exc, asyncio.CancelledError):
@@ -364,7 +365,7 @@ def _join_text(contents: Any) -> str:
     return "\n".join(getattr(c, "text", None) or "" for c in contents)
 
 
-async def watch_resource(clock: Clock, name: str, read: Any, events: asyncio.Queue, poll_seconds: float = 1.0) -> None:
+async def watch_resource(clock: Clock, name: str, read: Any, events: asyncio.Queue[Any], poll_seconds: float = 1.0) -> None:
     """Resource trigger without a server push: polls `read()` (sync or async) and queues its new contents whenever
     they change. Runs until cancelled."""
 
@@ -382,9 +383,7 @@ async def watch_resource(clock: Clock, name: str, read: Any, events: asyncio.Que
             events.put_nowait(now)
 
 
-async def subscribe_resource(
-    rt: Runtime, server: str, uri: str, read: Any, events: asyncio.Queue, poll_seconds: float = 1.0
-) -> None:
+async def subscribe_resource(rt: Runtime, server: str, uri: str, read: Any, events: asyncio.Queue[Any], poll_seconds: float = 1.0) -> None:
     """Resource trigger on an MCP server: subscribes to `uri` (resources/subscribe) and, on every
     notifications/resources/updated for it, re-reads the resource and queues its text on `events`. Offline
     (MBSE_MCP != live), or when the server does not support subscriptions, it polls `read` instead.
@@ -409,7 +408,7 @@ async def subscribe_resource(
         session = await srv.ensure()
         try:
             await session.subscribe_resource(AnyUrl(uri))
-        except Exception as error:  # noqa: BLE001 - any refusal means: poll
+        except Exception as error:  # any refusal means: poll
             print(f"[resource] {uri}: {server} does not support subscriptions ({error}); polling", file=sys.stderr)
             fallback = True
         else:

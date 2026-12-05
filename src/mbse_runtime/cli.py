@@ -26,11 +26,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import signal
 import sys
-from typing import Any, Callable, Union
+from collections.abc import Callable
+from typing import Any
 
 from mbse_runtime import logs
 from mbse_runtime.config import CLI_WEBHOOK_PORT, RuntimeConfig
@@ -39,10 +41,10 @@ from mbse_runtime.ide import IdeError
 from mbse_runtime.program import Manifest
 from mbse_runtime.runtime import Runtime
 
-ManifestSource = Union[str, Manifest, Callable[[], Manifest]]
+ManifestSource = str | Manifest | Callable[[], Manifest]
 
 
-def _missing_key_line(error: BaseException | None) -> str | None:
+def missing_key_line(error: BaseException | None) -> str | None:
     """The line the live client left on an authentication failure for a key that is not set (anywhere in the chain)."""
     seen: set[int] = set()
     while error is not None and id(error) not in seen:
@@ -64,8 +66,11 @@ def parse(manifest: Manifest, argv: list[str] | None = None, environ: Any = None
     parser.add_argument("--config", metavar="PATH", help="another mbse.toml (MBSE_CONFIG)")
     parser.add_argument("--events", metavar="PATH", help="write every event as one JSON line to this file (MBSE_EVENTS_FILE)")
     parser.add_argument("--ide", metavar="HOST:PORT", help="connect to the IDE channel (MBSE_IDE; token: MBSE_IDE_TOKEN)")
-    parser.add_argument("--code", choices=("run", "scripted"),
-                        help="scripted: user code answers from the dry-run answers, none of it runs or is imported (MBSE_CODE)")
+    parser.add_argument(
+        "--code",
+        choices=("run", "scripted"),
+        help="scripted: user code answers from the dry-run answers, none of it runs or is imported (MBSE_CODE)",
+    )
     parser.add_argument("--breakpoints", metavar="ID,ID", help="node ids (or step names) to pause before (the IDE's live run)")
     args = parser.parse_args(argv)
     activity = None
@@ -116,10 +121,8 @@ def _catch_stop_signals(rt: Runtime, loop: asyncio.AbstractEventLoop) -> Callabl
 
     def restore() -> None:
         for number, handler in previous.items():
-            try:
+            with contextlib.suppress(ValueError, OSError):
                 signal.signal(number, handler)
-            except (ValueError, OSError):
-                pass
         previous.clear()
 
     def caught(number: int, _frame: Any) -> None:
@@ -127,10 +130,8 @@ def _catch_stop_signals(rt: Runtime, loop: asyncio.AbstractEventLoop) -> Callabl
         loop.call_soon_threadsafe(rt.stop, "signal")
 
     for number in _STOP_SIGNALS:
-        try:
+        with contextlib.suppress(ValueError, OSError):  # not the main thread, or a signal this platform cannot catch
             previous[number] = signal.signal(number, caught)
-        except (ValueError, OSError):  # not the main thread, or a signal this platform cannot catch
-            pass
     return restore
 
 
@@ -163,7 +164,7 @@ def run(rt: Runtime, manifest: Manifest) -> None:
         print(f"Stopped: {error}", file=sys.stderr)
         raise SystemExit(3) from None
     except Exception as error:
-        line = _missing_key_line(error)
+        line = missing_key_line(error)
         if line is None:
             raise
         print(line, file=sys.stderr)  # a provider key that is not set: one line, no traceback (exit 1, as an uncaught error)

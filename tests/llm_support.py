@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import contextlib
 import types
-from typing import Any, Iterator
+from collections.abc import Iterator
+from typing import Any
 
 from mbse_runtime import context
 from mbse_runtime.settings import Settings
@@ -24,6 +25,7 @@ def clean(monkeypatch: Any) -> list[dict[str, Any]]:
 
 def with_settings(monkeypatch: Any, values: dict[str, Any]) -> None:
     """mbse.toml stand-in on the test's runtime: these dotted settings have these values."""
+
     def setting(name: str, *, env: str | None = None, model: Any = None, parse: Any = str) -> Any:
         return values.get(name, model)
 
@@ -67,7 +69,10 @@ def tool_spec(name: str, result: Any = "ok", calls: list[Any] | None = None, **m
 
 
 def message(
-    content: str = "", tool_calls: list[tuple[str, str, str]] | None = None, finish: str = "stop", usage: dict[str, Any] | None = None,
+    content: str = "",
+    tool_calls: list[tuple[str, str, str]] | None = None,
+    finish: str = "stop",
+    usage: dict[str, Any] | None = None,
 ) -> Any:
     """A LiteLLM-shaped response; tool_calls are (id, name, JSON arguments)."""
     calls = [

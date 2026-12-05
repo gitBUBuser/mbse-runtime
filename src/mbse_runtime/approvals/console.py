@@ -5,6 +5,7 @@ is attached: the IDE asks."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
 import threading
 import weakref
@@ -34,10 +35,8 @@ async def read_line(prompt: str) -> str:
             result: Any = input(prompt)
         except BaseException as error:  # EOFError, KeyboardInterrupt, ...
             result = error
-        try:
+        with contextlib.suppress(RuntimeError):  # the loop is gone
             loop.call_soon_threadsafe(deliver, result)
-        except RuntimeError:  # the loop is gone
-            pass
 
     threading.Thread(target=read, name="mbse-approval-console", daemon=True).start()
     return await done

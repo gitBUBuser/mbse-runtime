@@ -43,14 +43,28 @@ class EchoClient:
     every field whose default is text replaced by the echo."""
 
     async def complete(
-        self, node: str, model: str, system: str, messages: list[dict[str, Any]],
-        tools: list[ToolSpec] | None = None, *, prompt: str | None = None, node_id: str = "",
+        self,
+        node: str,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[ToolSpec] | None = None,
+        *,
+        prompt: str | None = None,
+        node_id: str = "",
     ) -> Reply:
         return Reply(text=echo(node, _echo_prompt(system, messages, prompt)))
 
     async def complete_structured(
-        self, node: str, model: str, system: str, messages: list[dict[str, Any]], schema: dict[str, Any], *,
-        prompt: str | None = None, node_id: str = "",
+        self,
+        node: str,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        schema: dict[str, Any],
+        *,
+        prompt: str | None = None,
+        node_id: str = "",
     ) -> dict[str, Any]:
         text = echo(node, _echo_prompt(system, messages, prompt))
         return {name: text if isinstance(value, str) else value for name, value in answers.fields(schema).items()}
@@ -82,8 +96,15 @@ class FakeClient(EchoClient):
         return (self._script.get(node_id) if node_id else None) or self._script.get(node) or []
 
     async def complete(
-        self, node: str, model: str, system: str, messages: list[dict[str, Any]],
-        tools: list[ToolSpec] | None = None, *, prompt: str | None = None, node_id: str = "",
+        self,
+        node: str,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[ToolSpec] | None = None,
+        *,
+        prompt: str | None = None,
+        node_id: str = "",
     ) -> Reply:
         lines = self._lines(node, node_id) if tools is not None else []
         if not lines:
@@ -146,8 +167,15 @@ class ScriptedClient(EchoClient):
         return self._offline.agent(node, node_id)
 
     async def complete(
-        self, node: str, model: str, system: str, messages: list[dict[str, Any]],
-        tools: list[ToolSpec] | None = None, *, prompt: str | None = None, node_id: str = "",
+        self,
+        node: str,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[ToolSpec] | None = None,
+        *,
+        prompt: str | None = None,
+        node_id: str = "",
     ) -> Reply:
         from mbse_runtime import offline
 
@@ -180,8 +208,15 @@ class ScriptedClient(EchoClient):
         return Reply(text=answer)
 
     async def complete_structured(
-        self, node: str, model: str, system: str, messages: list[dict[str, Any]], schema: dict[str, Any], *,
-        prompt: str | None = None, node_id: str = "",
+        self,
+        node: str,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        schema: dict[str, Any],
+        *,
+        prompt: str | None = None,
+        node_id: str = "",
     ) -> dict[str, Any]:
         from mbse_runtime import offline
 
@@ -189,10 +224,8 @@ class ScriptedClient(EchoClient):
         if agent is None:
             return await super().complete_structured(node, model, system, messages, schema, prompt=prompt, node_id=node_id)
         draft = self._drafts.pop(agent, None)
-        if draft is not None and _structures_a_draft(messages):
-            line = draft  # the structured pass of the turn that answered it: no answer of its own
-        else:
-            line = self._offline.next_line(agent) or ""
+        # the structured pass of the turn that answered it: no answer of its own
+        line = draft if draft is not None and _structures_a_draft(messages) else self._offline.next_line(agent) or ""
         failure = offline.failure_of(line)
         if failure is not None:
             raise failure

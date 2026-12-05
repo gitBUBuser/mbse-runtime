@@ -97,13 +97,27 @@ class LLMClient(Protocol):
     """
 
     async def complete(
-        self, node: str, model: str, system: str, messages: list[dict[str, Any]],
-        tools: list[ToolSpec] | None = None, *, prompt: str | None = None, node_id: str = "",
+        self,
+        node: str,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[ToolSpec] | None = None,
+        *,
+        prompt: str | None = None,
+        node_id: str = "",
     ) -> Reply: ...
 
     async def complete_structured(
-        self, node: str, model: str, system: str, messages: list[dict[str, Any]], schema: dict[str, Any], *,
-        prompt: str | None = None, node_id: str = "",
+        self,
+        node: str,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        schema: dict[str, Any],
+        *,
+        prompt: str | None = None,
+        node_id: str = "",
     ) -> dict[str, Any]: ...
 
 

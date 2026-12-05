@@ -28,8 +28,9 @@ import asyncio
 import copy
 import logging
 import time
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
 from mbse_runtime import failures
 from mbse_runtime.context import NODE, NodeInfo
@@ -142,8 +143,16 @@ async def finished_events(run: Any, step: Step, inner: Inner) -> None:
         raise
     run._finished(node, sorted(step.update), step.error, step.started, after=step.targets)
     if step.clause is not None and step.error is not None:
-        run._emit("error_caught", node=_label(step), error=str(step.error), error_type=type(step.error).__name__,
-                  attempts=step.attempts, goto=[step.clause.goto], key=step.clause.key or None, region=step.clause.region or None)
+        run._emit(
+            "error_caught",
+            node=_label(step),
+            error=str(step.error),
+            error_type=type(step.error).__name__,
+            attempts=step.attempts,
+            goto=[step.clause.goto],
+            key=step.clause.key or None,
+            region=step.clause.region or None,
+        )
 
 
 async def catch(run: Any, step: Step, inner: Inner) -> None:
@@ -199,8 +208,7 @@ async def retry(run: Any, step: Step, inner: Inner) -> None:
                 raise
             # the class name only: the message may quote a secret
             log.info("retrying %s after %s (attempt %d)", node.label, type(error).__name__, step.attempts)
-            run._emit("step_retrying", node=_label(step), attempt=step.attempts, attempts=policy.attempts,
-                      error_type=type(error).__name__)
+            run._emit("step_retrying", node=_label(step), attempt=step.attempts, attempts=policy.attempts, error_type=type(error).__name__)
             await failures.wait_before_retry(run.rt.clock, policy.interval, policy.backoff, step.attempts)
         finally:
             NODE.reset(current)

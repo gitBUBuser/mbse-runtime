@@ -16,8 +16,10 @@ from __future__ import annotations
 import asyncio
 import copy
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from itertools import pairwise
+from typing import Any
 
 from mbse_runtime import keys as keys_mod
 from mbse_runtime import scheduler
@@ -165,24 +167,24 @@ class Generator:
         fork, closing = self.name("f"), self.name("j")
         self.nodes += [Control(fork, "fork"), Control(closing, "join")]
         branches = []
-        for number in range(2):
+        for _ in range(2):
             writer = self.step("w", **{SHARED_KEY: self.rng.choice([1, 1, 2])})
             before, after = self.sequence(1, 0, 1), self.sequence(1, 0, 1)
-            branches.append(([*before, ("named", writer), *after]))
+            branches.append([*before, ("named", writer), *after])
         entry_exit = []
         for branch in branches:
             entry, exit_ = self.compile_with_named(branch)
             self.edges += [(fork, entry), (exit_, closing)]
             entry_exit.append((entry, exit_))
         head = [item for item in items[: items.index(("conflict",))]]
-        tail = [item for item in items[items.index(("conflict",)) + 1:]]
+        tail = [item for item in items[items.index(("conflict",)) + 1 :]]
         pieces: list[tuple[str, str]] = []
         if head:
             pieces.append(self.compile(head))
         pieces.append((fork, closing))
         if tail:
             pieces.append(self.compile(tail))
-        for (_, exit_), (entry, _) in zip(pieces, pieces[1:]):
+        for (_, exit_), (entry, _) in pairwise(pieces):
             self.edges.append((exit_, entry))
         return pieces[0][0], pieces[-1][1]
 
@@ -211,8 +213,15 @@ def attach(built: Built, delay_of: Callable[[str], int], max_steps: int | None =
 
     base = built.activity
     nodes = [Node(n.name, make(n.name)) if isinstance(n, Node) else n for n in base.nodes]
-    return Activity(base.name, built.keys, nodes, edges=base.edges, routes=base.routes, entries=base.entries,
-                    max_steps=base.max_steps if max_steps is None else max_steps)
+    return Activity(
+        base.name,
+        built.keys,
+        nodes,
+        edges=base.edges,
+        routes=base.routes,
+        entries=base.entries,
+        max_steps=base.max_steps if max_steps is None else max_steps,
+    )
 
 
 def reference(built: Built, start: dict[str, Any]) -> tuple[dict[str, Any], int]:

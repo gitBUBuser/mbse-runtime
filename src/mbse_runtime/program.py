@@ -15,12 +15,14 @@ queues the payload, on a signal trigger or wait sends the signal, on an asker an
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import glob
 import inspect
 import logging
 import os
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Union
+from typing import TYPE_CHECKING, Any
 
 from mbse_runtime import mcp, offline
 from mbse_runtime.graph import Activity
@@ -120,7 +122,7 @@ class ResourceChanged:
     label: str = ""
 
 
-Trigger = Union[Every, After, Webhook, OnSignal, FileChanged, ResourceChanged]
+Trigger = Every | After | Webhook | OnSignal | FileChanged | ResourceChanged
 
 
 # --- the manifest -----------------------------------------------------------------------------------------------
@@ -200,7 +202,7 @@ def _files(pattern: str) -> dict[str, tuple[int, int]]:
     return found
 
 
-async def watch_files(rt: Runtime, pattern: str, queue: asyncio.Queue) -> None:
+async def watch_files(rt: Runtime, pattern: str, queue: asyncio.Queue[Any]) -> None:
     """File trigger: polls the path / glob and queues the paths that were added, changed or removed."""
     seen = _files(pattern)  # at once: what changes from here on is a change
     logging.getLogger("mbse_runtime.model").warning(f"[files] watching {pattern}")
@@ -213,7 +215,7 @@ async def watch_files(rt: Runtime, pattern: str, queue: asyncio.Queue) -> None:
             queue.put_nowait(", ".join(changed))
 
 
-def _resource_job(rt: Runtime, runner: ActivityRunner, trigger: ResourceChanged, queue: asyncio.Queue) -> Any:
+def _resource_job(rt: Runtime, runner: ActivityRunner, trigger: ResourceChanged, queue: asyncio.Queue[Any]) -> Any:
     if trigger.server is not None:
         server = trigger.server
 
@@ -231,8 +233,9 @@ def _resource_job(rt: Runtime, runner: ActivityRunner, trigger: ResourceChanged,
     return mcp.watch_resource(rt.clock, trigger.uri, read_own, queue)
 
 
-def _jobs(rt: Runtime, plan: ActivityPlan, runner: ActivityRunner, alone: bool = False, listening: bool = False,
-          first: str | None = None) -> list[Any]:
+def _jobs(
+    rt: Runtime, plan: ActivityPlan, runner: ActivityRunner, alone: bool = False, listening: bool = False, first: str | None = None
+) -> list[Any]:
     """The coroutines that drive one activity: its startup run and one per trigger. Also fills the live ⚡ Fire table.
     `alone` (`RuntimeConfig.alone`: the IDE's dry run of the diagram on screen): one without triggers runs once, even
     when it is otherwise only called. `listening`: another activity of such a run: only its signal triggers, so that a
@@ -270,7 +273,8 @@ def _jobs(rt: Runtime, plan: ActivityPlan, runner: ActivityRunner, alone: bool =
             if live and trigger.id:
                 rt.fire[trigger.id] = queue.put_nowait
         (lead if first is not None and trigger.id == first else jobs).append(
-            on_event(runner, queue, trigger.payload_key, trigger.entry, trigger.skip, trigger.id))
+            on_event(runner, queue, trigger.payload_key, trigger.entry, trigger.skip, trigger.id)
+        )
     return lead + jobs
 
 
@@ -299,8 +303,9 @@ async def run(rt: Runtime, manifest: Manifest) -> dict[str, dict[str, Any]]:
             await result
     if manifest.plain and manifest.activities:  # a model without steps has no activity: nothing runs
         plan = manifest.activities[0]
-        runner = ActivityRunner(rt, plan.name, plan.description(), breakpoints=(*manifest.breakpoints, *rt.config.breakpoints),
-                                announce=False)
+        runner = ActivityRunner(
+            rt, plan.name, plan.description(), breakpoints=(*manifest.breakpoints, *rt.config.breakpoints), announce=False
+        )
         rt.wired = True
         await runner.run()
         return {plan.name: runner.state}
@@ -344,10 +349,8 @@ async def run(rt: Runtime, manifest: Manifest) -> dict[str, dict[str, Any]]:
     finally:
         if server is not None:
             server.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await server
-            except asyncio.CancelledError:
-                pass
     return {plan.name: runner.state for plan, runner in runners if selected is None or selected == plan.name}
 
 
@@ -365,4 +368,3 @@ __all__ = [
     "run",
     "watch_files",
 ]
-

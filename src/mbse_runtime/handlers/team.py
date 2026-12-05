@@ -21,7 +21,9 @@ handler (`handlers.agent.instructions` / `handlers.agent.turn`).
 
 from __future__ import annotations
 
-from typing import Any, Callable, Mapping
+import inspect
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from mbse_runtime import compose, context, llm
 from mbse_runtime.graph import Node
@@ -115,10 +117,8 @@ def _wrapper(worker: Mapping[str, Any], spec: Mapping[str, Any], load: LoadConte
         pinned = False
     else:
         config = worker["agent"] if kind == "agent" else worker["lead"]
-        if kind == "agent":
-            own = agent.turn(config, load, title=worker["title"], node_id=worker["id"])
-        else:  # a nested team: the worker leads a team of its own
-            own = build(worker, load)
+        # a nested team: the worker leads a team of its own
+        own = agent.turn(config, load, title=worker["title"], node_id=worker["id"]) if kind == "agent" else build(worker, load)
         key = _output_key(config)
         output = _agent_output(key, keys) if key and key in keys else None
         pinned = is_map and _has_pins(config)
@@ -157,9 +157,9 @@ def _text(value: Any) -> str:
 
 async def _awaited(fn: StepFunction, state: Mapping[str, Any]) -> dict[str, Any]:
     result = fn(state)
-    if hasattr(result, "__await__"):
-        result = await result  # type: ignore[misc]
-    return result  # type: ignore[return-value]
+    if inspect.isawaitable(result):
+        result = await result
+    return result if result is not None else {}
 
 
 def _members(workers: list[Mapping[str, Any]]) -> str:
@@ -181,7 +181,12 @@ def _intro(worker: Mapping[str, Any]) -> str:
 
 
 def _supervisor(
-    title: str, instructions: Callable[[Mapping[str, Any]], str], order: Mapping[str, str], members: str, max_rounds: int, *,
+    title: str,
+    instructions: Callable[[Mapping[str, Any]], str],
+    order: Mapping[str, str],
+    members: str,
+    max_rounds: int,
+    *,
     lead_id: str,
 ) -> StepFunction:
     async def supervisor(state: Mapping[str, Any]) -> dict[str, Any]:
@@ -200,8 +205,15 @@ def _supervisor(
 
 
 def _aggregate(
-    title: str, config: Mapping[str, Any], instructions: Callable[[Mapping[str, Any]], str], order: Mapping[str, str],
-    is_map: bool, pins: bool, load: LoadContext, *, lead_id: str,
+    title: str,
+    config: Mapping[str, Any],
+    instructions: Callable[[Mapping[str, Any]], str],
+    order: Mapping[str, str],
+    is_map: bool,
+    pins: bool,
+    load: LoadContext,
+    *,
+    lead_id: str,
 ) -> StepFunction:
     keys = load.keys
     output = config["output"]

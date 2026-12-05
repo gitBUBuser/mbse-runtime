@@ -66,10 +66,8 @@ def test_a_flow_waiting_at_a_join_inside_the_region_is_dropped():
         await asyncio.sleep(0.02)
         raise ValueError("bad")
 
-    nodes = [control("f", "fork"), writes("g"), Node("bad", late_failure, catch=(REGION,)), control("j", "join"), writes("c"),
-             writes("h")]
-    act = activity(nodes, ("f", "g"), ("f", "bad"), ("g", "j"), ("bad", "j"), ("j", "c"), entries=("f",),
-                   **region("g", "bad", "j"))
+    nodes = [control("f", "fork"), writes("g"), Node("bad", late_failure, catch=(REGION,)), control("j", "join"), writes("c"), writes("h")]
+    act = activity(nodes, ("f", "g"), ("f", "bad"), ("g", "j"), ("bad", "j"), ("j", "c"), entries=("f",), **region("g", "bad", "j"))
     out = run(act)
     assert out["log"] == ["h"]  # g's flow sat in the join's queue: dropped with its write
     assert [event["cancelled"] for event in seen] == [["j"]]
@@ -101,8 +99,9 @@ def test_parallel_failures_may_cancel_different_regions():
     other = Node("g", fails(ValueError("bad")), catch=(Catch(("any",), "h2", None, "s"),))
     nodes = [control("fk", "fork"), bad, other, writes("h"), writes("h2")]
     seen = record("region_cancelled")
-    out = run(activity(nodes, ("fk", "f"), ("fk", "g"), entries=("fk",),
-                       regions=[Region("r", frozenset({"f"})), Region("s", frozenset({"g"}))]))
+    out = run(
+        activity(nodes, ("fk", "f"), ("fk", "g"), entries=("fk",), regions=[Region("r", frozenset({"f"})), Region("s", frozenset({"g"}))])
+    )
     assert sorted(out["log"]) == ["h", "h2"]
     assert [(e["node"], e["region"], e["cancelled"]) for e in seen] == [("f", "r", []), ("g", "s", [])]
 

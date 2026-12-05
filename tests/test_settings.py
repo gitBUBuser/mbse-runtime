@@ -5,14 +5,13 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-
 from pathlib import Path
 
 import pytest
 
 from mbse_runtime import logs
-from mbse_runtime.settings import tomllib
 from mbse_runtime.context import runtime as current
+from mbse_runtime.settings import tomllib
 
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
 
@@ -106,7 +105,7 @@ def test_tables_dotted_keys_and_string_parsing(tmp_path):
 
 def test_an_invalid_file_raises_with_its_name(tmp_path):
     path = write(tmp_path, "[models\n", "broken.toml")
-    with pytest.raises(ValueError, match="broken.toml"):
+    with pytest.raises(ValueError, match=r"broken\.toml"):
         current().settings.reload(str(path))
     assert current().settings.setting("models.default", model="m") == "m"  # the broken file did not stay in force
 

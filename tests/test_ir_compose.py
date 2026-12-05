@@ -87,11 +87,18 @@ class CallStub:
 
     async def __call__(self, activity, state, *, args=None, max_depth=0, recursive=False, as_tool=False):
         run, node = context.RUN.get(), context.NODE.get()
-        self.calls.append({
-            "activity": activity, "state": dict(state), "args": dict(args or {}), "max_depth": max_depth,
-            "recursive": recursive, "as_tool": as_tool, "run": run.path if run else None,
-            "node": (node.name, node.id) if node else None,
-        })
+        self.calls.append(
+            {
+                "activity": activity,
+                "state": dict(state),
+                "args": dict(args or {}),
+                "max_depth": max_depth,
+                "recursive": recursive,
+                "as_tool": as_tool,
+                "run": run.path if run else None,
+                "node": (node.name, node.id) if node else None,
+            }
+        )
         return dict(self.update), {"result": f"done: {(args or {}).get('message')}", "other": 1}
 
 
@@ -119,8 +126,10 @@ def play(fn, keys, inputs, *, name="lead", title="Lead", node_id="lead", environ
 
 
 def key_rows(keys) -> list[dict[str, Any]]:
-    return [{"name": k.name, "default": k.default, "reducer": k.reducer, "window": k.window, "per_run": k.per_run,
-             "shared": k.shared} for k in keys.values()]
+    return [
+        {"name": k.name, "default": k.default, "reducer": k.reducer, "window": k.window, "per_run": k.per_run, "shared": k.shared}
+        for k in keys.values()
+    ]
 
 
 # What the IR compiler writes for an agent without context items of its own: the old implicit order.
@@ -130,21 +139,50 @@ LEGACY_CONTEXT = [{"kind": "persona", "role": "system"}, {"kind": "instructions"
 def agent_config(instructions=None, *, role="", goal="", backstory="", key=None, pins=None, schema=None):
     output: dict[str, Any] = {"mode": "plain", "key": key}
     if pins is not None:
-        output = {"mode": "structured", "key": None, "pins": [{"pin": p, "key": k} for p, k in pins],
-                  "schema": schema or {"type": "object", "properties": {p: {"type": "string", "default": ""} for p, _ in pins}}}
-    return {"instructions": instructions, "instructions_from": None, "persona": {"role": role, "goal": goal, "backstory": backstory},
-            "model": None, "model_from": None, "fallbacks": None, "context": LEGACY_CONTEXT, "tools": [], "mcp_servers": [],
-            "output": output}
+        output = {
+            "mode": "structured",
+            "key": None,
+            "pins": [{"pin": p, "key": k} for p, k in pins],
+            "schema": schema or {"type": "object", "properties": {p: {"type": "string", "default": ""} for p, _ in pins}},
+        }
+    return {
+        "instructions": instructions,
+        "instructions_from": None,
+        "persona": {"role": role, "goal": goal, "backstory": backstory},
+        "model": None,
+        "model_from": None,
+        "fallbacks": None,
+        "context": LEGACY_CONTEXT,
+        "tools": [],
+        "mcp_servers": [],
+        "output": output,
+    }
 
 
 def envelope(kind, node_id, name, title, **fields):
-    return {"kind": kind, "id": node_id, "name": name, "title": title, "category": "llm" if kind == "team" else "python",
-            "guard": True, **fields}
+    return {
+        "kind": kind,
+        "id": node_id,
+        "name": name,
+        "title": title,
+        "category": "llm" if kind == "team" else "python",
+        "guard": True,
+        **fields,
+    }
 
 
 def call_node(node_id, name, title, activity, args=(), results=(), max_depth=0, recursive=False):
-    return envelope("call", node_id, name, title, activity=activity, args=[{"param": p, "value": v} for p, v in args],
-                    results=[{"key": k, "param": p} for k, p in results], max_depth=max_depth, recursive=recursive)
+    return envelope(
+        "call",
+        node_id,
+        name,
+        title,
+        activity=activity,
+        args=[{"param": p, "value": v} for p, v in args],
+        results=[{"key": k, "param": p} for k, p in results],
+        max_depth=max_depth,
+        recursive=recursive,
+    )
 
 
 def call_worker(node_id, name, title, activity, args=(), results=(), max_depth=0, recursive=False, output=None):
@@ -164,20 +202,52 @@ def key(name, optional=False):
 
 
 def model_of(*activities, default_model="openai/gpt-4o-mini"):
-    return {"generated_by": "test", "ir_version": 1, "name": "pkg", "project": "Test", "plain": False, "single": None,
-            "requirement_line": None, "default_model": default_model, "mcp": {}, "capabilities": [], "data_types": {},
-            "blocks": [], "block_checks": [], "activities": list(activities)}
+    return {
+        "generated_by": "test",
+        "ir_version": 1,
+        "name": "pkg",
+        "project": "Test",
+        "plain": False,
+        "single": None,
+        "requirement_line": None,
+        "default_model": default_model,
+        "mcp": {},
+        "capabilities": [],
+        "data_types": {},
+        "blocks": [],
+        "block_checks": [],
+        "activities": list(activities),
+    }
 
 
 def activity_of(activity_id, name, keys, nodes, edges=(), start=True, max_steps=50):
-    return {"id": activity_id, "name": name, "module": name.lower().replace(" ", "_"), "description": "", "start": start,
-            "max_steps": max_steps, "keys": key_rows(keys), "entries": [nodes[0]["id"]], "nodes": list(nodes),
-            "edges": [{"from": a, "to": b} for a, b in edges], "regions": [], "triggers": []}
+    return {
+        "id": activity_id,
+        "name": name,
+        "module": name.lower().replace(" ", "_"),
+        "description": "",
+        "start": start,
+        "max_steps": max_steps,
+        "keys": key_rows(keys),
+        "entries": [nodes[0]["id"]],
+        "nodes": list(nodes),
+        "edges": [{"from": a, "to": b} for a, b in edges],
+        "regions": [],
+        "triggers": [],
+    }
 
 
 def loading(keys, *, prompts=None, expressions=None, activities=None, model=None) -> LoadContext:
-    return LoadContext(package="pkg", root=".", model=model or model_of(), activity={}, keys=keys, expressions=expressions,
-                       prompts=(prompts or {}).__getitem__, activities=activities if activities is not None else {})
+    return LoadContext(
+        package="pkg",
+        root=".",
+        model=model or model_of(),
+        activity={},
+        keys=keys,
+        expressions=expressions,
+        prompts=(prompts or {}).__getitem__,
+        activities=activities if activities is not None else {},
+    )
 
 
 def valid(node, keys, *extra_activities):
@@ -188,14 +258,25 @@ def valid(node, keys, *extra_activities):
 
 # --- calls and activity workers in a map (the shape of the Personal Agent's Gateway and Agent Loop) ------------------
 
-LOOP_KEYS = table([Key("spawn", []), Key("subtask", ""), Key("session", ""), Key("part", ""), Key("announcements", ""),
-                   Key("rounds", 0), Key("text", ""), Key("answer", "")])
+LOOP_KEYS = table(
+    [
+        Key("spawn", []),
+        Key("subtask", ""),
+        Key("session", ""),
+        Key("part", ""),
+        Key("announcements", ""),
+        Key("rounds", 0),
+        Key("text", ""),
+        Key("answer", ""),
+    ]
+)
 SESSION_EXPR = types.SimpleNamespace(e_1=lambda s: s.get("session") + ":subagent")  # session = session + ":subagent"
 SUB_SESSION_CALL = dict(
     activity="act_loop",
-    args=[("message", key("subtask")),
-          ("session", {"kind": "expr", "id": "e_1", "reads": ["session"], "source": 'session + ":subagent"'})],
-    results=[("part", "result")], max_depth=5, recursive=True,
+    args=[("message", key("subtask")), ("session", {"kind": "expr", "id": "e_1", "reads": ["session"], "source": 'session + ":subagent"'})],
+    results=[("part", "result")],
+    max_depth=5,
+    recursive=True,
 )
 SPAWN_PROMPT = "prompts/loop/spawn.md"
 TASKS = ["read the docs", "write the tests", "ship"]
@@ -203,17 +284,31 @@ TASKS = ["read the docs", "write the tests", "ship"]
 
 def loop_load() -> LoadContext:
     """The callee is a stand-in: `compose.call` is replaced by a `CallStub` in these tests."""
-    return loading(LOOP_KEYS, prompts={SPAWN_PROMPT: "Pass on what the sub-agents announced."}, expressions=SESSION_EXPR,
-                   activities={"act_loop": "<the Agent Loop>"}, model=model_of({"id": "act_loop"}))
+    return loading(
+        LOOP_KEYS,
+        prompts={SPAWN_PROMPT: "Pass on what the sub-agents announced."},
+        expressions=SESSION_EXPR,
+        activities={"act_loop": "<the Agent Loop>"},
+        model=model_of({"id": "act_loop"}),
+    )
 
 
 def spawn_team():
     """A map over `spawn`: each item runs the Agent Loop as a sub-session; the lead announces what came back."""
     return envelope(
-        "team", "n_spawn", "spawn_team", "Spawn", process="map",
+        "team",
+        "n_spawn",
+        "spawn_team",
+        "Spawn",
+        process="map",
         lead=agent_config(SPAWN_PROMPT, role="Announce", key="announcements"),
         workers=[call_worker("n_sub", "sub_session", "Sub session", output="part", **SUB_SESSION_CALL)],
-        over="spawn", item_key="subtask", max_rounds=None, max_steps=10, pins=False, tool_run=False,
+        over="spawn",
+        item_key="subtask",
+        max_rounds=None,
+        max_steps=10,
+        pins=False,
+        tool_run=False,
     )
 
 
@@ -232,10 +327,22 @@ def test_a_call_passes_its_arguments_depth_and_recursion_and_writes_its_results_
     stub = CallStub(update={"announcements": "kept"})
     monkeypatch.setattr(compose, "call", stub)
     recursive = HANDLERS["call"](call_node("n_sub", "sub_session", "Sub session", **SUB_SESSION_CALL), loop_load())
-    flat = HANDLERS["call"](call_node("n_loop", "agent_loop", "Agent Loop", "act_loop", results=[("answer", "result")], max_depth=5,
-                                      args=[("message", key("text")), ("session", key("session"))]), loop_load())
+    flat = HANDLERS["call"](
+        call_node(
+            "n_loop",
+            "agent_loop",
+            "Agent Loop",
+            "act_loop",
+            results=[("answer", "result")],
+            max_depth=5,
+            args=[("message", key("text")), ("session", key("session"))],
+        ),
+        loop_load(),
+    )
     assert asyncio.run(recursive({"subtask": "find the docs", "session": "agent:main:main", "part": "old"})) == {
-        "announcements": "kept", "part": "done: find the docs"}
+        "announcements": "kept",
+        "part": "done: find the docs",
+    }
     assert asyncio.run(flat({"text": "hi", "session": "s"})) == {"announcements": "kept", "answer": "done: hi"}
     assert [(c["activity"], c["args"], c["max_depth"], c["recursive"], c["as_tool"]) for c in stub.calls] == [
         ("<the Agent Loop>", {"message": "find the docs", "session": "agent:main:main:subagent"}, 5, True, False),
@@ -259,8 +366,10 @@ def test_a_maps_aggregation_lists_the_results_by_item_and_answers_the_leads_key(
         update = asyncio.run(team.aggregate({"session": "s", "team_results": results, "team_updates": [], "team_item": None}))
     ((kind, name, system, _),) = client.calls
     assert (kind, name) == ("text", "Spawn")
-    assert system == ("Role: Announce\n\nPass on what the sub-agents announced.\n\nTeam results:\n"
-                      "- Sub session: out 0\n- Sub session: out 1\n- Sub session: out 2")
+    assert system == (
+        "Role: Announce\n\nPass on what the sub-agents announced.\n\nTeam results:\n"
+        "- Sub session: out 0\n- Sub session: out 1\n- Sub session: out 2"
+    )
     assert update == {"announcements": f"[Spawn] {system}", "team_updates": [{"announcements": f"[Spawn] {system}"}]}
 
 
@@ -271,8 +380,10 @@ class context_of:
         self.name, self.node_id = name, node_id
 
     def __enter__(self):
-        self.tokens = (context.RUN.set(context.RunInfo("Agent Loop#1", "Agent Loop")),
-                       context.NODE.set(context.NodeInfo(self.name, self.name, self.node_id, {})))
+        self.tokens = (
+            context.RUN.set(context.RunInfo("Agent Loop#1", "Agent Loop")),
+            context.NODE.set(context.NodeInfo(self.name, self.name, self.node_id, {})),
+        )
 
     def __exit__(self, *exc):
         context.NODE.reset(self.tokens[1])
@@ -285,17 +396,22 @@ def test_a_map_of_activity_workers_calls_each_item_on_a_run_path_of_its_own(monk
     final, events, calls = play_spawn({"spawn": TASKS, "session": "agent:main:main"})
     assert sorted((c["run"], c["node"], c["args"], c["max_depth"], c["recursive"]) for c in stub.calls) == [
         (f"Main#1/spawn_team[{i}]/sub_session", ("sub_session", "n_sub"), {"message": task, "session": "agent:main:main:subagent"}, 5, True)
-        for i, task in enumerate(TASKS)]
+        for i, task in enumerate(TASKS)
+    ]
     assert [c[1] for c in calls] == ["Spawn"]
-    assert final["announcements"] == ("[Spawn] Role: Announce\n\nPass on what the sub-agents announced.\n\nTeam results:\n"
-                                      "- Sub session: done: read the docs\n- Sub session: done: write the tests\n- Sub session: done: ship")
+    assert final["announcements"] == (
+        "[Spawn] Role: Announce\n\nPass on what the sub-agents announced.\n\nTeam results:\n"
+        "- Sub session: done: read the docs\n- Sub session: done: write the tests\n- Sub session: done: ship"
+    )
     assert final["rounds"] == 0  # a map worker's writes go to the lead only
     assert final["part"] == ""
     steps = steps_of(events)
     assert steps[0] == ("started", "n_spawn", None, "Main#1", None)
     assert sorted(steps[1:-1]) == sorted(
         (kind, "n_sub", "spawn_team", f"Main#1/spawn_team[{i}]/sub_session", None if kind == "started" else ["team_results"])
-        for i in range(3) for kind in ("started", "finished"))
+        for i in range(3)
+        for kind in ("started", "finished")
+    )
     assert steps[-1] == ("finished", "n_spawn", None, "Main#1", ["announcements"])
 
 
@@ -309,31 +425,70 @@ def test_a_map_team_stops_at_the_max_steps_of_its_ir(monkeypatch, agent_stub):
 # --- teams of agents: one run per process ---------------------------------------------------------------------------
 
 LEAD_PROMPT = "prompts/main/lead.md"
-PROMPTS = {LEAD_PROMPT: "Summarize the team's work on {{topics}}.", "prompts/main/analyst.md": "Analyse {{topic}}.",
-           "prompts/main/scribe.md": "Write a note."}
-ANALYST_SCHEMA = {"type": "object",
-                  "properties": {"finding": {"type": "string", "default": ""}, "score": {"type": "integer", "default": 0}}}
+PROMPTS = {
+    LEAD_PROMPT: "Summarize the team's work on {{topics}}.",
+    "prompts/main/analyst.md": "Analyse {{topic}}.",
+    "prompts/main/scribe.md": "Write a note.",
+}
+ANALYST_SCHEMA = {
+    "type": "object",
+    "properties": {"finding": {"type": "string", "default": ""}, "score": {"type": "integer", "default": 0}},
+}
 HIERARCHICAL = dict(max_rounds=4, max_steps=13)
 
 
 def agent_team_keys(*, collected=False):
     """The keys of a team of agents; a map collects its pinned worker's fields per item (`finding`, `score` as lists)."""
-    return table([Key("topics", ["tides", "wind"]), Key("topic", ""), Key("finding", [] if collected else ""),
-                  Key("score", [] if collected else 0), Key("note", ""), Key("verdict", ""), Key("headline", "")])
+    return table(
+        [
+            Key("topics", ["tides", "wind"]),
+            Key("topic", ""),
+            Key("finding", [] if collected else ""),
+            Key("score", [] if collected else 0),
+            Key("note", ""),
+            Key("verdict", ""),
+            Key("headline", ""),
+        ]
+    )
 
 
 def lead_team(process, *, lead_pins=True, max_rounds=None, max_steps):
-    lead = agent_config(LEAD_PROMPT, role="Editor", goal="One verdict",
-                        **({"pins": [("verdict", "verdict"), ("headline", "headline")]} if lead_pins else {"key": "verdict"}))
+    lead = agent_config(
+        LEAD_PROMPT,
+        role="Editor",
+        goal="One verdict",
+        **({"pins": [("verdict", "verdict"), ("headline", "headline")]} if lead_pins else {"key": "verdict"}),
+    )
     workers = [
-        agent_worker("analyst", "analyst", "Analyst",
-                     agent_config("prompts/main/analyst.md", role="Analyst role", goal="Find",
-                                  pins=[("finding", "finding"), ("score", "score")], schema=ANALYST_SCHEMA)),
+        agent_worker(
+            "analyst",
+            "analyst",
+            "Analyst",
+            agent_config(
+                "prompts/main/analyst.md",
+                role="Analyst role",
+                goal="Find",
+                pins=[("finding", "finding"), ("score", "score")],
+                schema=ANALYST_SCHEMA,
+            ),
+        ),
         agent_worker("scribe", "scribe", "Scribe", agent_config("prompts/main/scribe.md", key="note")),
     ]
     fields = dict(over="topics", item_key="topic") if process == "map" else {}
-    return envelope("team", "lead", "lead", "Lead", process=process, lead=lead, workers=workers, max_rounds=max_rounds,
-                    max_steps=max_steps, pins=process == "map", tool_run=False, **fields)
+    return envelope(
+        "team",
+        "lead",
+        "lead",
+        "Lead",
+        process=process,
+        lead=lead,
+        workers=workers,
+        max_rounds=max_rounds,
+        max_steps=max_steps,
+        pins=process == "map",
+        tool_run=False,
+        **fields,
+    )
 
 
 def steps_of(events):
@@ -367,8 +522,10 @@ def assert_each_worker_once(run):
     final, steps, calls, where = run
     assert where == [("Analyst", "analyst", "Main#1"), ("Scribe", "scribe", "Main#1"), ("Lead", "lead", "Main#1")]
     assert [(c[0], c[2]) for c in calls] == [
-        ("structured", ANALYST_TEXT), ("text", "Write a note."),
-        ("structured", lead_text(["tides", "wind"], "- Analyst: [Analyst] finding", "- Scribe: [Scribe] Write a note."))]
+        ("structured", ANALYST_TEXT),
+        ("text", "Write a note."),
+        ("structured", lead_text(["tides", "wind"], "- Analyst: [Analyst] finding", "- Scribe: [Scribe] Write a note.")),
+    ]
     assert (calls[0][4], calls[2][4]) == (["finding", "score"], ["verdict", "headline"])
     assert steps == [
         ("started", "lead", None, "Main#1", None),
@@ -378,8 +535,15 @@ def assert_each_worker_once(run):
         ("finished", "scribe", "lead", "Main#1", ["note", "team_results", "team_updates"]),
         ("finished", "lead", None, "Main#1", ["finding", "headline", "note", "score", "verdict"]),
     ]
-    assert final == {"topics": ["tides", "wind"], "topic": "", "finding": "[Analyst] finding", "score": "[Analyst] score",
-                     "note": "[Scribe] Write a note.", "verdict": "[Lead] verdict", "headline": "[Lead] headline"}
+    assert final == {
+        "topics": ["tides", "wind"],
+        "topic": "",
+        "finding": "[Analyst] finding",
+        "score": "[Analyst] score",
+        "note": "[Scribe] Write a note.",
+        "verdict": "[Lead] verdict",
+        "headline": "[Lead] headline",
+    }
 
 
 def test_a_hierarchical_team_offline_runs_each_worker_once_then_its_structured_lead(agent_stub):
@@ -393,9 +557,11 @@ def test_fake_llm_mode_keeps_the_offline_order(monkeypatch, agent_stub):
 
 def supervisor_text(rounds_done):
     so_far = "\n".join(["- Analyst: [Analyst] finding"] * rounds_done) or "(none)"
-    return ("Role: Editor\nGoal: One verdict\n\nSummarize the team's work on ['tides', 'wind'].\n\nYou lead this team:\n"
-            f"- Analyst (role: Analyst role; goal: Find)\n- Scribe\n\nResults so far:\n{so_far}\n\n"
-            "Reply with the name of the worker to delegate to next, or FINISH when the goal is met.")
+    return (
+        "Role: Editor\nGoal: One verdict\n\nSummarize the team's work on ['tides', 'wind'].\n\nYou lead this team:\n"
+        f"- Analyst (role: Analyst role; goal: Find)\n- Scribe\n\nResults so far:\n{so_far}\n\n"
+        "Reply with the name of the worker to delegate to next, or FINISH when the goal is met."
+    )
 
 
 def assert_the_lead_picks_each_round(run):
@@ -409,12 +575,22 @@ def assert_the_lead_picks_each_round(run):
     ]
     assert steps == [
         ("started", "lead", None, "Main#1", None),
-        *[step for _ in range(4) for step in (("started", "analyst", "lead", "Main#1", None),
-                                              ("finished", "analyst", "lead", "Main#1", ANALYST_WROTE))],
+        *[
+            step
+            for _ in range(4)
+            for step in (("started", "analyst", "lead", "Main#1", None), ("finished", "analyst", "lead", "Main#1", ANALYST_WROTE))
+        ],
         ("finished", "lead", None, "Main#1", ["finding", "headline", "score", "verdict"]),
     ]
-    assert final == {"topics": ["tides", "wind"], "topic": "", "finding": "[Analyst] finding", "score": "[Analyst] score",
-                     "note": "", "verdict": "[Lead] verdict", "headline": "[Lead] headline"}
+    assert final == {
+        "topics": ["tides", "wind"],
+        "topic": "",
+        "finding": "[Analyst] finding",
+        "score": "[Analyst] score",
+        "note": "",
+        "verdict": "[Lead] verdict",
+        "headline": "[Lead] headline",
+    }
 
 
 @pytest.mark.parametrize("mode", ["live", "claude"])
@@ -435,29 +611,52 @@ def test_a_map_with_a_pinned_worker_runs_each_item_on_a_run_path_of_its_own(agen
     final, steps, calls, where = run_agent_team(lead_team("map", max_steps=10), agent_team_keys(collected=True))
     paths = {(i, w): f"Main#1/lead[{i}]/{w}" for i in (0, 1) for w in ("analyst", "scribe")}
     # the items run at once: what happened, not the interleaving
-    assert sorted(where[:4]) == sorted([("Analyst", "analyst", paths[i, "analyst"]) for i in (0, 1)] +
-                                       [("Scribe", "scribe", paths[i, "scribe"]) for i in (0, 1)])
+    assert sorted(where[:4]) == sorted(
+        [("Analyst", "analyst", paths[i, "analyst"]) for i in (0, 1)] + [("Scribe", "scribe", paths[i, "scribe"]) for i in (0, 1)]
+    )
     assert where[4] == ("Lead", "lead", "Main#1")
-    assert sorted(c[2] for c in calls[:4]) == ["Role: Analyst role\nGoal: Find\n\nAnalyse tides.",
-                                                "Role: Analyst role\nGoal: Find\n\nAnalyse wind.", "Write a note.", "Write a note."]
-    assert (calls[4][0], calls[4][2]) == ("structured", lead_text(
-        ["tides", "wind"], *["- Analyst: [Analyst] finding", "- Scribe: [Scribe] Write a note."] * 2))  # by item, then team order
+    assert sorted(c[2] for c in calls[:4]) == [
+        "Role: Analyst role\nGoal: Find\n\nAnalyse tides.",
+        "Role: Analyst role\nGoal: Find\n\nAnalyse wind.",
+        "Write a note.",
+        "Write a note.",
+    ]
+    assert (calls[4][0], calls[4][2]) == (
+        "structured",
+        lead_text(["tides", "wind"], *["- Analyst: [Analyst] finding", "- Scribe: [Scribe] Write a note."] * 2),
+    )  # by item, then team order
     assert steps[0] == ("started", "lead", None, "Main#1", None)
-    assert sorted(steps[1:-1]) == sorted([
-        *[(kind, "analyst", "lead", paths[i, "analyst"], None if kind == "started" else ["team_pins", "team_results"])
-          for i in (0, 1) for kind in ("started", "finished")],
-        *[(kind, "scribe", "lead", paths[i, "scribe"], None if kind == "started" else ["team_results"])
-          for i in (0, 1) for kind in ("started", "finished")],
-    ])
+    assert sorted(steps[1:-1]) == sorted(
+        [
+            *[
+                (kind, "analyst", "lead", paths[i, "analyst"], None if kind == "started" else ["team_pins", "team_results"])
+                for i in (0, 1)
+                for kind in ("started", "finished")
+            ],
+            *[
+                (kind, "scribe", "lead", paths[i, "scribe"], None if kind == "started" else ["team_results"])
+                for i in (0, 1)
+                for kind in ("started", "finished")
+            ],
+        ]
+    )
     assert steps[-1] == ("finished", "lead", None, "Main#1", ["finding", "headline", "score", "verdict"])
     # the pinned worker's fields are collected per item; the unpinned worker's writes go to the lead only
-    assert final == {"topics": ["tides", "wind"], "topic": "", "finding": ["[Analyst] finding"] * 2, "score": ["[Analyst] score"] * 2,
-                     "note": "", "verdict": "[Lead] verdict", "headline": "[Lead] headline"}
+    assert final == {
+        "topics": ["tides", "wind"],
+        "topic": "",
+        "finding": ["[Analyst] finding"] * 2,
+        "score": ["[Analyst] score"] * 2,
+        "note": "",
+        "verdict": "[Lead] verdict",
+        "headline": "[Lead] headline",
+    }
 
 
 def test_a_sequential_team_with_a_plain_lead_keeps_its_workers_writes(agent_stub):
-    final, steps, calls, where = run_agent_team(lead_team("sequential", lead_pins=False, max_steps=9), agent_team_keys(),
-                                                {"topics": ["sea"]})
+    final, steps, calls, where = run_agent_team(
+        lead_team("sequential", lead_pins=False, max_steps=9), agent_team_keys(), {"topics": ["sea"]}
+    )
     lead = lead_text(["sea"], "- Analyst: [Analyst] finding", "- Scribe: [Scribe] Write a note.")
     assert where == [("Analyst", "analyst", "Main#1"), ("Scribe", "scribe", "Main#1"), ("Lead", "lead", "Main#1")]
     assert [(c[0], c[2]) for c in calls] == [("structured", ANALYST_TEXT), ("text", "Write a note."), ("text", lead)]
@@ -469,16 +668,30 @@ def test_a_sequential_team_with_a_plain_lead_keeps_its_workers_writes(agent_stub
         ("finished", "scribe", "lead", "Main#1", ["note", "team_results", "team_updates"]),
         ("finished", "lead", None, "Main#1", ["finding", "note", "score", "verdict"]),
     ]
-    assert final == {"topics": ["sea"], "topic": "", "finding": "[Analyst] finding", "score": "[Analyst] score",
-                     "note": "[Scribe] Write a note.", "verdict": f"[Lead] {lead}", "headline": ""}
+    assert final == {
+        "topics": ["sea"],
+        "topic": "",
+        "finding": "[Analyst] finding",
+        "score": "[Analyst] score",
+        "note": "[Scribe] Write a note.",
+        "verdict": f"[Lead] {lead}",
+        "headline": "",
+    }
 
 
 # --- activity workers outside a map, idle workers, nested teams -----------------------------------------------------
 
-TEAM_KEYS = table([
-    Key("topics", ["a", "b"]), Key("topic", ""), Key("log", [], reducer="append"), Key("summary", ""), Key("note", ""),
-    Key("verdict", ""), Key("message", ""),
-])
+TEAM_KEYS = table(
+    [
+        Key("topics", ["a", "b"]),
+        Key("topic", ""),
+        Key("log", [], reducer="append"),
+        Key("summary", ""),
+        Key("note", ""),
+        Key("verdict", ""),
+        Key("message", ""),
+    ]
+)
 CALLEE_KEYS = table([Key("log", [], reducer="append"), Key("message", "", shared=False), Key("result", "", shared=False)])
 
 
@@ -490,25 +703,45 @@ def callee_activity(writes):
 
 
 def worker_team(process, workers, **fields):
-    return envelope("team", "lead", "lead", "Lead", process=process, lead=agent_config(LEAD_PROMPT, key="verdict"),
-                    workers=workers, max_rounds=fields.pop("max_rounds", None), max_steps=fields.pop("max_steps", 20), pins=False,
-                    tool_run=False, **fields)
+    return envelope(
+        "team",
+        "lead",
+        "lead",
+        "Lead",
+        process=process,
+        lead=agent_config(LEAD_PROMPT, key="verdict"),
+        workers=workers,
+        max_rounds=fields.pop("max_rounds", None),
+        max_steps=fields.pop("max_steps", 20),
+        pins=False,
+        tool_run=False,
+        **fields,
+    )
 
 
 def helper_load(writes, keys=TEAM_KEYS):
-    return loading(keys, prompts=PROMPTS, activities={"act_helper": callee_activity(writes)},
-                   model=model_of({"id": "act_helper"}))
+    return loading(keys, prompts=PROMPTS, activities={"act_helper": callee_activity(writes)}, model=model_of({"id": "act_helper"}))
 
 
 def test_an_activity_worker_outside_a_map_reports_its_key_and_keeps_its_writes(agent_stub):
     workers = [
         call_worker("w_log", "logger", "Logger", "act_helper", args=[("message", key("topic"))], output="log"),
-        call_worker("w_sum", "summer", "Summer", "act_helper", args=[("message", {"kind": "lit", "value": "sum"})],
-                    results=[("summary", "result")], output="summary"),
+        call_worker(
+            "w_sum",
+            "summer",
+            "Summer",
+            "act_helper",
+            args=[("message", {"kind": "lit", "value": "sum"})],
+            results=[("summary", "result")],
+            output="summary",
+        ),
         call_worker("w_idle", "idle", "Idle", None, output="summary"),
     ]
-    ir = valid(worker_team("sequential", workers), TEAM_KEYS, activity_of("act_helper", "Helper", CALLEE_KEYS,
-                                                                           [envelope("pass", "p", "p", "P")], start=False))
+    ir = valid(
+        worker_team("sequential", workers),
+        TEAM_KEYS,
+        activity_of("act_helper", "Helper", CALLEE_KEYS, [envelope("pass", "p", "p", "P")], start=False),
+    )
     ours = HANDLERS["team"](ir, helper_load({"log": ["new"]}))
     final, events, calls = play(ours, TEAM_KEYS, {"log": ["old"], "topic": "t"})
     lead = calls[-1][2]
@@ -526,8 +759,9 @@ def test_an_idle_worker_in_a_map_answers_without_an_item(rt, agent_stub):
 
 
 def test_an_activity_worker_with_an_append_result_key_gets_one_item(agent_stub):
-    workers = [call_worker("w_log", "logger", "Logger", "act_helper", args=[("message", key("topic"))], results=[("log", "result")],
-                           output="log")]
+    workers = [
+        call_worker("w_log", "logger", "Logger", "act_helper", args=[("message", key("topic"))], results=[("log", "result")], output="log")
+    ]
     ours = HANDLERS["team"](worker_team("sequential", workers), helper_load({}))
     final, _, _ = play(ours, TEAM_KEYS, {"topic": "t"})
     assert final["log"] == ["did t"]
@@ -535,8 +769,7 @@ def test_an_activity_worker_with_an_append_result_key_gets_one_item(agent_stub):
 
 def test_a_map_without_its_keys_runs_only_the_aggregation(agent_stub):
     """A blank list or item key is " " (no key): nothing is mapped, the lead still answers."""
-    ir = worker_team("map", [agent_worker("scribe", "scribe", "Scribe", agent_config("prompts/main/scribe.md", key="note"))],
-                     max_steps=10)
+    ir = worker_team("map", [agent_worker("scribe", "scribe", "Scribe", agent_config("prompts/main/scribe.md", key="note"))], max_steps=10)
     team = team_handler.build_team(ir, helper_load({}))
     assert (team.over, team.item_key) == (" ", " ")
     final, _, calls = play(HANDLERS["team"](ir, helper_load({})), TEAM_KEYS, {})
@@ -556,18 +789,28 @@ def test_an_agent_worker_with_an_append_key_reports_its_last_item(agent_stub):
     keys = table([*TEAM_KEYS.values(), Key("notes", [], reducer="append")])
     ir = worker_team("sequential", [agent_worker("scribe", "scribe", "Scribe", agent_config("prompts/main/scribe.md", key="notes"))])
     stub_turn = agent_stub.turn
-    agent_stub.turn = lambda config, load, **kw: (lambda state: {"notes": ["first", "second"]}) if config["output"]["key"] == "notes" \
-        else stub_turn(config, load, **kw)
+    agent_stub.turn = lambda config, load, **kw: (
+        (lambda state: {"notes": ["first", "second"]}) if config["output"]["key"] == "notes" else stub_turn(config, load, **kw)
+    )
     final, _, calls = play(HANDLERS["team"](ir, loading(keys, prompts=PROMPTS)), keys, {})
     assert calls[-1][2].endswith("Team results:\n- Scribe: second")
     assert final["notes"] == ["first", "second"]
 
 
 def test_a_nested_team_worker_runs_its_own_team_and_reports_its_leads_key(agent_stub):
-    inner = {"kind": "team", "id": "middle", "name": "middle", "title": "Middle", "process": "sequential",
-             "lead": agent_config(LEAD_PROMPT, key="summary"),
-             "workers": [agent_worker("scribe", "scribe", "Scribe", agent_config("prompts/main/scribe.md", key="note"))],
-             "max_rounds": None, "max_steps": 9, "pins": False, "tool_run": False}
+    inner = {
+        "kind": "team",
+        "id": "middle",
+        "name": "middle",
+        "title": "Middle",
+        "process": "sequential",
+        "lead": agent_config(LEAD_PROMPT, key="summary"),
+        "workers": [agent_worker("scribe", "scribe", "Scribe", agent_config("prompts/main/scribe.md", key="note"))],
+        "max_rounds": None,
+        "max_steps": 9,
+        "pins": False,
+        "tool_run": False,
+    }
     ir = valid(worker_team("hierarchical", [inner], max_rounds=2, max_steps=9), TEAM_KEYS)
     final, events, calls = play(HANDLERS["team"](ir, loading(TEAM_KEYS, prompts=PROMPTS)), TEAM_KEYS, {"topics": ["x"]})
     assert [c[1] for c in calls] == ["Scribe", "Middle", "Lead"]
@@ -578,13 +821,16 @@ def test_a_nested_team_worker_runs_its_own_team_and_reports_its_leads_key(agent_
 
 
 def test_the_members_text_introduces_each_worker():
-    workers = [agent_worker("a", "a", "Writer", agent_config(role=" Drafts ", goal="Clear text")),
-               agent_worker("b", "b", "Critic", agent_config(goal="Flaws")),
-               agent_worker("c", "c", "Plain", agent_config()),
-               call_worker("d", "d", "Study", "act_helper"),
-               {**call_worker("e", "e", "Given", "act_helper"), "intro": "Given (as the IR says)"}]
-    assert team_handler._members(workers) == ("- Writer (role: Drafts; goal: Clear text)\n- Critic (goal: Flaws)\n- Plain\n- Study\n"
-                                              "- Given (as the IR says)")
+    workers = [
+        agent_worker("a", "a", "Writer", agent_config(role=" Drafts ", goal="Clear text")),
+        agent_worker("b", "b", "Critic", agent_config(goal="Flaws")),
+        agent_worker("c", "c", "Plain", agent_config()),
+        call_worker("d", "d", "Study", "act_helper"),
+        {**call_worker("e", "e", "Given", "act_helper"), "intro": "Given (as the IR says)"},
+    ]
+    assert team_handler._members(workers) == (
+        "- Writer (role: Drafts; goal: Clear text)\n- Critic (goal: Flaws)\n- Plain\n- Study\n- Given (as the IR says)"
+    )
 
 
 def test_a_hierarchical_team_needs_its_max_rounds(agent_stub):
@@ -615,12 +861,24 @@ def run_plan(manifest, name, inputs=None):
 
 def test_a_call_reaches_an_activity_the_loader_builds_after_its_caller():
     expressions = types.SimpleNamespace(e_1=lambda s: s["param"] + "!", e_2=lambda s: s["text"].upper())
-    main = activity_of("act_main", "Main", CALLER_KEYS, [
-        call_node("n_call", "ask_helper", "Ask helper", "act_helper", args=[("param", {"kind": "expr", "id": "e_2"})],
-                  results=[("got", "out")]),
-    ])
-    helper = activity_of("act_helper", "Helper", HELPER_KEYS, [assign("n_assign", "shout", [("out", {"kind": "expr", "id": "e_1"})])],
-                         start=False)
+    main = activity_of(
+        "act_main",
+        "Main",
+        CALLER_KEYS,
+        [
+            call_node(
+                "n_call",
+                "ask_helper",
+                "Ask helper",
+                "act_helper",
+                args=[("param", {"kind": "expr", "id": "e_2"})],
+                results=[("got", "out")],
+            ),
+        ],
+    )
+    helper = activity_of(
+        "act_helper", "Helper", HELPER_KEYS, [assign("n_assign", "shout", [("out", {"kind": "expr", "id": "e_1"})])], start=False
+    )
     manifest = load_model(model_of(main, helper), expressions)
     assert run_plan(manifest, "Main")["got"] == "HELLO!"
 
@@ -628,10 +886,16 @@ def test_a_call_reaches_an_activity_the_loader_builds_after_its_caller():
 def test_a_recursive_call_counts_its_depth_and_stops_at_the_limit():
     deep_keys = table([Key("text", ""), Key("seen", [], reducer="append"), Key("depth", 0, shared=False)])
     expressions = types.SimpleNamespace(e_1=lambda s: s["depth"])
-    deep = activity_of("act_deep", "Deep", deep_keys, [
-        assign("n_note", "note", [("seen", {"kind": "expr", "id": "e_1"})]),
-        call_node("n_again", "again", "Again", "act_deep", max_depth=2, recursive=True),
-    ], edges=[("n_note", "n_again")])
+    deep = activity_of(
+        "act_deep",
+        "Deep",
+        deep_keys,
+        [
+            assign("n_note", "note", [("seen", {"kind": "expr", "id": "e_1"})]),
+            call_node("n_again", "again", "Again", "act_deep", max_depth=2, recursive=True),
+        ],
+        edges=[("n_note", "n_again")],
+    )
     manifest = load_model(model_of(deep), expressions)
     with pytest.raises(RecursionLimitError, match=r"recursion limit of «activity» Deep \(2\) reached at depth 3"):
         run_plan(manifest, "Deep")
@@ -647,4 +911,3 @@ def test_a_call_to_an_activity_the_model_lacks_fails_the_load():
     main = activity_of("act_main", "Main", CALLER_KEYS, [call_node("n_call", "lost", "Lost", "act_gone")])
     with pytest.raises(IrError, match="Lost calls activity 'act_gone', which the model does not have"):
         load_model(model_of(main))
-

@@ -22,7 +22,8 @@ from __future__ import annotations
 
 import inspect
 import re
-from typing import Any, Callable, Mapping
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from mbse_runtime import context, mcp, usercode
 from mbse_runtime.handlers import LoadContext, StepFunction
@@ -128,8 +129,14 @@ def capability_tool(capability: Mapping[str, Any], load: LoadContext) -> ToolSpe
 
         async def run_body(args: dict[str, Any]) -> Any:
             return await usercode.run_tool_code(
-                name, own, args or {}, source,
-                patch=usercode.bound_text(value(context.run_state())), signature=signature, pins=pins, examples=examples,
+                name,
+                own,
+                args or {},
+                source,
+                patch=usercode.bound_text(value(context.run_state())),
+                signature=signature,
+                pins=pins,
+                examples=examples,
             )
 
     return ToolSpec(spec.name, spec.description, spec.parameters, run_body, dict(spec.metadata or {}))
@@ -180,7 +187,7 @@ def _template(uri: str, bindings: Mapping[str, Value]) -> list[str | tuple[str]]
     last = 0
     for match in URI_PLACEHOLDER.finditer(uri):
         if match.group(1) in bindings:
-            parts.append(uri[last:match.start()])
+            parts.append(uri[last : match.start()])
             parts.append((match.group(1),))
             last = match.end()
     parts.append(uri[last:])

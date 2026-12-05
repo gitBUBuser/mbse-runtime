@@ -26,7 +26,8 @@ import secrets
 import sys
 import time
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Sequence
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 from mbse_runtime import context, errors
 from mbse_runtime.approvals.audit import Audit
@@ -223,7 +224,12 @@ class ApprovalBroker:
     def _answer_from_environment(self, request: ApprovalRequest, value: Any, echo_answer: bool) -> Any:
         """MBSE_APPROVAL answers every request at once, printing the same line the console prompt would."""
         self._audit.record(
-            "approval_requested", request, question=request.question, options=list(request.options), channels=["env"], expires=None,
+            "approval_requested",
+            request,
+            question=request.question,
+            options=list(request.options),
+            channels=["env"],
+            expires=None,
             default=request.default,
         )
         ok, value = match_option(request, value)

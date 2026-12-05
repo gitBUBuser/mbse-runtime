@@ -7,13 +7,15 @@ import asyncio
 import io
 import sys
 import textwrap
+from itertools import pairwise
 
 import pytest
 from core_support import IDE, wire, without_order
 
-from mbse_runtime import ide, approvals, compose, context, mcp, runner, tools
+from mbse_runtime import approvals, compose, context, ide, mcp, runner, tools
 from mbse_runtime.clock import POLL
 from mbse_runtime.compose import Team
+from mbse_runtime.context import runtime as current
 from mbse_runtime.errors import RunBudgetExceeded, StepLimitError
 from mbse_runtime.graph import END, Activity, Catch, Node, Retry
 from mbse_runtime.keys import Key, table
@@ -21,7 +23,6 @@ from mbse_runtime.llm import call_llm, call_llm_with_tools
 from mbse_runtime.llm.offline import FakeClient
 from mbse_runtime.requirements import with_requirements
 from mbse_runtime.toolspec import ToolSpec
-from mbse_runtime.context import runtime as current
 
 ANY = (Catch(("any",), "handled"),)
 
@@ -55,13 +56,15 @@ async def until(condition):
 
 
 def main_keys(*more):
-    return table([
-        Key("log", [], reducer="append"),
-        Key("question", ""),
-        Key("approval", ""),
-        Key("error", {}),
-        *more,
-    ])
+    return table(
+        [
+            Key("log", [], reducer="append"),
+            Key("question", ""),
+            Key("approval", ""),
+            Key("error", {}),
+            *more,
+        ]
+    )
 
 
 def handled(state):
@@ -106,11 +109,21 @@ def test_the_live_event_order_of_a_run_with_an_approval(out):
     kinds = ("run_started", "state", "node_started", "node_finished", "llm_usage", "waiting", "run_finished")
     got = [(event["type"], event.get("node")) for event in out(*kinds)]
     assert got == [
-        ("run_started", None), ("state", None),
-        ("node_started", "node_load"), ("node_finished", "node_load"), ("state", None),
-        ("node_started", "node_agent"), ("llm_usage", "node_agent"), ("node_finished", "node_agent"), ("state", None),
-        ("node_started", "node_ok"), ("waiting", "node_ok"), ("node_finished", "node_ok"), ("state", None),
-        ("node_started", "node_route"), ("node_finished", "node_route"),  # it wrote nothing: no state
+        ("run_started", None),
+        ("state", None),
+        ("node_started", "node_load"),
+        ("node_finished", "node_load"),
+        ("state", None),
+        ("node_started", "node_agent"),
+        ("llm_usage", "node_agent"),
+        ("node_finished", "node_agent"),
+        ("state", None),
+        ("node_started", "node_ok"),
+        ("waiting", "node_ok"),
+        ("node_finished", "node_ok"),
+        ("state", None),
+        ("node_started", "node_route"),
+        ("node_finished", "node_route"),  # it wrote nothing: no state
         ("run_finished", None),  # and no second state after the run
     ]
     assert all(event["activity"] == "Main" for event in out("state", "node_started", "node_finished"))
@@ -144,12 +157,18 @@ def test_a_breakpoint_pauses_until_the_ide_resumes(out):
 
     asyncio.run(go())
     assert ran == ["first", "second"]
-    paused_event = {"type": "paused", "run_path": "Main#1", "activity": "Main", "node": "node_second", "reason": "breakpoint",
-                    "held": [{"run_path": "Main#1", "activity": "Main", "node": "node_second"}]}
+    paused_event = {
+        "type": "paused",
+        "run_path": "Main#1",
+        "activity": "Main",
+        "node": "node_second",
+        "reason": "breakpoint",
+        "held": [{"run_path": "Main#1", "activity": "Main", "node": "node_second"}],
+    }
     assert [without_order(e) for e in out("paused")] == [paused_event]
     order = [event["type"] for event in out()]
     paused = order.index("paused")
-    assert order[paused - 1: paused + 2] == ["state", "paused", "node_started"]  # nothing changed while it paused: no state
+    assert order[paused - 1 : paused + 2] == ["state", "paused", "node_started"]  # nothing changed while it paused: no state
 
 
 def test_the_runners_max_steps_is_the_runs_step_limit():
@@ -202,8 +221,11 @@ def test_two_map_items_wait_at_one_approval_node_and_nothing_runs_twice(out, ord
         return {}
 
     inner = Activity(
-        "Sub", inner_keys, [Node("prepare", prepare), Node("approve", approve, id="node_exec"), Node("finish", finish)],
-        edges=[("prepare", "approve"), ("approve", "finish")], entries=("prepare",),
+        "Sub",
+        inner_keys,
+        [Node("prepare", prepare), Node("approve", approve, id="node_exec"), Node("finish", finish)],
+        edges=[("prepare", "approve"), ("approve", "finish")],
+        entries=("prepare",),
     )
 
     async def worker(state):
@@ -289,7 +311,7 @@ def gated_agent(memory_reducer, turns=2, first=("git status", "git status"), max
     keys = main_keys(Key("allowed", ["kept"], reducer=memory_reducer))
     names = [f"agent{number}" for number in range(turns)]
     nodes = [Node(name, agent, "Agent", "llm", id=f"node_{name}") for name in names]
-    return Activity("Main", keys, nodes, edges=list(zip(names, names[1:])), entries=(names[0],), max_steps=max_steps)
+    return Activity("Main", keys, nodes, edges=list(pairwise(names)), entries=(names[0],), max_steps=max_steps)
 
 
 @pytest.mark.parametrize("reducer", ["append", "last"])
@@ -382,8 +404,10 @@ def test_a_budget_stop_passes_every_handler(monkeypatch, tmp_path):
             await call_llm("Agent", "Say hi", state)
 
     inner = Activity(
-        "Inner", main_keys(),
-        [Node("talk", talk, kind="llm", retry=Retry(3, 1), catch=ANY), Node("handled", handled)], entries=("talk",),
+        "Inner",
+        main_keys(),
+        [Node("talk", talk, kind="llm", retry=Retry(3, 1), catch=ANY), Node("handled", handled)],
+        entries=("talk",),
     )
 
     async def worker(state):
@@ -396,8 +420,10 @@ def test_a_budget_stop_passes_every_handler(monkeypatch, tmp_path):
         await compose.run_team(team, state)
 
     act = Activity(
-        "Main", main_keys(Key("items", ["one"])),
-        [Node("crew", crew, retry=Retry(2, 1), catch=ANY), Node("handled", handled)], entries=("crew",),
+        "Main",
+        main_keys(Key("items", ["one"])),
+        [Node("crew", crew, retry=Retry(2, 1), catch=ANY), Node("handled", handled)],
+        entries=("crew",),
     )
     main = runner.ActivityRunner(current(), "Main", act)
     asyncio.run(main.run())  # the per-run budget ends this run only: the runner returns, no handler ran
@@ -422,7 +448,8 @@ def test_a_violated_requirement_reaches_the_steps_handler(monkeypatch):
 def test_a_failed_run_closes_the_mcp_session_its_nested_runs_shared(monkeypatch, tmp_path):
     script = tmp_path / "server.py"
     starts = tmp_path / "starts.txt"
-    script.write_text(textwrap.dedent(f"""
+    script.write_text(
+        textwrap.dedent(f"""
         from mcp.server.fastmcp import FastMCP
 
         with open({str(starts)!r}, "a") as found:
@@ -435,7 +462,9 @@ def test_a_failed_run_closes_the_mcp_session_its_nested_runs_shared(monkeypatch,
             return text
 
         app.run("stdio")
-    """), encoding="utf-8")
+    """),
+        encoding="utf-8",
+    )
     monkeypatch.setenv("MBSE_MCP", "live")
     current().mcp.configure({"demo": {"transport": "stdio", "command": sys.executable, "args": [str(script)]}})
     resources = []

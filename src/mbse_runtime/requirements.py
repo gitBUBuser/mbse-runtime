@@ -11,7 +11,8 @@ from __future__ import annotations
 import inspect
 import json
 import sys
-from typing import TYPE_CHECKING, Any, Callable
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from mbse_runtime import context
 from mbse_runtime.errors import RequirementViolation

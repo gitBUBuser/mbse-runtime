@@ -15,7 +15,8 @@ builds after it. Team workers that call an activity run the same step (`step`).
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from mbse_runtime import compose
 from mbse_runtime.handlers import LoadContext, StepFunction

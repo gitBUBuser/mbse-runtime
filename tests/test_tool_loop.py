@@ -11,9 +11,9 @@ import pytest
 from llm_support import clean, in_run, tool_spec, with_hooks
 
 from mbse_runtime import llm
+from mbse_runtime.context import runtime as current
 from mbse_runtime.llm import agent, gate
 from mbse_runtime.llm.agent import _call_tool
-from mbse_runtime.context import runtime as current
 
 
 class Scripted:
@@ -124,10 +124,24 @@ def test_globs_match_the_whole_text():
     assert gate.glob_matches("run command=git*", "run command=git a\nb")
 
 
-@pytest.mark.parametrize("answer, expected", [
-    ("allow always", "always"), ("Always", "always"), ("allow once", "once"), ("yes", "once"), (True, "once"), ("ok", "once"),
-    ("y", "once"), ("true", "once"), ("no", "deny"), (False, "deny"), (None, "deny"), ("", "deny"), ("maybe", "deny"),
-])
+@pytest.mark.parametrize(
+    "answer, expected",
+    [
+        ("allow always", "always"),
+        ("Always", "always"),
+        ("allow once", "once"),
+        ("yes", "once"),
+        (True, "once"),
+        ("ok", "once"),
+        ("y", "once"),
+        ("true", "once"),
+        ("no", "deny"),
+        (False, "deny"),
+        (None, "deny"),
+        ("", "deny"),
+        ("maybe", "deny"),
+    ],
+)
 def test_verdicts(answer, expected):
     assert gate.verdict(answer) == expected
 
@@ -147,8 +161,13 @@ def test_always_mode_asks_every_time_with_the_agents_id_and_name(asks):
         assert run(gate.tool_gate(current(), "Main agent", "git", {"c": "status"})) is False
     assert len(log) == 2
     assert log[0] == {
-        "node": "agent_7", "name": "Main agent", "question": "Main agent wants to call git c=status. Allow once, allow always or deny?",
-        "options": ("allow once", "allow always", "deny"), "strict": False, "default": "deny", "echo_answer": True,
+        "node": "agent_7",
+        "name": "Main agent",
+        "question": "Main agent wants to call git c=status. Allow once, allow always or deny?",
+        "options": ("allow once", "allow always", "deny"),
+        "strict": False,
+        "default": "deny",
+        "echo_answer": True,
     }
 
 

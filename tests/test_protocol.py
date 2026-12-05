@@ -49,8 +49,17 @@ def test_protocol_md_describes_the_same_event_kinds_and_every_error_code():
     section = PROTOCOL_MD.split("### 3.4 Event types", 1)[1].split("## 4.", 1)[0]
     documented = set(re.findall(r"(?m)^\| `([a-z_]+)` \|", section))
     assert documented == KINDS
-    for code in (ide.PARSE_ERROR, ide.INVALID_REQUEST, ide.METHOD_NOT_FOUND, ide.INVALID_PARAMS, ide.INTERNAL_ERROR,
-                 ide.NOT_IMPLEMENTED, ide.CANNOT_FIRE, ide.ANSWER_REJECTED, ide.NOT_LOADED):
+    for code in (
+        ide.PARSE_ERROR,
+        ide.INVALID_REQUEST,
+        ide.METHOD_NOT_FOUND,
+        ide.INVALID_PARAMS,
+        ide.INTERNAL_ERROR,
+        ide.NOT_IMPLEMENTED,
+        ide.CANNOT_FIRE,
+        ide.ANSWER_REJECTED,
+        ide.NOT_LOADED,
+    ):
         assert f"`{code}`" in PROTOCOL_MD
     for method in ("fire", "answer", "resume", "stop", "load", *ide.DEBUG_COMMANDS):
         assert f"| `{method}` |" in PROTOCOL_MD

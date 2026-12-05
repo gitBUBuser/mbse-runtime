@@ -20,6 +20,12 @@ class ParallelWriteError(RuntimeError):
     like any other failure."""
 
 
+class ReadOnlyKeyError(RuntimeError):
+    """A step wrote a read-only key: an `in` parameter of its activity (the caller's input stays as it was passed). A
+    modelling error (checker: read-only-key), raised in the step's own commit so its clauses can catch it; it is never
+    retried and the write is never dropped silently."""
+
+
 class RequirementViolation(AssertionError):
     """A SysML <<requirement>> did not hold at runtime (category `requirement-violated`)."""
 

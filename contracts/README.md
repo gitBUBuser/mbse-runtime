@@ -37,7 +37,7 @@ events, the end state and the errors. Nothing here reads scheduler internals, so
 | File | Rules | What it checks |
 |---|---|---|
 | `flow.py` | token flow, branch state, finals | one token per entry; fork, join, merge; a join that re-arms in a loop; append / merge / plain keys across branches; nested forks; flow final and activity final; a join that never fires |
-| `state.py` | branch state | parallel writes of a plain key (equal values too, any timing, nested), merge and windowed keys, unknown keys, sync steps, what a branch sees |
+| `state.py` | branch state | parallel writes of a plain key (equal values too, any timing, nested), merge and windowed keys, unknown keys, sync steps, what a branch sees, read-only keys (an `in` parameter) |
 | `routes.py` | failures and routes, explicit nodes | a route runs after its step on its flow's state; routing failures (not retried, caught by `routing` / `any`, a list or nothing is an error) |
 | `failures.py` | failures and routes | categories, which clause catches what, clause order, handlers (a fork, a merge), the error dict, retries, `step_retrying` / `error_caught`, a join left short by a failure |
 | `regions.py` | failures and routes, token flow | a region clause cancels the other running flows in its region (`region_cancelled`) |
@@ -61,9 +61,13 @@ and how often; `final` lists the keys it checks; `message` is the exact text of 
 3. Add about ten lines to the file of its group (or a new group file, added to `catalog.py`):
 
    ```python
-   @cases.case("a join that never fires", rule="a short join ends the run with a warning",
-               final={"log": ["in", "a"]}, ran={"a": 1},
-               events=[{"type": "log", "level": "warning", "message": "join 'j' never fired: 1 of 2 flows arrived"}])
+   @cases.case(
+       "a join that never fires",
+       rule="a short join ends the run with a warning",
+       final={"log": ["in", "a"]},
+       ran={"a": 1},
+       events=[{"type": "log", "level": "warning", "message": "join 'j' never fired: 1 of 2 flows arrived"}],
+   )
    def _(p):
        return act([fork("f"), S(p, "a"), S(p, "b"), join("j")], ("f", "a"), ("f", "b"), ("a", "j"), ("b", "j"), entries=("f",))
    ```

@@ -12,8 +12,8 @@ from types import SimpleNamespace
 from typing import Any
 
 from mbse_runtime import END, Activity, ActivityPlan, Key, Manifest, Node, Runtime, RuntimeConfig
-from mbse_runtime.clock import POLL
 from mbse_runtime.approvals import ask
+from mbse_runtime.clock import POLL
 from mbse_runtime.keys import table
 from mbse_runtime.llm import call_llm
 
@@ -170,7 +170,5 @@ def test_importing_the_runtime_starts_nothing_and_reads_nothing():
         "assert not [k for k in os.environ if k.startswith('MBSE_') and k not in START], 'the environment changed'\n"
     )
     environment = {"PYTHONPATH": str(SRC), "SYSTEMROOT": "C:\\Windows", "PATH": ""}
-    done = subprocess.run(
-        [sys.executable, "-c", "START = set()\n" + code], capture_output=True, text=True, env=environment, timeout=60
-    )
+    done = subprocess.run([sys.executable, "-c", "START = set()\n" + code], capture_output=True, text=True, env=environment, timeout=60)
     assert done.returncode == 0, done.stderr

@@ -42,8 +42,14 @@ def test_the_example_repairs_its_parser_and_shortens_its_summary_then_reaches_en
 def test_the_trace_script_tells_the_story(tmp_path):
     run_example(tmp_path)
     model = EXPORT / "self_healing_import" / "model.json"
-    trace = subprocess.run([sys.executable, str(EXAMPLES / "trace.py"), str(tmp_path / "events.jsonl"), str(model)],
-                           capture_output=True, text=True, encoding="utf-8", timeout=60, check=True).stdout
+    trace = subprocess.run(
+        [sys.executable, str(EXAMPLES / "trace.py"), str(tmp_path / "events.jsonl"), str(model)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=True,
+    ).stdout
     lines = [line.strip() for line in trace.splitlines()]
     assert lines[0].startswith("Parse amount") and "failed: could not convert string to float" in lines[0]
     assert lines[1] == "caught -> Fix Parse amount"

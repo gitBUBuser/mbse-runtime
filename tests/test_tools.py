@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import threading
-from typing import Optional, TypedDict
+from typing import Any, TypedDict
 
 import jsonschema
 import pytest
@@ -16,8 +16,8 @@ from pydantic import BaseModel
 from mbse_runtime import context
 from mbse_runtime.context import runtime as current
 from mbse_runtime.llm.agent import _call_tool
-from mbse_runtime.toolspec import ToolSpec, check_arguments
 from mbse_runtime.tools import tool
+from mbse_runtime.toolspec import ToolSpec, check_arguments
 
 
 class Ticket(BaseModel):
@@ -35,9 +35,21 @@ class Color(enum.Enum):
     BLUE = "blue"
 
 
+_EMPTY_TICKETS: list[Ticket] = []
+_EMPTY_META: dict[Any, Any] = {}
+
+
 @tool
-def search(query: str, limit: int = 5, tags: list[str] | None = None, ticket: Optional[Ticket] = None,
-           tickets: list[Ticket] = [], flag: bool = False, ratio: float = 1.5, meta: dict = {}) -> str:  # noqa: B006
+def search(
+    query: str,
+    limit: int = 5,
+    tags: list[str] | None = None,
+    ticket: Ticket | None = None,
+    tickets: list[Ticket] = _EMPTY_TICKETS,
+    flag: bool = False,
+    ratio: float = 1.5,
+    meta: dict = _EMPTY_META,
+) -> str:
     """Searches the index.
 
     A second paragraph.
@@ -157,8 +169,12 @@ def test_arguments_are_checked_without_coercion_and_a_mismatch_is_what_the_model
 
     assert run(take.ainvoke({"n": 3})) == "ok"
     assert got == {"n": 3, "label": "x", "ratio": 1.5}  # the defaults filled
-    for wrong, text in (({"n": "3"}, "'3' is not of type 'integer'"), ({}, "'n' is a required property"),
-                        ({"n": True}, "True is not of type 'integer'"), ({"n": 1, "label": 2}, "2 is not of type 'string'")):
+    for wrong, text in (
+        ({"n": "3"}, "'3' is not of type 'integer'"),
+        ({}, "'n' is a required property"),
+        ({"n": True}, "True is not of type 'integer'"),
+        ({"n": 1, "label": 2}, "2 is not of type 'string'"),
+    ):
         with pytest.raises(jsonschema.ValidationError, match=text):
             run(take.ainvoke(wrong))
         # the model reads it as an activity tool's: both kinds go through toolspec.check_arguments
@@ -302,17 +318,32 @@ def test_importing_the_runtime_and_an_offline_run_with_a_tool_never_import_pydan
             Path("tool_ran.txt").write_text(f"{query}:{where}:{limit}", encoding="utf-8")
             return "found"
         '''
-    model = tiny_model("notool_pkg", [agent_step("a1", "Finder", tools=[{"kind": "capability", "id": "cap_search"}],
-                                                 output={"mode": "plain", "key": "text"})], [], ("text",))
+    model = tiny_model(
+        "notool_pkg",
+        [agent_step("a1", "Finder", tools=[{"kind": "capability", "id": "cap_search"}], output={"mode": "plain", "key": "text"})],
+        [],
+        ("text",),
+    )
     model["capabilities"] = [capability("cap_search", "tool", "search", description="Searches.")]
     calls = json.dumps([{"name": "search", "args": {"query": "bees", "where": {"city": "Lund"}}}])
-    write_package(tmp_path, "notool_pkg", model, capabilities={"search": tool_code},
-                  offline_json={"answers": {"a1": [f"!calls {calls} => done"]}, "agents": {"Finder": "a1"}, "capabilities": {},
-                                "servers": {}, "steps": {}})
+    write_package(
+        tmp_path,
+        "notool_pkg",
+        model,
+        capabilities={"search": tool_code},
+        offline_json={
+            "answers": {"a1": [f"!calls {calls} => done"]},
+            "agents": {"Finder": "a1"},
+            "capabilities": {},
+            "servers": {},
+            "steps": {},
+        },
+    )
     env = {k: v for k, v in os.environ.items() if not k.startswith("MBSE_")}
     env["PYTHONPATH"] = str(SRC)
-    done = subprocess.run([sys.executable, "-c", BLOCKED_RUN], cwd=tmp_path, env=env, capture_output=True, text=True,
-                          encoding="utf-8", timeout=60)
+    done = subprocess.run(
+        [sys.executable, "-c", BLOCKED_RUN], cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60
+    )
     assert done.returncode == 0 and "NO-PYDANTIC-OK" in done.stderr, done.stderr
     assert json.loads(done.stdout)["text"] == "done"
     assert (tmp_path / "tool_ran.txt").read_text(encoding="utf-8") == "bees:{'city': 'Lund'}:5"

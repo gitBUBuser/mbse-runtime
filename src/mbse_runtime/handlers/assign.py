@@ -8,7 +8,8 @@ each with its last value (an append key gets it as one item). A failing line fai
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from mbse_runtime.handlers import LoadContext, StepFunction
 from mbse_runtime.ir.values import compile_value
@@ -16,8 +17,7 @@ from mbse_runtime.ir.values import compile_value
 
 def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     lines = [
-        (line["key"], compile_value(line["value"], load.expressions, where=f"{node['title']}: {line['text']}"))
-        for line in node["lines"]
+        (line["key"], compile_value(line["value"], load.expressions, where=f"{node['title']}: {line['text']}")) for line in node["lines"]
     ]
     written = [key for key in dict.fromkeys(key for key, _ in lines) if key in load.keys]
     append = {key for key in written if load.keys[key].reducer == "append"}

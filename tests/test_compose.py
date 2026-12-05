@@ -11,14 +11,16 @@ from core_support import activity, fails, keys, record, run, writes
 from mbse_runtime import compose, context
 from mbse_runtime.clock import POLL
 from mbse_runtime.compose import Team
+from mbse_runtime.context import runtime as current
 from mbse_runtime.errors import ParallelWriteError, RecursionLimitError, StepLimitError
 from mbse_runtime.graph import Activity, Catch, Node
 from mbse_runtime.keys import Key, table
-from mbse_runtime.context import runtime as current
 
 CALLER = keys(Key("mine", "caller's", shared=False), Key("got", "", shared=False), Key("depth", 0, shared=False))
 CALLEE = keys(
-    Key("mine", "callee's", shared=False), Key("param", "", shared=False), Key("out", "", shared=False),
+    Key("mine", "callee's", shared=False),
+    Key("param", "", shared=False),
+    Key("out", "", shared=False),
     Key("depth", 0, shared=False),
 )
 
@@ -94,8 +96,10 @@ def test_depth_is_passed_and_the_limit_is_checked():
     out = run(activity([first, writes("h")], keys=CALLER))
     assert depths == [0, 1, 2, 3]
     assert out["error"] == {
-        "type": "recursion-limit", "message": "recursion limit of «activity» Deep (3) reached at depth 4",
-        "step": "Recurse", "attempts": 1,
+        "type": "recursion-limit",
+        "message": "recursion limit of «activity» Deep (3) reached at depth 4",
+        "step": "Recurse",
+        "attempts": 1,
     }
 
 
@@ -140,8 +144,9 @@ def test_nested_runs_share_the_resources_and_get_their_paths():
         seen.append(context.current_run())
         await compose.call(inner, state)
 
-    outer = activity([calling(Activity("Middle", CALLEE, [Node("m", middle)], entries=("m",)), name="step")],
-                     entries=("step",), keys=CALLER)
+    outer = activity(
+        [calling(Activity("Middle", CALLEE, [Node("m", middle)], entries=("m",)), name="step")], entries=("step",), keys=CALLER
+    )
     run(outer, path="Main#3")
     assert [(r.path, r.activity, r.depth) for r in seen] == [("Main#3/step", "Middle", 1), ("Main#3/step/m", "Callee", 2)]
     assert seen[0].resources is seen[1].resources and seen[0].resources.closed
@@ -151,8 +156,11 @@ def test_nested_runs_emit_their_events_under_their_own_path():
     seen = record()
     run(activity([calling(callee(writes("i")))], keys=CALLER), path="Main#2")
     assert [(event["type"], event["run_path"], event.get("node")) for event in seen if event["run_path"] == "Main#2/a"] == [
-        ("run_started", "Main#2/a", None), ("node_started", "Main#2/a", "i"), ("node_finished", "Main#2/a", "i"),
-        ("state", "Main#2/a", None), ("run_finished", "Main#2/a", None),
+        ("run_started", "Main#2/a", None),
+        ("node_started", "Main#2/a", "i"),
+        ("node_finished", "Main#2/a", "i"),
+        ("state", "Main#2/a", None),
+        ("run_finished", "Main#2/a", None),
     ]
     nested = [event for event in seen if event["run_path"] == "Main#2/a"]
     assert {event["activity"] for event in nested} == {"Callee"}
@@ -185,8 +193,14 @@ def test_team_workers_report_their_steps_with_the_team_and_the_item_path():
     keys = table([Key("items", ["p", "q"]), Key("item", None)])
     run(Activity("Main", keys, [Node("lead", lead, id="node_lead")], entries=("lead",)))
     workers = [(event["type"], event["run_path"]) for event in seen if event.get("team") == "crew"]
-    assert sorted(workers) == sorted([("node_started", "Main#1/crew[0]/w"), ("node_finished", "Main#1/crew[0]/w"),
-                                      ("node_started", "Main#1/crew[1]/w"), ("node_finished", "Main#1/crew[1]/w")])
+    assert sorted(workers) == sorted(
+        [
+            ("node_started", "Main#1/crew[0]/w"),
+            ("node_finished", "Main#1/crew[0]/w"),
+            ("node_started", "Main#1/crew[1]/w"),
+            ("node_finished", "Main#1/crew[1]/w"),
+        ]
+    )
     assert all(event["node"] == "node_w" for event in seen if event.get("team") == "crew")
 
 
@@ -362,10 +376,14 @@ def test_map_items_have_their_own_paths_and_a_call_worker_is_that_run():
         return {}
 
     run_crew(mapped(Node("sub", worker)), {"items": ["p", "q"]})
-    assert sorted(seen) == sorted([
-        ("Main#1/crew[0]/sub", "p"), ("Main#1/crew[0]/sub", "item"),
-        ("Main#1/crew[1]/sub", "q"), ("Main#1/crew[1]/sub", "item"),
-    ])
+    assert sorted(seen) == sorted(
+        [
+            ("Main#1/crew[0]/sub", "p"),
+            ("Main#1/crew[0]/sub", "item"),
+            ("Main#1/crew[1]/sub", "q"),
+            ("Main#1/crew[1]/sub", "item"),
+        ]
+    )
 
 
 def test_a_failing_worker_fails_the_team_step_and_cancels_the_other_items():
@@ -404,9 +422,7 @@ def test_a_map_counts_each_item_and_worker_and_the_aggregation_against_the_teams
     workers = (Node("w", lambda state: {}), Node("v", lambda state: {}))
     assert run_crew(mapped(*workers, max_steps=7), {"items": [1, 2, 3]})["error"] == {}  # 3 x 2 + 1
     out = run_crew(mapped(*workers, max_steps=6), {"items": [1, 2, 3]})
-    assert out["error"]["message"] == (
-        "team crew reached its step limit (6 steps). Raise the team's max steps, or check its rounds."
-    )
+    assert out["error"]["message"] == ("team crew reached its step limit (6 steps). Raise the team's max steps, or check its rounds.")
 
 
 def in_turn(name):
@@ -428,22 +444,30 @@ def test_a_sequential_team_takes_each_worker_once_in_order_and_each_sees_the_las
 
 def test_a_hierarchical_lead_picks_until_finish():
     picks = iter(["b", "b", "a", "FINISH"])
-    team = Team("crew", "hierarchical", workers=[in_turn("a"), in_turn("b")], aggregate=aggregate,
-                supervisor=lambda state: {"team_next": next(picks)}, max_steps=11)
+    team = Team(
+        "crew",
+        "hierarchical",
+        workers=[in_turn("a"), in_turn("b")],
+        aggregate=aggregate,
+        supervisor=lambda state: {"team_next": next(picks)},
+        max_steps=11,
+    )
     assert run_crew(team)["log"] == ["b", "b", "a"]
 
 
 def test_a_team_stops_at_its_own_step_limit():
-    team = Team("crew", "hierarchical", workers=[in_turn("a")], aggregate=aggregate,
-                supervisor=lambda state: {"team_next": "a"}, max_steps=7)
+    team = Team(
+        "crew", "hierarchical", workers=[in_turn("a")], aggregate=aggregate, supervisor=lambda state: {"team_next": "a"}, max_steps=7
+    )
     assert run_crew(team)["error"]["message"] == (
         "team crew reached its step limit (7 steps). Raise the team's max steps, or check its rounds."
     )
 
 
 def test_a_supervisor_cannot_choose_a_stranger():
-    team = Team("crew", "hierarchical", workers=[in_turn("a")], aggregate=aggregate,
-                supervisor=lambda state: {"team_next": "zzz"}, max_steps=7)
+    team = Team(
+        "crew", "hierarchical", workers=[in_turn("a")], aggregate=aggregate, supervisor=lambda state: {"team_next": "zzz"}, max_steps=7
+    )
     assert "'zzz'" in run_crew(team)["error"]["message"]
 
 

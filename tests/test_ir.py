@@ -54,7 +54,7 @@ def test_the_golden_is_valid():
 def test_a_wrong_version_says_what_to_do():
     model = golden_model()
     model["ir_version"] = 2
-    with pytest.raises(IrError, match="IR version 2.*reads version 1.*Export the package again"):
+    with pytest.raises(IrError, match=r"IR version 2.*reads version 1.*Export the package again"):
         check(model)
 
 
@@ -73,8 +73,27 @@ def test_an_invalid_model_names_each_problem_by_its_path():
 def test_every_step_kind_of_the_schema_has_a_node_definition_with_the_envelope():
     defs = schema()["$defs"]
     kinds = {defs[r["$ref"].split("/")[-1]]["properties"]["kind"]["const"] for r in defs["Node"]["oneOf"]}
-    assert {"fork", "join", "merge", "flow_final", "activity_final", "router", "pass", "agent", "assign", "code", "raise",
-            "approval", "read_resource", "call_tool", "get_prompt", "send_signal", "wait", "call", "team"} == kinds
+    assert {
+        "fork",
+        "join",
+        "merge",
+        "flow_final",
+        "activity_final",
+        "router",
+        "pass",
+        "agent",
+        "assign",
+        "code",
+        "raise",
+        "approval",
+        "read_resource",
+        "call_tool",
+        "get_prompt",
+        "send_signal",
+        "wait",
+        "call",
+        "team",
+    } == kinds
 
 
 # --- the loader on the golden ---------------------------------------------------------------------------------------
@@ -90,8 +109,9 @@ def load_golden(monkeypatch, handlers=None):
     monkeypatch.syspath_prepend(str(GOLDEN))
     expressions = importlib.import_module("milestone_committer.expressions")
     registry = handlers or STUBS
-    manifest = build(golden_model(), package="milestone_committer", folder=str(GOLDEN_PACKAGE), expressions=expressions,
-                     scripted=True, handlers=registry)
+    manifest = build(
+        golden_model(), package="milestone_committer", folder=str(GOLDEN_PACKAGE), expressions=expressions, scripted=True, handlers=registry
+    )
     forget_package()
     return manifest
 
@@ -141,9 +161,16 @@ def test_the_golden_builds_its_graph(monkeypatch):
             "end_1": ("control", "flow_final", "node_000000000008", "End 1"),
         },
         "edges": [
-            ("approve_commit", "approved"), ("approved", "commit_changes"), ("approved", "end_1"), ("commit_changes", "end_1"),
-            ("commit_writer", "approve_commit"), ("get_git_status", "read_todo_md"), ("milestone_matcher", "open_items"),
-            ("open_items", "commit_writer"), ("open_items", "warn_about_open_items"), ("read_todo_md", "milestone_matcher"),
+            ("approve_commit", "approved"),
+            ("approved", "commit_changes"),
+            ("approved", "end_1"),
+            ("commit_changes", "end_1"),
+            ("commit_writer", "approve_commit"),
+            ("get_git_status", "read_todo_md"),
+            ("milestone_matcher", "open_items"),
+            ("open_items", "commit_writer"),
+            ("open_items", "warn_about_open_items"),
+            ("read_todo_md", "milestone_matcher"),
             ("warn_about_open_items", "end_1"),
         ],
         "routes": ["approved", "open_items"],
@@ -151,9 +178,17 @@ def test_the_golden_builds_its_graph(monkeypatch):
         "max_steps": 50,
         "regions": (),
         "keys": {
-            "changed_files": ([], *last[1:]), "diff_summary": last, "repo_root": last, "todo_content": last, "milestone": last,
-            "done_items": ([], *last[1:]), "open_items": ([], *last[1:]), "warning": last, "commit_message": last,
-            "approval": last, "commit_sha": last,
+            "changed_files": ([], *last[1:]),
+            "diff_summary": last,
+            "repo_root": last,
+            "todo_content": last,
+            "milestone": last,
+            "done_items": ([], *last[1:]),
+            "open_items": ([], *last[1:]),
+            "warning": last,
+            "commit_message": last,
+            "approval": last,
+            "commit_sha": last,
         },
     }
 
@@ -198,7 +233,7 @@ def test_a_key_read_of_a_key_the_activity_lacks_is_refused_at_load(monkeypatch):
     model = golden_model()
     model["activities"][0]["nodes"][1]["inputs"][0]["value"]["key"] = "nope"
     monkeypatch.syspath_prepend(str(GOLDEN))
-    with pytest.raises(IrError, match="Read TODO.md: nope"):
+    with pytest.raises(IrError, match=r"Read TODO\.md: nope"):
         build(model, package="milestone_committer", folder=str(GOLDEN_PACKAGE), handlers=STUBS)
 
 
@@ -243,7 +278,7 @@ def test_a_literal_is_copied_on_every_read():
 
 def test_an_expression_calls_its_function_and_an_unknown_one_fails_at_compile_time():
     assert compile_value({"kind": "expr", "id": "e_1"}, Exprs)({"a": 1}) == 2
-    with pytest.raises(ValueRefError, match="expressions.py has no function e_9"):
+    with pytest.raises(ValueRefError, match=r"expressions\.py has no function e_9"):
         compile_value({"kind": "expr", "id": "e_9"}, Exprs)
 
 
@@ -286,7 +321,7 @@ def test_assign_lines_see_the_lines_above_them_and_write_their_last_values():
 
 
 def test_assign_writes_an_append_key_as_one_item():
-    step = assign_step([{"key": "log", "value": {"kind": "lit", "value": "x"}, "text": "log = \"x\""}], [Key("log", [], reducer="append")])
+    step = assign_step([{"key": "log", "value": {"kind": "lit", "value": "x"}, "text": 'log = "x"'}], [Key("log", [], reducer="append")])
     assert step({"log": ["a"]}) == {"log": ["x"]}
 
 
@@ -326,7 +361,8 @@ def test_block_references_keep_the_exact_token():
     from mbse_runtime.ir.text import block_references
 
     assert block_references("max {{ Openclaw Json . max_spawn_depth }}") == [
-        ("{{ Openclaw Json . max_spawn_depth }}", "Openclaw Json", "max_spawn_depth")]
+        ("{{ Openclaw Json . max_spawn_depth }}", "Openclaw Json", "max_spawn_depth")
+    ]
 
 
 def test_a_model_without_activities_loads_and_runs_nothing(monkeypatch):

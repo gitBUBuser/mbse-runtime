@@ -8,6 +8,7 @@ it listens, checks the hello and its token, collects the events and sends comman
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import signal
@@ -97,10 +98,10 @@ class FakeIde:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise AssertionError(f"not reached; events: {[e['type'] for e in self.events]}")
-            try:  # woken by a message, or after a moment for a condition outside the channel (a file)
+            with contextlib.suppress(
+                asyncio.TimeoutError
+            ):  # woken by a message, or after a moment for a condition outside the channel (a file)
                 await asyncio.wait_for(self._changed.wait(), min(remaining, 0.05))
-            except asyncio.TimeoutError:
-                pass
 
     def of(self, kind: str) -> list[dict[str, Any]]:
         return [event for event in self.events if event["type"] == kind]
@@ -137,8 +138,10 @@ def waiting_program(cleaned: list[str], started: asyncio.Event | None = None) ->
     keys = table([Key("log", [], reducer="append"), Key("payload", None)])
     main = Activity("Main", keys, [Node("wait", wait, id="node_wait")], entries=("wait",))
     other = Activity("Other", keys, [Node("got", got, id="node_got")], entries=("got",))
-    plans = (ActivityPlan("Main", main, start=True),
-             ActivityPlan("Other", other, triggers=(OnSignal("go", payload_key="payload", id="trig_go"),)))
+    plans = (
+        ActivityPlan("Main", main, start=True),
+        ActivityPlan("Other", other, triggers=(OnSignal("go", payload_key="payload", id="trig_go"),)),
+    )
     return Manifest("demo", plans)
 
 
@@ -151,8 +154,13 @@ def test_a_small_event_is_one_json_line_as_it_is():
 
 
 def test_an_event_over_the_cap_keeps_its_fields_and_cuts_its_largest_values():
-    event = {"type": "state", "seq": 9, "run_path": "Main#1", "activity": "Main",
-             "values": {"small": 1, "big": "x" * 50_000, "nested": {"also": ["y" * 30_000]}}}
+    event = {
+        "type": "state",
+        "seq": 9,
+        "run_path": "Main#1",
+        "activity": "Main",
+        "values": {"small": 1, "big": "x" * 50_000, "nested": {"also": ["y" * 30_000]}},
+    }
     line, cut = ide.encode(event, limit=10_000)
     shown = json.loads(line)
     assert cut and len(line.encode()) <= 10_000
@@ -409,7 +417,8 @@ def test_a_stop_closes_the_runs_mcp_servers(tmp_path, monkeypatch):
     pytest.importorskip("mcp")
     script = tmp_path / "srv.py"
     pid_file = tmp_path / "pid.txt"
-    script.write_text(textwrap.dedent('''
+    script.write_text(
+        textwrap.dedent("""
         import os, sys
         from mcp.server.fastmcp import FastMCP
         open(os.environ["PID_FILE"], "w").write(str(os.getpid()))
@@ -420,7 +429,9 @@ def test_a_stop_closes_the_runs_mcp_servers(tmp_path, monkeypatch):
             return "v1"
 
         app.run("stdio")
-    '''), encoding="utf-8")
+    """),
+        encoding="utf-8",
+    )
     cleaned: list[str] = []
 
     async def reading(state: dict[str, Any]) -> dict[str, Any]:
@@ -500,7 +511,7 @@ def test_the_ide_mode_comes_from_the_flag_or_the_environment(monkeypatch):
 
 # --- a terminal: signals --------------------------------------------------------------------------------------------
 
-PROGRAM = '''
+PROGRAM = """
 import asyncio, sys
 from mbse_runtime import Activity, ActivityPlan, Key, Manifest, Node
 from mbse_runtime.cli import main
@@ -515,7 +526,7 @@ async def wait(state):
 
 act = Activity("Main", table([Key("x", 0)]), [Node("wait", wait)], entries=("wait",))
 main(Manifest("demo", (ActivityPlan("Main", act, start=True),)), sys.argv[1:])
-'''
+"""
 
 
 def stop_signals() -> list[Any]:
@@ -532,9 +543,16 @@ def test_a_signal_from_a_terminal_stops_the_program_cleanly_and_it_exits_0(tmp_p
     env = {key: value for key, value in os.environ.items() if not key.startswith("MBSE_")}
     env.update(PYTHONPATH=str(SRC), MBSE_CONFIG=str(tmp_path / "none.toml"), PYTHONUNBUFFERED="1")
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
-    child = subprocess.Popen([sys.executable, str(script), "--events", str(events)], cwd=tmp_path, env=env,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             creationflags=flags)
+    child = subprocess.Popen(
+        [sys.executable, str(script), "--events", str(events)],
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=flags,
+    )
     lines: list[str] = []
     reader = threading.Thread(target=lambda: lines.extend(child.stderr), daemon=True)  # type: ignore[arg-type]
     reader.start()
