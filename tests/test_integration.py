@@ -272,7 +272,7 @@ def test_a_failure_withdraws_the_questions_of_the_steps_it_cancels(out):
         await approvals.ask("node_ok", "Approve", "Go on?")
 
     async def broken(state):
-        await until(lambda: approvals.pending())
+        await until(approvals.pending)
         raise RuntimeError("broke")
 
     act = Activity("Main", main_keys(), [Node("approve", approve), Node("broken", broken)], entries=("approve", "broken"))
@@ -321,7 +321,7 @@ def test_allow_always_reaches_the_memory_key_and_is_not_asked_again(out, reducer
     async def go():
         main = runner.ActivityRunner(current(), "Main", act)
         task = asyncio.create_task(main.run())
-        await until(lambda: approvals.pending())
+        await until(approvals.pending)
         [request] = approvals.pending()
         assert request.key == ("Main#1", "node_agent0", 1)
         ide.command(current(), "answer", {"request": request.id, "answer": "allow always"})
@@ -341,7 +341,7 @@ def test_a_tool_gate_that_asks_does_not_restart_the_step_count(out, limit, fails
 
     async def go():
         task = asyncio.create_task(runner.ActivityRunner(current(), "Main", act).run())
-        await until(lambda: approvals.pending())
+        await until(approvals.pending)
         approvals.answer(approvals.pending()[0].id, "allow always", channel="ide")
         await asyncio.wait_for(task, 10)
 

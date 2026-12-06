@@ -15,7 +15,7 @@ import os
 import subprocess
 import sys
 import textwrap
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +33,7 @@ def code_step(
     title: str | None = None,
     form: str = "pins",
     inputs: list[dict[str, Any]] | None = None,
-    outputs: list[tuple[str, str]] = (),
+    outputs: Sequence[tuple[str, str]] = (),
     module: str | None = None,
     function: str | None = None,
     **fields: Any,
@@ -181,7 +181,7 @@ def run_module(
     env = {k: v for k, v in os.environ.items() if not k.startswith("MBSE_")}
     env["PYTHONPATH"] = str(SRC)
     command = [sys.executable, "-m", module or package, *([package] if module else []), *args]
-    done = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    done = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
     if check_exit:
         assert done.returncode == 0, done.stderr
     return done

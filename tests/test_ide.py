@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -286,7 +287,7 @@ def test_hello_names_the_protocol_and_the_runtime_then_events_flow_and_commands_
         stop = await fake.request("stop")
         with pytest.raises(Stopped) as stopped:
             await program
-        await fake.until(lambda: fake.closed.is_set())
+        await fake.until(fake.closed.is_set)
         await fake.stop()
         return fake, nope, pause, unknown, stop, stopped.value
 
@@ -400,7 +401,7 @@ def test_a_question_waits_for_the_ide_and_an_answer_over_the_channel_settles_it(
         wrong = await fake.request("answer", {"request": waiting["request"], "answer": "maybe"})
         right = await fake.request("answer", {"request": waiting["request"], "answer": "yes"})
         states = await asyncio.wait_for(program, 20)
-        await fake.until(lambda: fake.closed.is_set())
+        await fake.until(fake.closed.is_set)
         await fake.stop()
         return fake, waiting, wrong, right, states
 
@@ -469,7 +470,9 @@ def test_a_stop_closes_the_runs_mcp_servers(tmp_path, monkeypatch):
 
 def alive(pid: int) -> bool:
     if sys.platform == "win32":
-        listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+        tasklist = shutil.which("tasklist")
+        assert tasklist is not None
+        listed = subprocess.run([tasklist, "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, check=False).stdout
         return str(pid) in listed
     try:
         os.kill(pid, 0)
@@ -554,7 +557,7 @@ def test_a_signal_from_a_terminal_stops_the_program_cleanly_and_it_exits_0(tmp_p
         creationflags=flags,
     )
     lines: list[str] = []
-    reader = threading.Thread(target=lambda: lines.extend(child.stderr), daemon=True)  # type: ignore[arg-type]
+    reader = threading.Thread(target=lambda: lines.extend(child.stderr), daemon=True)
     reader.start()
     try:
         deadline = time.monotonic() + 60

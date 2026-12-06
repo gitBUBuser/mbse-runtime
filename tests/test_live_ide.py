@@ -64,7 +64,7 @@ def test_a_question_inside_calls_names_the_call_steps_from_the_outside_in(live):
 
     async def scenario():
         task = asyncio.create_task(scheduler_run(activity([Node("a", outer_step, id="call-middle")]), "Main#1"))
-        await until(lambda: approvals.pending())
+        await until(approvals.pending)
         request = approvals.pending()[0]
         assert request.calls == ("call-middle", "call-inner")
         assert request.key[0] == "Main#1/a/call_inner"
@@ -79,7 +79,7 @@ def test_a_question_inside_calls_names_the_call_steps_from_the_outside_in(live):
 def test_a_top_level_question_names_no_calls(live):
     async def scenario():
         task = asyncio.create_task(scheduler_run(activity([asking()], entries=("approve",)), "Main#1"))
-        await until(lambda: approvals.pending())
+        await until(approvals.pending)
         ide.command(current(), "answer", {"request": approvals.pending()[0].id, "answer": "ok"})
         await task
 
@@ -166,7 +166,7 @@ def test_a_stale_answer_is_rejected_with_an_event_and_answers_nothing(live):
     async def scenario():
         context.RUN.set(context.RunInfo("Main#1", "Main"))
         task = asyncio.create_task(approvals.ask("n", "N", "q?"))
-        await until(lambda: approvals.pending())
+        await until(approvals.pending)
         request_id = approvals.pending()[0].id
         assert ide.command(current(), "answer", {"request": request_id, "answer": "first"}) == {"outcome": "answered"}
         with pytest.raises(ide.RpcError) as refused:  # the error reply
@@ -184,7 +184,7 @@ def test_an_answer_from_another_channel_settles_the_ides_question(live):
     async def scenario():
         context.RUN.set(context.RunInfo("Main#1", "Main"))
         task = asyncio.create_task(approvals.ask("n", "N", "q?"))
-        await until(lambda: approvals.pending())
+        await until(approvals.pending)
         request_id = approvals.pending()[0].id
         assert approvals.answer(request_id, "yes", channel="webhook", by="ann") == "answered"
         return await task, request_id

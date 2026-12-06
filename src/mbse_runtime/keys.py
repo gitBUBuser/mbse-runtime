@@ -10,9 +10,10 @@ from __future__ import annotations
 import copy
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
-REDUCERS = ("last", "append", "merge")
+Reducer = Literal["last", "append", "merge"]
+REDUCERS: tuple[Reducer, ...] = ("last", "append", "merge")
 
 
 @dataclass(frozen=True)
@@ -55,7 +56,8 @@ def apply_write(key: Key | None, current: Any, value: Any) -> Any:
         items = list(current or []) + list(value or [])
         return items[-key.window :] if key.window > 0 else items
     if key.reducer == "merge":
-        return {**(current or {}), **(value or {})}
+        merged: dict[str, Any] = {**(current or {}), **(value or {})}
+        return merged
     raise ValueError(f"unknown reducer {key.reducer!r} of key {key.name!r}")
 
 
@@ -63,8 +65,29 @@ def apply_payload(key: Key | None, current: Any, value: Any) -> Any:
     """A trigger's payload written to a key when a run starts: an append key gets it as one item, a merge key
     merges a dict, any other key takes it."""
     if key is not None and key.reducer == "append":
-        items = [*(current or []), value]
+        items: list[Any] = [*(current or []), value]
         return items[-key.window :] if key.window > 0 else items
     if key is not None and key.reducer == "merge" and isinstance(value, dict):
-        return {**(current or {}), **value}
+        merged: dict[str, Any] = {**(current or {}), **value}
+        return merged
     return value
+
+
+def is_append(keys: Mapping[str, Key], name: str | None) -> bool:
+    """True when `name` is a declared append key in `keys`."""
+    if name is None:
+        return False
+    found = keys.get(name)
+    return found is not None and found.reducer == "append"
+
+
+def wrap_write(keys: Mapping[str, Key], name: str, value: Any) -> Any:
+    """Wraps `value` in a one-item list when `name` is an append key, otherwise returns `value` unchanged."""
+    return [value] if is_append(keys, name) else value
+
+
+def write_entry(keys: Mapping[str, Key], name: str | None, value: Any) -> dict[str, Any]:
+    """Single-key step update dict (`{}` when `name` is None, wrapping append-key writes in a list)."""
+    if name is None:
+        return {}
+    return {name: wrap_write(keys, name, value)}

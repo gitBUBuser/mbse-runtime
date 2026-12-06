@@ -342,7 +342,14 @@ def test_importing_the_runtime_and_an_offline_run_with_a_tool_never_import_pydan
     env = {k: v for k, v in os.environ.items() if not k.startswith("MBSE_")}
     env["PYTHONPATH"] = str(SRC)
     done = subprocess.run(
-        [sys.executable, "-c", BLOCKED_RUN], cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60
+        [sys.executable, "-c", BLOCKED_RUN],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=False,
     )
     assert done.returncode == 0 and "NO-PYDANTIC-OK" in done.stderr, done.stderr
     assert json.loads(done.stdout)["text"] == "done"

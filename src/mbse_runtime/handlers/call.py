@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from mbse_runtime import compose
+from mbse_runtime import keys as keys_mod
 from mbse_runtime.handlers import LoadContext, StepFunction
 from mbse_runtime.ir.values import compile_value
 
@@ -47,14 +48,15 @@ def step(spec: Mapping[str, Any], load: LoadContext) -> StepFunction:
         (arg["param"], compile_value(arg["value"], load.expressions, where=f"{spec['title']}: arguments.{arg['param']}"))
         for arg in spec["args"]
     ]
-    results = [(r["key"], r["param"], r["key"] in load.keys and load.keys[r["key"]].reducer == "append") for r in spec["results"]]
+    results = [(r["key"], r["param"]) for r in spec["results"]]
+    keys = load.keys
     options: dict[str, Any] = {"max_depth": spec["max_depth"], "recursive": spec["recursive"]}
 
     async def call(state: Mapping[str, Any]) -> dict[str, Any]:
         args = {param: value(state) for param, value in arguments}
         update, final = await compose.call(activities[activity_id], state, args=args, **options)
-        for key, param, append in results:
-            update[key] = [final.get(param)] if append else final.get(param)
+        for key, param in results:
+            update[key] = keys_mod.wrap_write(keys, key, final.get(param))
         return update
 
     return call

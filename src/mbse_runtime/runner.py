@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("mbse_runtime.runner")
 
+TRIGGER_QUEUE_MAX = 1024  # bounded trigger & signal queues so floods cannot exhaust memory
+
 
 class ActivityRunner:
     """Runs one activity on the runtime `rt`: one run per trigger firing. `run` defaults to `scheduler.run_activity`.
@@ -89,6 +91,19 @@ class ActivityRunner:
         finally:
             rt.debug.settle(delivery)  # a run that never reached a gate: nothing waits for it any more
 
+    def _prepare_run_state(self, updates: Mapping[str, Any] | None) -> None:
+        if self.runs == 1:  # what an earlier process (or runner) left in the store, when the store keeps it
+            kept = self.rt.store.load_activity(self.name)
+            if kept is not None:
+                self.state = kept
+        elif self.runs > 1:
+            for name, key in self.keys.items():
+                if key.per_run and name in self.state:
+                    self.state[name] = copy.deepcopy(key.default)
+        for name, value in (updates or {}).items():
+            self.state[name] = keys_mod.apply_payload(self.keys.get(name), self.state.get(name), value)
+        self._keep()
+
     async def _one_run(
         self, updates: Mapping[str, Any] | None, entry: Sequence[str] | None, trigger: str, delivery: Delivery | None
     ) -> bool:
@@ -98,19 +113,9 @@ class ActivityRunner:
             if limit and self.runs >= limit:
                 return False
             self.runs += 1
-            if self.runs == 1:  # what an earlier process (or runner) left in the store, when the store keeps it
-                kept = rt.store.load_activity(self.name)
-                if kept is not None:
-                    self.state = kept
-            if self.runs > 1:
-                for name, key in self.keys.items():
-                    if key.per_run and name in self.state:
-                        self.state[name] = copy.deepcopy(key.default)
-            for name, value in (updates or {}).items():
-                self.state[name] = keys_mod.apply_payload(self.keys.get(name), self.state.get(name), value)
-            self._keep()
+            self._prepare_run_state(updates)
             if self.announce:
-                print(f"[{self.name}] run {self.runs} started", file=sys.stderr)
+                sys.stderr.write(f"[{self.name}] run {self.runs} started\n")
             rt.list_overrides(self)
             path = f"{self.name}#{self.runs}"
             info = RunInfo(path=path, activity=self.name)
@@ -136,7 +141,7 @@ class ActivityRunner:
                 # A per-run budget ends this run only. self.state keeps its value from before the run, as after any
                 # failed run: the run's own writes are lost.
                 except RunBudgetExceeded as error:
-                    print(f"[{self.name}] run {self.runs} stopped: {error}", file=sys.stderr)
+                    sys.stderr.write(f"[{self.name}] run {self.runs} stopped: {error}\n")
                     rt.stopped_runs.append(f"{path}: {error}")
                     rt.events.emit(
                         "run_finished", run_path=path, activity=self.name, run=self.runs, state=dict(self.state), error=str(error)
@@ -219,20 +224,21 @@ async def supervise(runner: ActivityRunner, jobs: Sequence[Any]) -> None:
     tasks = [asyncio.ensure_future(job) for job in jobs]
     if not tasks:
         return
-    everything = asyncio.gather(*tasks)
+    everything = asyncio.ensure_future(scheduler.gather_or_cancel(tasks))
     finished = asyncio.ensure_future(runner.done.wait())
     ended_here = False
     try:
         await asyncio.wait([everything, finished], return_when=asyncio.FIRST_COMPLETED)
     finally:  # also when the program is stopped: the jobs end with it, their `finally` blocks run
         finished.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await finished
         if not everything.done():
             ended_here = True
             everything.cancel()  # e.g. listeners that would wait forever
             with contextlib.suppress(asyncio.CancelledError):
                 await everything
     if not ended_here and (exc := everything.exception()) is not None:
-        # A run failed. gather() does not cancel the other jobs: the program's end does.
         raise exc
 
 
@@ -263,7 +269,7 @@ class SignalBus:
 
     def listen(self, signal: str, trigger: bool = False) -> asyncio.Queue[Any]:
         """Subscribes a trigger or wait to a signal; every send lands in the queue (a trigger's as a `Delivery`)."""
-        queue: asyncio.Queue[Any] = asyncio.Queue()
+        queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=TRIGGER_QUEUE_MAX)
         self._listeners.setdefault(signal, []).append(queue)
         if trigger:
             self._triggers.add(id(queue))
@@ -282,7 +288,7 @@ class SignalBus:
     def send(self, signal: str, payload: Any = None) -> None:
         """Delivers the signal to every trigger and wait listening for it right now. Nothing is buffered: a signal
         nobody listens for is lost."""
-        print(f"[signal] {signal} {json.dumps(payload, default=str)}", file=sys.stderr)
+        sys.stderr.write(f"[signal] {signal} {json.dumps(payload, default=str)}\n")
         listeners = self._listeners.get(signal, [])
         self._rt.events.emit("signal_sent", signal=signal, payload=payload, listeners=len(listeners))
         run, node = context.current_run(), context.current_node()
@@ -291,9 +297,16 @@ class SignalBus:
             if id(queue) in self._triggers:
                 delivery = Delivery(signal, payload, origin)
                 self._rt.debug.sent(delivery, origin)
-                queue.put_nowait(delivery)
+                try:
+                    queue.put_nowait(delivery)
+                except asyncio.QueueFull:
+                    self._rt.debug.settle(delivery)
+                    log.warning("signal trigger queue full for %s; dropping delivery", signal)
             else:
-                queue.put_nowait(payload)
+                try:
+                    queue.put_nowait(payload)
+                except asyncio.QueueFull:
+                    log.warning("signal wait queue full for %s; dropping payload", signal)
 
     async def next(self, signal: str) -> Any:
         """A wait inside a flow: returns the payload of the next time the signal is sent."""

@@ -8,9 +8,11 @@ import json
 import logging
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
+from typing import Any
 
 import pytest
 
@@ -35,6 +37,7 @@ def probe(mode: str, **env: str) -> subprocess.CompletedProcess[str]:
         encoding="utf-8",
         timeout=180,
         cwd=HERE,
+        check=False,
     )
     assert run.returncode == 0, run.stderr
     return run
@@ -119,3 +122,164 @@ def test_the_benchmark_has_a_recorded_baseline():
     baseline = json.loads((HERE.parent / "benchmarks" / "baseline.json").read_text(encoding="utf-8"))
     assert len(baseline["scenarios"]) == 12
     assert all(entry["ms"] > 0 and entry["steps"] > 0 for entry in baseline["scenarios"].values())
+
+
+def test_public_repository_hygiene():
+    """Generic public hygiene: no OS home paths, no secret tokens, no blanket noqa, no type-ignore comments."""
+    repo_root = HERE.parent
+    skip_dirs = {".git", ".venv", ".pytest_cache", ".ruff_cache", ".basedpyright", "__pycache__", "build", "dist"}
+    # Build patterns dynamically so this check never matches itself.
+    home_patterns = [
+        ("windows-home", re.compile("C:" + r"[/\\]" + "Users" + r"[/\\]", re.IGNORECASE)),
+        ("macos-home", re.compile(r"(?<![A-Za-z0-9_])/" + "Users/[A-Za-z0-9._-]+/")),
+        ("linux-home", re.compile(r"(?<![A-Za-z0-9_])/" + "home/[A-Za-z0-9._-]+/")),
+    ]
+    secret_patterns = [
+        ("anthropic-key", re.compile("sk-" + "ant-[A-Za-z0-9_-]{8,}")),
+        ("api-key", re.compile("sk-" + "[A-Za-z0-9]{20,}")),
+        ("github-token", re.compile("ghp" + "_[A-Za-z0-9]{20,}")),
+        ("aws-key", re.compile("AKI" + "A[0-9A-Z]{16}")),
+        ("private-key", re.compile("BEGIN [A-Z ]*" + "PRIVATE KEY")),
+    ]
+    blanket_noqa = re.compile(r"#\s*" + "noqa" + r"\s*(?:#.*)?$")
+    type_ignore = re.compile(r"#\s*" + "type:" + r"\s*ignore\b|#\s*" + "pyright:" + r"\s*ignore\b")
+
+    issues: list[str] = []
+    for path in sorted(repo_root.rglob("*")):
+        rel = path.relative_to(repo_root)
+        if any(part in skip_dirs or part.endswith(".egg-info") for part in rel.parts) or not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        rel_str = rel.as_posix()
+        is_python = path.suffix == ".py"
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for name, pat in (*home_patterns, *secret_patterns):
+                if pat.search(line):
+                    issues.append(f"{rel_str}:{lineno}: {name}")
+            if is_python and blanket_noqa.search(line):
+                issues.append(f"{rel_str}:{lineno}: blanket noqa")
+            if is_python and type_ignore.search(line):
+                issues.append(f"{rel_str}:{lineno}: ignore comment")
+
+    assert not issues, "Public repository hygiene violations:\n" + "\n".join(issues)
+
+
+def test_audit_file_writes_do_not_block_the_event_loop(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+    """Slow audit file writes run off the event loop while keeping all lines in order."""
+    import builtins
+
+    from mbse_runtime import Runtime, approvals
+
+    audit_file = tmp_path / "audit.jsonl"
+    monkeypatch.setenv("MBSE_APPROVAL_AUDIT_FILE", str(audit_file))
+    monkeypatch.setenv("MBSE_APPROVAL", "yes")
+    real_open = builtins.open
+
+    def slow_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if str(file) == str(audit_file) and (args[:1] == ("a",) or kwargs.get("mode") == "a"):
+            time.sleep(0.15)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", slow_open)
+
+    async def scenario() -> tuple[Any, int]:
+        rt = Runtime()
+        ticks = 0
+
+        async def run_and_flush() -> Any:
+            value = await approvals.ask("n1", "Approve", "ok?")
+            await rt.approvals.flush_audit()
+            return value
+
+        with rt.activate():
+            task = asyncio.create_task(run_and_flush())
+            while not task.done():
+                await asyncio.sleep(POLL)
+                ticks += 1
+            result = await task
+        rt.close()
+        return result, ticks
+
+    result, ticks = asyncio.run(scenario())
+    assert result == "yes"
+    assert ticks >= 2
+    lines = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines()]
+    assert [line["type"] for line in lines] == ["approval_requested", "approval_answered"]
+
+
+def test_sync_capability_functions_do_not_block_the_event_loop() -> None:
+    """Sync resource and prompt capability functions execute off the event loop."""
+    from mbse_runtime import Runtime
+    from mbse_runtime.handlers import LoadContext, capability
+
+    def slow_resource(item: str = "") -> str:
+        time.sleep(0.25)
+        return f"res:{item}"
+
+    class FakeCode:
+        def resource(self, _cap: Any) -> Any:
+            return slow_resource
+
+    model = {
+        "capabilities": [{"id": "c1", "kind": "resource", "name": "r", "parameters": {"properties": {"item": {"type": "string"}}}}],
+    }
+    load = LoadContext("pkg", ".", model, {"name": "Main"}, table([Key("out", ""), Key("item", "a")]), code=FakeCode())
+    step = capability.build_read(
+        {"title": "Read", "key": "out", "uri": "mem://{item}", "bindings": {}, "source": {"capability": "c1"}},
+        load,
+    )
+
+    async def scenario() -> tuple[Any, int]:
+        rt = Runtime()
+        ticks = 0
+        with rt.activate():
+            out = step({"item": "x"})
+            assert out is not None and not isinstance(out, dict)
+            task = asyncio.ensure_future(out)
+            while not task.done():
+                await asyncio.sleep(POLL)
+                ticks += 1
+            result = await task
+        rt.close()
+        return result, ticks
+
+    result, ticks = asyncio.run(scenario())
+    assert result == {"out": "res:x"}
+    assert ticks >= 2
+
+
+def test_failed_program_leaves_no_leaked_tasks_or_webhook_sockets() -> None:
+    """A failing triggered program cancels sibling triggers and stops even lazily started webhook servers."""
+    from mbse_runtime import Runtime
+    from mbse_runtime.program import ActivityPlan, Every, Webhook
+
+    def boom(_state: Any) -> dict[str, Any]:
+        raise RuntimeError("step exploded")
+
+    async def scenario() -> tuple[set[asyncio.Task[Any]], tuple[str, int] | None]:
+        rt = Runtime()
+        activity = Activity(
+            "Main",
+            table([Key("x", 0)]),
+            [Node("boom", boom)],
+            entries=("boom",),
+        )
+        manifest = Manifest(
+            "leak_check",
+            (ActivityPlan("Main", activity, start=True, triggers=(Every(60.0), Webhook("/hook"))),),
+        )
+        before_tasks = set(asyncio.all_tasks())
+        await rt.webhooks.ensure_serving()
+        assert rt.webhooks.address is not None
+        with pytest.raises(RuntimeError, match="step exploded"):
+            await rt.run_program(manifest)
+        await asyncio.sleep(0)
+        after_tasks = set(asyncio.all_tasks()) - before_tasks
+        return after_tasks, rt.webhooks.address
+
+    leaked_tasks, webhook_addr = asyncio.run(scenario())
+    assert leaked_tasks == set()
+    assert webhook_addr is None

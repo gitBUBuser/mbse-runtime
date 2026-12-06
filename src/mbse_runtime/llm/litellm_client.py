@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The live client: any provider through LiteLLM (`provider/model` names, provider environment variables).
 
-`litellm` is imported on first use only. Rules (plan: LLM and tool layer):
+`litellm` is imported on first use only. Call rules:
 - never `fallbacks=` (LiteLLM reads that name for its own feature; the runtime's chain is in `fallbacks.py`);
 - never a forced `tool_choice` (several current models answer 400);
 - structured output through `response_format` with the agent's JSON Schema, the answer checked with
@@ -17,10 +17,11 @@ import gc
 import json
 import logging
 import re
+import sys
 from collections.abc import Callable
 from typing import Any
 
-from mbse_runtime import failures
+from mbse_runtime import context, failures
 from mbse_runtime.errors import LlmError
 from mbse_runtime.llm import schema as answers
 from mbse_runtime.llm.config import normalize_model
@@ -30,6 +31,7 @@ from mbse_runtime.toolspec import ToolSpec
 log = logging.getLogger("mbse_runtime.llm")
 
 MAX_TOKENS = 16000  # per answer
+DEFAULT_TIMEOUT = 120.0  # seconds per live LLM call (overridable via MBSE_LLM_TIMEOUT or agent extra)
 
 
 def _litellm() -> Any:
@@ -38,13 +40,21 @@ def _litellm() -> Any:
     return litellm
 
 
+async def _get_litellm() -> Any:
+    """Returns `litellm` directly once imported and initialized, avoiding a thread bounce per call."""
+    loaded = sys.modules.get("litellm")
+    if loaded is not None and hasattr(loaded, "acompletion"):
+        return loaded
+    return await asyncio.to_thread(_litellm)  # the first import takes seconds: never on the event loop
+
+
 def _note_missing_key(litellm: Any, error: BaseException, model: str) -> None:
     """When a model call fails to authenticate because the provider's key is not set, marks the error with the one line
     `main` prints instead of a traceback (`mbse_missing_key`). The error itself is unchanged: its class and category
     stay as they are, so a handler or the fallback chain sees what it saw before. Never reads a key's value."""
     try:
         missing = litellm.validate_environment(model=model).get("missing_keys") or []
-    except Exception:  # a model LiteLLM cannot name the keys of
+    except (KeyError, ValueError, TypeError, AttributeError, LookupError, RuntimeError):  # a model LiteLLM cannot name the keys of
         return
     if missing:
         names = " and ".join(missing)
@@ -64,7 +74,7 @@ def preload() -> None:
 
 async def preload_async() -> None:
     """`preload` on a running event loop: imports LiteLLM in a worker thread, then freezes the heap."""
-    await asyncio.to_thread(_litellm)
+    await _get_litellm()
     gc.collect()
     gc.freeze()
 
@@ -97,7 +107,7 @@ def _usage(response: Any) -> Usage:
     usage = Usage(int(_get(raw, "prompt_tokens", 0) or 0), int(_get(raw, "completion_tokens", 0) or 0), int(cached))
     try:
         usage.cost = float(_litellm().completion_cost(completion_response=response) or 0.0)
-    except Exception:  # a model LiteLLM has no price for
+    except (KeyError, ValueError, TypeError, AttributeError, LookupError, RuntimeError):  # a model LiteLLM has no price for
         usage.cost = 0.0
     return usage
 
@@ -124,10 +134,12 @@ class LiteLLMClient:
         self._extra_for = extra_for
 
     async def _call(self, node: str, model: str, system: str, messages: list[dict[str, Any]], node_id: str = "", **options: Any) -> Any:
-        litellm = await asyncio.to_thread(_litellm)  # the first import takes seconds: never on the event loop
+        litellm = await _get_litellm()
         full = ([{"role": "system", "content": system}] if system else []) + list(messages)
         extra = self._extra_for(node_id or node) if self._extra_for is not None else {}
-        arguments: dict[str, Any] = {"max_tokens": MAX_TOKENS, **extra, **options}
+        current = context.CURRENT.get()
+        timeout = current.config.llm_timeout if current is not None else DEFAULT_TIMEOUT
+        arguments: dict[str, Any] = {"max_tokens": MAX_TOKENS, "timeout": timeout, **extra, **options}
         name = normalize_model(model)
         try:
             return await litellm.acompletion(model=name, messages=full, **arguments)

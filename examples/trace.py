@@ -8,6 +8,7 @@ Steps are shown by their titles from model.json (default: the one package folder
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 from pathlib import Path
@@ -35,7 +36,8 @@ def main(events_path: str, model_path: str | None = None) -> None:
     for event in events:
         kind = event["type"]
         if kind == "error_caught":
-            print(f"{'':<28} caught -> {', '.join(names.get(goto, goto) for goto in event['goto'])}")
+            targets = ", ".join(names.get(str(goto), str(goto)) for goto in event["goto"])
+            print(f"{'':<28} caught -> {targets}")
         elif kind == "node_finished":
             title = names.get(event["node"], event["node"])
             if event["error"]:
@@ -55,5 +57,6 @@ def main(events_path: str, model_path: str | None = None) -> None:
 if __name__ == "__main__":
     if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
-    sys.stdout.reconfigure(encoding="utf-8")
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8")
     main(*sys.argv[1:])

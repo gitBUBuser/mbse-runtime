@@ -30,16 +30,14 @@ import uuid
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
+from mbse_runtime import context
+
 if TYPE_CHECKING:
     from mbse_runtime.runtime import Runtime
 
 log = logging.getLogger("mbse_runtime.hooks")
 
 _STRICT = ("before_tool", "before_llm")  # their errors propagate: a policy that fails must not let the call through
-
-
-def _is_async(fn: Any) -> bool:
-    return inspect.iscoroutinefunction(fn) or (callable(fn) and inspect.iscoroutinefunction(fn.__call__))
 
 
 def load_module(path: str, package: str | None = None) -> ModuleType | None:
@@ -69,23 +67,41 @@ class Hooks:
         self._rt = rt
         self.module: ModuleType | None = None
         self._remove_sink: Any = None
+        self._owned: set[str] = set()  # sys.modules entries created by load_file for this runtime
         # one lock per sync hook: its calls run off the event loop but one at a time, as they did inline (a hook that
         # appends to a file or updates a dict was written for that; parallel branches must not interleave it)
         self._locks: dict[str, threading.Lock] = {}
 
     def load_file(self, path: str, package: str | None = None) -> None:
         """Loads `path` as this runtime's hooks module; a missing file means no hooks."""
-        self.use(load_module(path, package))
+        module = load_module(path, package)
+        if module is not None:
+            self._owned.add(module.__name__)
+        self.use(module)
 
     def use(self, module: ModuleType | None) -> None:
         """Makes `module` (or None) the hooks module; its on_event (when defined) becomes an event sink, replacing the
         previous one."""
+        previous = self.module
         self.module = module
+        prev_name = getattr(previous, "__name__", None)
+        if previous is not None and previous is not module and isinstance(prev_name, str) and prev_name in self._owned:
+            self._owned.discard(prev_name)
+            sys.modules.pop(prev_name, None)
         if self._remove_sink is not None:
             self._remove_sink()
             self._remove_sink = None
         if module is not None and getattr(module, "on_event", None) is not None:
             self._remove_sink = self._rt.events.add_user_sink(module.on_event)
+
+    def close(self) -> None:
+        """Removes dynamically loaded hook modules from `sys.modules` so runtimes do not leak entries."""
+        if self._remove_sink is not None:
+            self._remove_sink()
+            self._remove_sink = None
+        for name in list(self._owned):
+            sys.modules.pop(name, None)
+        self._owned.clear()
 
     def get(self, name: str, default: Any = None) -> Any:
         """A hook function or table by name, `default` when the hooks module does not define it."""
@@ -98,7 +114,7 @@ class Hooks:
         if hook is None:
             return None
         try:
-            if _is_async(hook):
+            if context.is_async(hook):
                 return await hook(*args, **kwargs)
             ctx = contextvars.copy_context()
             rt = self._rt

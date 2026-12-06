@@ -11,8 +11,11 @@ every retry and clause untouched.
 from __future__ import annotations
 
 import asyncio
+import builtins
 import contextlib
-from typing import TYPE_CHECKING, Any
+import functools
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from mbse_runtime.clock import Clock
@@ -99,3 +102,33 @@ async def wait_before_retry(clock: Clock, interval: float, backoff: float, faile
         await asyncio.sleep(MAX_RETRY_WAIT)
         return
     await clock.sleep(seconds, own=True)  # the step is running: Step need not allow this jump
+
+
+@functools.lru_cache(maxsize=256)
+def _synth_error_class(
+    name: str,
+    bases: tuple[type[Exception], ...],
+    attrs: tuple[tuple[str, Any], ...],
+) -> type[Exception]:
+    return cast("type[Exception]", type(name, bases, dict(attrs)))
+
+
+def make_error(
+    name: str,
+    message: str,
+    *,
+    bases: tuple[type[Exception], ...] = (Exception,),
+    use_builtins: bool = True,
+    attrs: Mapping[str, Any] | None = None,
+) -> Exception:
+    """Builds an exception by class name, reusing a matching builtin `Exception` subclass when `use_builtins` is true
+    and no extra class attributes are requested, otherwise instantiating a cached synthetic subclass of `bases`."""
+    short = name.rsplit(".", 1)[-1] or bases[0].__name__
+    if use_builtins and not attrs:
+        found = getattr(builtins, short, None)
+        if isinstance(found, type) and issubclass(found, Exception):
+            with contextlib.suppress(Exception):
+                return found(message)
+    frozen_attrs = tuple(sorted(attrs.items())) if attrs else ()
+    cls = _synth_error_class(short, bases, frozen_attrs)
+    return cls(message)

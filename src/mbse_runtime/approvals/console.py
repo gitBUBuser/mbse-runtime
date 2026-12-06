@@ -33,7 +33,7 @@ async def read_line(prompt: str) -> str:
     def read() -> None:
         try:
             result: Any = input(prompt)
-        except BaseException as error:  # EOFError, KeyboardInterrupt, ...
+        except (EOFError, KeyboardInterrupt, OSError) as error:  # EOFError, KeyboardInterrupt, ...
             result = error
         with contextlib.suppress(RuntimeError):  # the loop is gone
             loop.call_soon_threadsafe(deliver, result)
@@ -75,7 +75,7 @@ class ConsoleChannel:
                     return
                 result = self._broker.answer(request.id, parse_answer(line), channel=self.name, by="console")
                 if result == "not-an-option":
-                    print(f"[approval] not one of the options: {', '.join(request.options)}", file=sys.stderr)
+                    sys.stderr.write(f"[approval] not one of the options: {', '.join(request.options)}\n")
                     continue
                 return
 

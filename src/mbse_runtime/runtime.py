@@ -88,6 +88,7 @@ class Runtime:
         self._tasks: set[asyncio.Future[Any]] = set()  # runs started on the side (⚡ Fire on a timer): cancelled at the end
         self._listed: set[int] = set()  # ids of the runners whose first run listed the overrides (self.runners keeps them)
         self._printed: set[str] = set()  # override lines already on stderr: each once
+        self.gated_code: dict[tuple[str, tuple[str, ...], str], str] = {}  # patched code cache scoped to this runtime
 
     @property
     def step_executor(self) -> ThreadPoolExecutor:
@@ -116,8 +117,11 @@ class Runtime:
             return default
 
     def close(self) -> None:
-        """Shuts both executors down without waiting (running threads finish by themselves, queued work is cancelled).
+        """Shuts executors, hooks, virtual clock and debug watch tasks down cleanly.
         The runtime may be used again afterwards: the executors are created anew on first use."""
+        self.clock.close()
+        self.debug.close()
+        self.hooks.close()
         for executor in (self._step_executor, self._hook_executor):
             if executor is not None:
                 executor.shutdown(wait=False, cancel_futures=True)
@@ -158,10 +162,15 @@ class Runtime:
                 finally:
                     self._program = None
                     await self._cancel_side_tasks()
+                    await self.webhooks.stop()
+                    await self.mcp.stop_local_servers()
                     self.approvals.close()
+                    await self.approvals.flush_audit()
                     if self.stop_reason is not None:
                         self.events.emit("stopped", run_path="", reason=self.stop_reason)
                     await self.events.flush(USER_SINK_FLUSH)  # user sinks see the last events, bounded
+                    await self.clock.aclose()
+                    await self.debug.aclose()
                     self.close()
                     self.ide = None
 
@@ -205,7 +214,12 @@ class Runtime:
             return
         try:
             self.read_settings()
-        except Exception as error:  # a bad value is reported where it is used; it must not stop the run start
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+        ) as error:  # a bad value is reported where it is used; it must not stop the run start
             log.warning("reading settings: %s", error)
         self._listed.add(id(runner))
         lines = self.settings.overrides()
@@ -213,6 +227,6 @@ class Runtime:
             log.info("%s", line)
             if not self.events.live and line not in self._printed:
                 self._printed.add(line)
-                print(f"[settings] {line}", file=sys.stderr)
+                sys.stderr.write(f"[settings] {line}\n")
         if lines:
             self.events.emit("overrides", lines=lines)

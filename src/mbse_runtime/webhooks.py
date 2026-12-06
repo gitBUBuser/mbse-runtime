@@ -18,9 +18,11 @@ approval channel) share its one listening socket.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sys
+import urllib.parse
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -29,6 +31,12 @@ if TYPE_CHECKING:
 log = logging.getLogger("mbse_runtime.webhooks")
 
 MAX_BODY = 64 * 1024
+MAX_HEADERS = 100
+MAX_CHUNKS = 4096
+MAX_CONNECTIONS = 64
+DRAIN_TIMEOUT = 10.0
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_ALLOWED_FETCH_SITES = frozenset({"same-origin", "same-site", "none"})
 _BLANK = (b"\r\n", b"\n", b"")  # a line that ends the headers or trailers (b"": the client closed)
 _ROUTE_STATUS = {
     "answered": "200 OK",
@@ -44,15 +52,31 @@ class _TooLarge(Exception):
     pass
 
 
+def _is_cross_origin(headers: dict[str, str]) -> bool:
+    """Defends against cross-origin browser CSRF against localhost while allowing curl and non-browser clients."""
+    fetch_site = headers.get("sec-fetch-site", "").strip().lower()
+    if fetch_site and fetch_site not in _ALLOWED_FETCH_SITES:
+        return True
+    origin = headers.get("origin", "").strip()
+    if not origin:
+        return False
+    if origin.lower() == "null":
+        return True
+    parsed = urllib.parse.urlsplit(origin)
+    return parsed.scheme.lower() not in ("http", "https") or (parsed.hostname or "").lower() not in _LOOPBACK_HOSTS
+
+
 async def _read_request(reader: asyncio.StreamReader) -> tuple[str, str, dict[str, str], bytes]:
     method, target, _ = (await reader.readline()).decode("latin-1").split(maxsplit=2)
     headers: dict[str, str] = {}
+    header_count = 0
     length = 0
     while (line := await reader.readline()) not in (b"\r\n", b"\n", b""):
+        header_count += 1
+        if header_count > MAX_HEADERS:
+            raise ValueError("too many headers")
         name, _, value = line.decode("latin-1").partition(":")
         headers[name.strip().lower()] = value.strip()
-        if len(headers) > 100:
-            raise ValueError("too many headers")
     if "chunked" in headers.get("transfer-encoding", "").lower():
         return method, target, headers, await _read_chunked(reader)
     if "content-length" in headers:
@@ -66,10 +90,14 @@ async def _read_request(reader: asyncio.StreamReader) -> tuple[str, str, dict[st
 
 
 async def _read_chunked(reader: asyncio.StreamReader) -> bytes:
-    """A `Transfer-Encoding: chunked` body: hex-sized chunks up to a zero-size one, then optional trailers (ignored).
+    """A `Transfer-Encoding: chunked` body: hex-sized chunks up to a zero-size one, then bounded optional trailers.
     The same MAX_BODY cap as a Content-Length body."""
     body = bytearray()
+    chunks = 0
     while True:
+        chunks += 1
+        if chunks > MAX_CHUNKS:
+            raise ValueError("too many chunks")
         size_line = (await reader.readline()).split(b";", 1)[0].strip()  # a chunk extension after ";" is ignored
         if not size_line:
             raise ValueError("missing chunk size")
@@ -77,8 +105,11 @@ async def _read_chunked(reader: asyncio.StreamReader) -> bytes:
         if size < 0:
             raise ValueError("negative chunk size")
         if size == 0:
-            while (await reader.readline()) not in _BLANK:  # trailers
-                pass
+            trailers = 0
+            while (await reader.readline()) not in _BLANK:  # bounded trailers
+                trailers += 1
+                if trailers > MAX_HEADERS:
+                    raise ValueError("too many trailers")
             return bytes(body)
         if len(body) + size > MAX_BODY:
             raise _TooLarge
@@ -90,9 +121,11 @@ async def _read_chunked(reader: asyncio.StreamReader) -> bytes:
 class WebhookServer:
     """The HTTP server of one runtime: its trigger routes, its socket and the address it is bound to."""
 
-    def __init__(self, rt: Runtime, host: str = "127.0.0.1") -> None:
+    def __init__(self, rt: Runtime, host: str = "127.0.0.1", *, max_connections: int = MAX_CONNECTIONS) -> None:
         self._rt = rt
         self.host = host
+        self._max_connections = max_connections
+        self._active = 0
         self._triggers: dict[str, asyncio.Queue[Any]] = {}
         self._server: asyncio.AbstractServer | None = None
         self._port: int | None = None
@@ -160,9 +193,10 @@ class WebhookServer:
         channel's included."""
         if self.address is None:
             await self.start(port)
-        assert self._server is not None and self._port is not None
+        if self._server is None or self._port is None:
+            raise RuntimeError("webhook server failed to start")
         listed = ", ".join(self.paths()) or "/approvals/<id>"
-        print(f"[webhook] listening on http://{self.host}:{self._port} for POST {listed}", file=sys.stderr)
+        sys.stderr.write(f"[webhook] listening on http://{self.host}:{self._port} for POST {listed}\n")
         self._rt.events.emit("webhook_listening", run_path="", host=self.host, port=self._port, paths=self.paths())
         try:
             async with self._server:
@@ -194,41 +228,67 @@ class WebhookServer:
         return _ROUTE_STATUS.get(result, "400 Bad Request"), json.dumps({"result": result}).encode()
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self._active >= self._max_connections:
+            try:
+                with contextlib.suppress(OSError, asyncio.TimeoutError):
+                    await asyncio.wait_for(reader.read(4096), 0.05)
+                writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await asyncio.wait_for(writer.drain(), DRAIN_TIMEOUT)
+                if writer.can_write_eof():
+                    writer.write_eof()
+            except (ConnectionError, asyncio.TimeoutError):
+                pass
+            finally:
+                writer.close()
+                with contextlib.suppress(OSError, asyncio.TimeoutError):
+                    await asyncio.wait_for(writer.wait_closed(), 5.0)
+            return
+        self._active += 1
         status = "400 Bad Request"
         payload = b""
         try:
-            method, target, headers, body = await asyncio.wait_for(_read_request(reader), 15)
-            path = target.split("?")[0]
-            if path.startswith("/approvals/") and len(path) > len("/approvals/"):
-                if method != "POST":
-                    status = "405 Method Not Allowed"
+            try:
+                method, target, headers, body = await asyncio.wait_for(_read_request(reader), 15)
+                if _is_cross_origin(headers):
+                    status = "403 Forbidden"
                 else:
-                    status, payload = self._approval_route(path[len("/approvals/") :], headers, body)
-            else:
-                events = self._triggers.get(path)
-                if events is None:
-                    status = "404 Not Found"
-                elif method != "POST":
-                    status = "405 Method Not Allowed"
-                else:
-                    text = body.decode("utf-8")
-                    try:
-                        data = json.loads(text) if text else None
-                    except ValueError:
-                        data = text
-                    events.put_nowait(data)
-                    status = "202 Accepted"
-        except _TooLarge:
-            status = "413 Payload Too Large"
-        except (ValueError, ConnectionError, asyncio.IncompleteReadError, asyncio.TimeoutError):
-            pass
-        try:
-            head = f"HTTP/1.1 {status}\r\nContent-Length: {len(payload)}\r\n"
-            if payload:
-                head += "Content-Type: application/json\r\n"
-            writer.write((head + "Connection: close\r\n\r\n").encode() + payload)
-            await writer.drain()
-        except ConnectionError:
-            pass
+                    path = target.split("?")[0]
+                    if path.startswith("/approvals/") and len(path) > len("/approvals/"):
+                        if method != "POST":
+                            status = "405 Method Not Allowed"
+                        else:
+                            status, payload = self._approval_route(path[len("/approvals/") :], headers, body)
+                    else:
+                        events = self._triggers.get(path)
+                        if events is None:
+                            status = "404 Not Found"
+                        elif method != "POST":
+                            status = "405 Method Not Allowed"
+                        else:
+                            text = body.decode("utf-8")
+                            try:
+                                data = json.loads(text) if text else None
+                            except ValueError:
+                                data = text
+                            try:
+                                events.put_nowait(data)
+                                status = "202 Accepted"
+                            except asyncio.QueueFull:
+                                status = "429 Too Many Requests"
+            except _TooLarge:
+                status = "413 Payload Too Large"
+            except (ValueError, ConnectionError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+                pass
+            try:
+                head = f"HTTP/1.1 {status}\r\nContent-Length: {len(payload)}\r\n"
+                if payload:
+                    head += "Content-Type: application/json\r\n"
+                writer.write((head + "Connection: close\r\n\r\n").encode() + payload)
+                await asyncio.wait_for(writer.drain(), DRAIN_TIMEOUT)
+            except (ConnectionError, asyncio.TimeoutError):
+                pass
         finally:
+            self._active -= 1
             writer.close()
+            with contextlib.suppress(OSError, asyncio.TimeoutError):
+                await asyncio.wait_for(writer.wait_closed(), 5.0)

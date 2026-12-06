@@ -446,3 +446,13 @@ def test_a_model_bound_from_data_stays_in_its_own_task(monkeypatch):
 
     run(both())
     assert sorted(c["model"] for c in mock.calls) == ["anthropic/claude-a", "openai/from-data"]
+
+
+def test_litellm_client_fast_paths_once_litellm_is_already_imported(monkeypatch: pytest.MonkeyPatch) -> None:
+    Mock(monkeypatch, message("fast"))
+
+    async def fail_to_thread(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("asyncio.to_thread should not be called when litellm is already imported")
+
+    monkeypatch.setattr(asyncio, "to_thread", fail_to_thread)
+    assert run(llm.call_llm("Agent", "p", {})) == "fast"

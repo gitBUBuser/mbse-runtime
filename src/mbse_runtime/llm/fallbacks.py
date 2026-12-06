@@ -32,5 +32,5 @@ def falls_back(triggers: tuple[str, ...], node_name: str, chain: list[str], erro
     found = trigger(error)
     if attempt + 1 >= len(chain) or found is None or ("any" not in triggers and found not in triggers):
         return False
-    print(f"[{node_name}] {chain[attempt]} failed ({found}): {error} - falling back to {chain[attempt + 1]}", file=sys.stderr)
+    sys.stderr.write(f"[{node_name}] {chain[attempt]} failed ({found}): {error} - falling back to {chain[attempt + 1]}\n")
     return True

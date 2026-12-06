@@ -34,15 +34,17 @@ Dotted names follow the file's tables (a table or key name may itself contain do
 from __future__ import annotations
 
 import copy
+import importlib
 import logging
 import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 try:
-    import tomllib
+    import tomllib as _tomllib
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10
-    import tomli as tomllib  # pyright: ignore[reportMissingImports]
+    _tomllib = importlib.import_module("tomli")
+tomllib: Any = _tomllib
 
 if TYPE_CHECKING:
     from mbse_runtime.config import RuntimeConfig

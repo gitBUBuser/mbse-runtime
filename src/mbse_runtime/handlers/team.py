@@ -21,11 +21,11 @@ handler (`handlers.agent.instructions` / `handlers.agent.turn`).
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from mbse_runtime import compose, context, llm
+from mbse_runtime import compose, context, llm, scheduler
+from mbse_runtime import keys as keys_mod
 from mbse_runtime.graph import Node
 from mbse_runtime.handlers import LoadContext, StepFunction
 
@@ -84,7 +84,7 @@ def build_team(spec: Mapping[str, Any], load: LoadContext) -> compose.Team:
 
 
 def _output_key(config: Mapping[str, Any]) -> str:
-    """An agent's output key (`OutputKeyOf`): its first pin's key, else the key its answer goes to."""
+    """An agent's primary output key: its first pin's key, else the key its answer goes to."""
     output = config["output"]
     pins = output.get("pins") or []
     if pins:
@@ -156,14 +156,12 @@ def _text(value: Any) -> str:
 
 
 async def _awaited(fn: StepFunction, state: Mapping[str, Any]) -> dict[str, Any]:
-    result = fn(state)
-    if inspect.isawaitable(result):
-        result = await result
+    result = await scheduler.call_fn(fn, state)
     return result if result is not None else {}
 
 
 def _members(workers: list[Mapping[str, Any]]) -> str:
-    """How a hierarchical lead's prompt introduces its workers (`Teams.Introduce`): `- Name (role: R; goal: G)`."""
+    """How a hierarchical lead's prompt introduces its workers: `- Name (role: R; goal: G)`."""
     return "\n".join("- " + _intro(w) for w in workers)
 
 
@@ -226,7 +224,6 @@ def _aggregate(
         key = _output_key(config)
         writes = [(key, "")] if key and key in keys else []
         stores = bool(writes)
-    append = {key for key, _ in writes if keys[key].reducer == "append"}
     collects = is_map and pins
     positions = {name: index for index, name in enumerate(order)}
 
@@ -243,7 +240,7 @@ def _aggregate(
             fields = await llm.call_llm_structured(title, prompt, state, schema, node_id=lead_id)
         else:
             fields = {"": await llm.call_llm(title, prompt, state, node_id=lead_id)}  # called even when nothing is stored
-        update = {key: [fields[pin]] if key in append else fields[pin] for key, pin in writes}
+        update = {key: keys_mod.wrap_write(keys, key, fields[pin]) for key, pin in writes}
         collected = None
         if collects:
             ordered = sorted(state.get("team_pins", []), key=lambda p: (p["item"], positions[p["node"]]))

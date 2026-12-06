@@ -544,20 +544,20 @@ def sse_script(tmp_path: Path, port: int, body: str = LISTENER) -> str:
 
 
 @pytest.fixture
-def started(monkeypatch):
+def started(monkeypatch: pytest.MonkeyPatch):
     processes: list[Any] = []
-    real = mcp.subprocess.Popen
+    real = asyncio.create_subprocess_exec
 
-    def popen(*args, **kwargs):
-        process = real(*args, **kwargs)
+    async def spawn(*args: Any, **kwargs: Any) -> Any:
+        process = await real(*args, **kwargs)
         processes.append(process)
         return process
 
-    monkeypatch.setattr(mcp.subprocess, "Popen", popen)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     yield processes
     for process in processes:
-        process.terminate()
-        process.wait(10)
+        if process.returncode is None:
+            process.terminate()
 
 
 def test_local_servers_start_only_in_a_live_mcp_run(rt, tmp_path, started):
@@ -572,11 +572,21 @@ def test_a_local_sse_server_is_started_and_waited_for(rt, tmp_path, started, mon
     port = free_port()
     rt.mcp.configure({"sensor": {"transport": "sse", "url": f"http://127.0.0.1:{port}/sse"}})
     script = sse_script(tmp_path, port)
-    asyncio.run(mcp.start_local_servers(rt, {"sensor": script}))
-    assert len(started) == 1 and mcp._listening("127.0.0.1", port)
-    assert f"[mcp] started {script} at http://127.0.0.1:{port}/sse" in capsys.readouterr().err
-    asyncio.run(mcp.start_local_servers(rt, {"sensor": script}))  # already listening: left alone
-    assert len(started) == 1
+
+    async def scenario() -> None:
+        try:
+            await mcp.start_local_servers(rt, {"sensor": script})
+            assert len(started) == 1
+            _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), timeout=1.0)
+            writer.close()
+            await writer.wait_closed()
+            assert f"[mcp] started {script} at http://127.0.0.1:{port}/sse" in capsys.readouterr().err
+            await mcp.start_local_servers(rt, {"sensor": script})  # already listening: left alone
+            assert len(started) == 1
+        finally:
+            await rt.mcp.stop_local_servers()
+
+    asyncio.run(scenario())
 
 
 def test_a_local_sse_server_that_never_listens_is_an_error(rt, tmp_path, started, monkeypatch):
@@ -598,8 +608,17 @@ def test_the_loaders_before_function_starts_the_servers_on_the_active_runtime(rt
     try:
         (root / "servers" / "s.py").write_text(LISTENER.replace("int(sys.argv[1])", str(port)), encoding="utf-8")
         rt.mcp.configure(manifest.mcp)
-        asyncio.run(manifest.before[0]())
-        assert mcp._listening("127.0.0.1", port)
+
+        async def scenario() -> None:
+            try:
+                await manifest.before[0]()
+                _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), timeout=1.0)
+                writer.close()
+                await writer.wait_closed()
+            finally:
+                await rt.mcp.stop_local_servers()
+
+        asyncio.run(scenario())
     finally:
         (root / "servers" / "s.py").unlink(missing_ok=True)
         with contextlib.suppress(OSError):

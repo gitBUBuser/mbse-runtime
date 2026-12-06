@@ -43,7 +43,7 @@ def calling(called, name="a", catch=(), **options):
 
 def test_shared_keys_and_arguments_go_in_and_the_callers_locals_stay_out():
     seen = {}
-    inner = callee(Node("i", lambda state: seen.update(state)))
+    inner = callee(Node("i", seen.update))
     outer = activity([calling(inner, args={"param": "given"})], keys=CALLER)
     run(outer, {"x": 4, "log": ["before"], "mine": "caller's value"})
     assert (seen["x"], seen["log"], seen["param"]) == (4, ["before"], "given")
@@ -524,3 +524,106 @@ def test_choosing_a_worker():
     assert compose.next_in_order({}, names) == "n1"
     assert compose.next_in_order(done, names) == "n2"
     assert compose.next_in_order(done, names, max_rounds=1) == "FINISH"
+
+
+def test_member_hook_and_event_order_matches_pipeline_on_success_and_failure() -> None:
+    import types
+    from collections.abc import Callable
+    from typing import Any
+
+    from mbse_runtime import END, Runtime, failures, scheduler
+
+    def run_order(worker_fn: Callable[[dict[str, Any]], Any], expect_error: type[Exception] | None = None) -> list[str]:
+        trace: list[str] = []
+        rt = Runtime()
+        rt.events.add_sink(
+            lambda ev: trace.append(ev["type"]) if ev.get("type") in ("node_started", "node_finished") and ev.get("node") == "w" else None
+        )
+
+        hooks = types.ModuleType("test_hooks")
+        hooks.__dict__["on_node_start"] = lambda _run, info: trace.append("on_node_start") if info.name == "w" else None
+        hooks.__dict__["on_node_end"] = lambda _run, info, _upd, err: (
+            trace.append(f"on_node_end:{err is not None}") if info.name == "w" else None
+        )
+        rt.hooks.use(hooks)
+
+        def wrapped(state: dict[str, Any]) -> Any:
+            trace.append("work")
+            return worker_fn(state)
+
+        team = Team("crew", "sequential", workers=[Node("w", wrapped, id="w")], aggregate=aggregate)
+
+        async def team_step(state: dict[str, Any]) -> dict[str, Any]:
+            await compose.run_team(team, state)
+            return {}
+
+        act = Activity(
+            "Main",
+            keys=table([Key("log", [], reducer="append"), Key("out", "")]),
+            nodes=[Node("crew", team_step, id="crew")],
+            edges=[("crew", END)],
+            entries=("crew",),
+        )
+        try:
+            with rt.activate():
+                if expect_error is not None:
+                    with pytest.raises(expect_error):
+                        asyncio.run(scheduler.run_activity(rt, act, {}))
+                else:
+                    asyncio.run(scheduler.run_activity(rt, act, {}))
+        finally:
+            rt.close()
+        return trace
+
+    assert run_order(lambda _s: {"team_results": [{"node": "w", "worker": "w", "output": "ok"}]}) == [
+        "node_started",
+        "on_node_start",
+        "work",
+        "node_finished",
+        "on_node_end:False",
+    ]
+    assert run_order(lambda _s: (_ for _ in ()).throw(ValueError("boom")), expect_error=ValueError) == [
+        "node_started",
+        "on_node_start",
+        "work",
+        "node_finished",
+        "on_node_end:True",
+    ]
+    assert run_order(lambda _s: "not-a-mapping", expect_error=ValueError) == [
+        "node_started",
+        "on_node_start",
+        "work",
+        "node_finished",
+        "on_node_end:True",
+    ]
+
+    # Shared call_fn handles sync, async, callable objects with async __call__, sync wrapper returning awaitable, and kwargs
+    class AsyncCallable:
+        async def __call__(self, x: int, *, factor: int = 1) -> int:
+            return x * factor
+
+    async def exercise_call_fn() -> tuple[int, int, int]:
+        a = await context.call_fn(lambda v, *, add=0: v + add, 2, add=3)
+        b = await context.call_fn(AsyncCallable(), 4, factor=5)
+
+        async def inner(v: int) -> int:
+            return v * 10
+
+        def sync_wrapper(v: int) -> Any:
+            return inner(v)
+
+        c = await context.call_fn(sync_wrapper, 7)
+        return a, b, c
+
+    assert asyncio.run(exercise_call_fn()) == (5, 20, 70)
+
+    # Shared make_error preserves builtin reuse, multi-arg fallback, and custom bases
+    assert type(failures.make_error("builtins.ValueError", "bad")) is ValueError
+    assert type(failures.make_error("UnicodeDecodeError", "bad")).__name__ == "UnicodeDecodeError"
+
+    class CustomBase(Exception):
+        pass
+
+    custom = failures.make_error("ValueError", "bad", bases=(CustomBase,), use_builtins=False)
+    assert isinstance(custom, CustomBase)
+    assert type(custom).__name__ == "ValueError"

@@ -11,5 +11,6 @@ def all_cases() -> list[Case]:
 
     found = [case for group in (flow, state, routes, failures, regions, debug, limits, calls) for case in group.cases.cases]
     ids = [case.id for case in found]
-    assert len(ids) == len(set(ids)), "two cases have one id"
+    if len(ids) != len(set(ids)):
+        raise ValueError("two cases have one id")
     return found

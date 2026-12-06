@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import glob
 import inspect
 import logging
@@ -24,9 +25,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from mbse_runtime import mcp, offline
+from mbse_runtime import context, mcp, offline, scheduler
 from mbse_runtime.graph import Activity
 from mbse_runtime.runner import (
+    TRIGGER_QUEUE_MAX,
     ActivityRunner,
     after,
     every,
@@ -203,8 +205,8 @@ def _files(pattern: str) -> dict[str, tuple[int, int]]:
 
 
 async def watch_files(rt: Runtime, pattern: str, queue: asyncio.Queue[Any]) -> None:
-    """File trigger: polls the path / glob and queues the paths that were added, changed or removed."""
-    seen = _files(pattern)  # at once: what changes from here on is a change
+    """File trigger: polls the path / glob off the event loop and queues the paths that were added, changed or removed."""
+    seen = await asyncio.to_thread(_files, pattern)  # off the loop: what changes from here on is a change
     logging.getLogger("mbse_runtime.model").warning(f"[files] watching {pattern}")
     while True:
         await asyncio.sleep(max(rt.clock.scaled(1.0), 0.05))
@@ -212,7 +214,10 @@ async def watch_files(rt: Runtime, pattern: str, queue: asyncio.Queue[Any]) -> N
         changed = sorted(path for path in now.keys() | seen.keys() if now.get(path) != seen.get(path))
         seen = now
         if changed:
-            queue.put_nowait(", ".join(changed))
+            try:
+                queue.put_nowait(", ".join(changed))
+            except asyncio.QueueFull:
+                log.warning("file trigger queue full for %s; dropping update", pattern)
 
 
 def _resource_job(rt: Runtime, runner: ActivityRunner, trigger: ResourceChanged, queue: asyncio.Queue[Any]) -> Any:
@@ -227,8 +232,10 @@ def _resource_job(rt: Runtime, runner: ActivityRunner, trigger: ResourceChanged,
     if read is None:
         raise ValueError(f"resource trigger {trigger.label or trigger.uri}: neither a server nor a read function")
 
-    def read_own() -> Any:
-        return read(runner.state)
+    async def read_own() -> Any:
+        # Copy runner.state on the event loop thread so worker threads never race with an active run mutating state.
+        snapshot = copy.deepcopy(runner.state)
+        return await context.call_fn(read, snapshot)
 
     return mcp.watch_resource(rt.clock, trigger.uri, read_own, queue)
 
@@ -263,7 +270,7 @@ def _jobs(
             if live and trigger.id:
                 rt.fire[trigger.id] = fire_signal(rt, trigger.signal)
         else:
-            queue = asyncio.Queue()
+            queue = asyncio.Queue(maxsize=TRIGGER_QUEUE_MAX)
             if isinstance(trigger, Webhook):
                 rt.webhooks.register(trigger.path, queue)
             elif isinstance(trigger, FileChanged):
@@ -293,6 +300,40 @@ def prepare(rt: Runtime, manifest: Manifest) -> None:
         rt.hooks.load_file(manifest.hooks, manifest.package)
 
 
+def _wire_activities(rt: Runtime, manifest: Manifest, selected: str | None) -> tuple[list[tuple[ActivityPlan, ActivityRunner]], list[Any]]:
+    runners: list[tuple[ActivityPlan, ActivityRunner]] = []
+    started: list[Any] = []
+    first = rt.fire_first[0] if rt.fire_first is not None else None
+    for plan in manifest.activities:
+        runner = ActivityRunner(rt, plan.name, plan.description(), breakpoints=(*manifest.breakpoints, *rt.config.breakpoints))
+        runners.append((plan, runner))
+        listening = False
+        if selected is not None and selected != plan.name:
+            if not rt.config.alone:
+                continue  # not wired at all: no webhook route, no trigger entry for an activity that does not run
+            listening = True  # the selected activity runs alone; the others only hear its signals
+        jobs = _jobs(rt, plan, runner, alone=rt.config.alone and selected == plan.name, listening=listening, first=first)
+        if jobs:
+            if first is not None and any(trigger.id == first for trigger in plan.triggers):
+                started.insert(0, supervise(runner, jobs))  # the fired trigger's activity starts first
+            else:
+                started.append(supervise(runner, jobs))
+    return runners, started
+
+
+def _fire_initial_event(rt: Runtime) -> None:
+    if rt.fire_first is None:
+        return
+    node, payload = rt.fire_first
+    handler = rt.fire.get(node)
+    try:
+        if handler is None:
+            raise LookupError(f"{node} cannot be fired")
+        handler(payload)
+    except LookupError as error:  # e.g. a question that is not asked yet: reported, and the program runs on
+        rt.events.emit("log", run_path="", level="warning", message=str(error.args[0]) if error.args else str(error))
+
+
 async def run(rt: Runtime, manifest: Manifest) -> dict[str, dict[str, Any]]:
     """Runs the program on `rt` (which must be active: `Runtime.run_program` sees to it): triggered activities on
     their triggers, the others once. Returns each selected activity's final state."""
@@ -311,46 +352,23 @@ async def run(rt: Runtime, manifest: Manifest) -> dict[str, dict[str, Any]]:
         return {plan.name: runner.state}
 
     selected = rt.config.selected_activity
-    runners: list[tuple[ActivityPlan, ActivityRunner]] = []
-    started = []
-    for plan in manifest.activities:
-        runner = ActivityRunner(rt, plan.name, plan.description(), breakpoints=(*manifest.breakpoints, *rt.config.breakpoints))
-        runners.append((plan, runner))
-        listening = False
-        if selected is not None and selected != plan.name:
-            if not rt.config.alone:
-                continue  # not wired at all: no webhook route, no ⚡ Fire entry for an activity that does not run
-            listening = True  # the diagram on screen runs alone; the others only hear its signals
-        first = rt.fire_first[0] if rt.fire_first is not None else None
-        jobs = _jobs(rt, plan, runner, alone=rt.config.alone and selected == plan.name, listening=listening, first=first)
-        if jobs:
-            if first is not None and any(trigger.id == first for trigger in plan.triggers):
-                started.insert(0, supervise(runner, jobs))  # the fired trigger's activity starts first
-            else:
-                started.append(supervise(runner, jobs))
+    runners, started = _wire_activities(rt, manifest, selected)
     if rt.events.live:
         for node, signal in manifest.signal_waits.items():
             rt.fire[node] = fire_signal(rt, signal)
         for node in manifest.askers:
             rt.fire[node] = fire_approval(rt, node)
-    if rt.fire_first is not None:  # ⚡ Fire before the program ran: its event is waiting when the jobs start
-        node, payload = rt.fire_first
-        handler = rt.fire.get(node)
-        try:
-            if handler is None:
-                raise LookupError(f"{node} cannot be fired")
-            handler(payload)
-        except LookupError as error:  # e.g. a question that is not asked yet: said, and the program runs on
-            rt.events.emit("log", run_path="", level="warning", message=str(error.args[0]) if error.args else str(error))
+    _fire_initial_event(rt)
     server = asyncio.ensure_future(rt.webhooks.serve()) if rt.webhooks.paths() else None
     rt.wired = True
     try:
-        await asyncio.gather(*started)
+        await scheduler.gather_or_cancel(started)
     finally:
         if server is not None:
             server.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await server
+        await rt.webhooks.stop()  # also stops a server started lazily by WebhookChannel.ensure_serving()
     return {plan.name: runner.state for plan, runner in runners if selected is None or selected == plan.name}
 
 

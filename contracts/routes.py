@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from contracts.case import Group
-from contracts.support import S, act, fork, join, merge
-from mbse_runtime.graph import END, Catch, Retry
+from contracts.support import Probe, S, act, fork, join, merge
+from mbse_runtime.graph import END, Activity, Catch, Retry
 
 cases = Group("routes")
 IN = "in"
@@ -18,7 +20,7 @@ IN = "in"
     final={"log": [IN, "a", "p"]},
     ran={"a": 1, "p": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act(
         [S(p, "a", write={"x": 5}), S(p, "p"), S(p, "q")],
         ("a", "p"),
@@ -34,7 +36,7 @@ def _(p):
     final={"x": 1, "log": [IN, "a", "b", "p"]},
     ran={"a": 1, "b": 1, "p": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [fork("f"), S(p, "a", write={"x": 1}), S(p, "b", delay=0.03), S(p, "p"), S(p, "q")]
     return act(
         nodes, ("f", "a"), ("f", "b"), ("b", "p"), ("b", "q"), entries=("f",), routes={"b": lambda state: "p" if state["x"] == 0 else "q"}
@@ -42,7 +44,7 @@ def _(p):
 
 
 @cases.case("a route to END ends the flow", rule="END ends the token like a flow final", final={"log": [IN, "a"]}, ran={"a": 1})
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a"), S(p, "c")], routes={"a": lambda state: END})
 
 
@@ -52,7 +54,7 @@ def _(p):
     final={"n": 3, "log": [IN, "a", "a", "a", "done"]},
     ran={"a": 3, "done": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [S(p, "a", write=lambda state: {"n": state["n"] + 1}), S(p, "done")]
     return act(nodes, ("a", "a"), ("a", "done"), routes={"a": lambda state: "a" if state["n"] < 3 else "done"})
 
@@ -63,8 +65,8 @@ def _(p):
     final={"n": 2},
     ran={"a": 2},
 )
-def _(p):
-    def route(state):
+def _(p: Probe) -> Activity:
+    def route(state: dict[str, Any]) -> str:
         p.routed["a"] += 1
         return "a" if state["n"] < 2 else END
 
@@ -77,8 +79,8 @@ def _(p):
     final={"log": [IN, "h"], "error": {"type": "python", "message": "a failed", "step": "a", "attempts": 1}},
     ran={"h": 1},
 )
-def _(p):
-    def route(state):
+def _(p: Probe) -> Activity:
+    def route(state: dict[str, Any]) -> str:
         raise AssertionError("the route of a failed step ran")
 
     nodes = [S(p, "a", fail=ValueError, catch=(Catch(("any",), "h"),)), S(p, "h")]
@@ -91,8 +93,8 @@ def _(p):
     final={"log": [IN, "a", "h"], "error": {"type": "routing", "message": "'missing'", "step": "Decide", "attempts": 1}},
     ran={"a": 1, "h": 1},
 )
-def _(p):
-    def route(state):
+def _(p: Probe) -> Activity:
+    def route(state: dict[str, Any]) -> str:
         raise KeyError("missing")
 
     nodes = [S(p, "a", title="Decide", catch=(Catch(("routing",), "h"),)), S(p, "h")]
@@ -105,8 +107,8 @@ def _(p):
     final={"x": 1, "error": {"type": "routing", "message": "'missing'", "step": "a", "attempts": 1}},
     ran={"a": 1, "h": 1},
 )
-def _(p):
-    def route(state):
+def _(p: Probe) -> Activity:
+    def route(state: dict[str, Any]) -> str:
         raise KeyError("missing")
 
     nodes = [S(p, "a", write={"x": 1}, retry=Retry(3, 0.0, 1.0), catch=(Catch(("any",), "h"),)), S(p, "h")]
@@ -119,8 +121,8 @@ def _(p):
     error=KeyError,
     message="'missing'",
 )
-def _(p):
-    def route(state):
+def _(p: Probe) -> Activity:
+    def route(state: dict[str, Any]) -> str:
         raise KeyError("missing")
 
     return act([S(p, "a", catch=(Catch(("tool", "llm"), END),))], routes={"a": route})
@@ -132,7 +134,7 @@ def _(p):
     error=ValueError,
     message="a route chooses one node name or END, not a list; use a fork to run several flows",
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a"), S(p, "b"), S(p, "c")], ("a", "b"), ("a", "c"), routes={"a": lambda state: ["b", "c"]})
 
 
@@ -142,7 +144,7 @@ def _(p):
     error=ValueError,
     message="a route chose nothing (None); return a node name or END",
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a")], routes={"a": lambda state: None})
 
 
@@ -158,7 +160,7 @@ def _(p):
         }
     },
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a", catch=(Catch(("routing",), END),)), S(p, "b")], ("a", "b"), routes={"a": lambda state: "nowhere"})
 
 
@@ -175,7 +177,7 @@ def _(p):
     },
     ran={"a": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a", catch=(Catch(("routing",), END),)), S(p, "b"), S(p, "c")], ("a", "b"), routes={"a": lambda state: "c"})
 
 
@@ -185,7 +187,7 @@ def _(p):
     final={"log": [IN, "a", "z"]},
     ran={"a": 1, "z": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a"), merge("m"), S(p, "z")], ("a", "m"), ("m", "z"), routes={"a": lambda state: "m"})
 
 
@@ -196,7 +198,7 @@ def _(p):
     final={"log": [IN, "a", "c", "z"]},
     ran={"a": 1, "b": 1, "c": 1, "z": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [fork("f"), S(p, "a"), S(p, "b", log=False), S(p, "c"), S(p, "d"), merge("m"), join("j"), S(p, "z")]
     edges = [("f", "a"), ("f", "b"), ("a", "c"), ("a", "d"), ("c", "m"), ("d", "m"), ("m", "j"), ("b", "j"), ("j", "z")]
     return act(nodes, *edges, entries=("f",), routes={"a": lambda state: "c" if state["x"] == 1 else "d"})

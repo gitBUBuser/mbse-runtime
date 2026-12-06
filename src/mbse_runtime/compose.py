@@ -147,7 +147,7 @@ async def map_items(
     here = (step.id,) if step is not None and step.id else ()
 
     async def one(index: int, item: Any, worker: Node) -> dict[str, Any]:
-        given = {**state, item_key: item, "team_item": index}
+        given = {**copy.deepcopy(dict(state)), item_key: copy.deepcopy(item), "team_item": index}
         if parent is not None:
             path = f"{parent.path}/{team}[{index}]/{worker.name}"
             run = RunInfo(path, parent.activity, parent.depth + 1, parent.resources, parent.calls + here)
@@ -184,19 +184,19 @@ async def _member(rt: Runtime, node: Node, state: Mapping[str, Any], tool_run: b
     run = RUN.get()
     current = scheduler.ACTIVITY.get()
     where = {"activity": current.name if current is not None else "", "node": node.id or node.name, "team": team}
-    started = time.perf_counter()
     try:
-        await rt.hooks.call("on_node_start", run, info)
         rt.events.emit("node_started", **where)
+        started = time.perf_counter()
+        await rt.hooks.call("on_node_start", run, info)
         try:
-            result = await scheduler.call_fn(node.fn, dict(state))
+            result = await scheduler.call_fn(node.fn, copy.deepcopy(dict(state)))
+            update = dict(result or {})
         except asyncio.CancelledError:
             raise
         except BaseException as error:
             rt.events.emit("node_finished", **where, keys=[], error=str(error), duration=time.perf_counter() - started)
             await rt.hooks.call("on_node_end", run, info, None, error)
             raise
-        update = dict(result or {})
         rt.events.emit("node_finished", **where, keys=sorted(update), error=None, duration=time.perf_counter() - started)
         await rt.hooks.call("on_node_end", run, info, update, None)
         return update
@@ -250,6 +250,95 @@ class Team:
             object.__setattr__(self, "max_steps", 10 if self.process == "map" else 2 * len(self.workers) + 5)
 
 
+class _TeamRun:
+    """Mutable state and step-limit accounting for one `run_team` execution."""
+
+    def __init__(self, rt: Runtime, team: Team, table: dict[str, Key], values: dict[str, Any], max_steps: int) -> None:
+        self._rt = rt
+        self._team = team
+        self._table = table
+        self.values = values
+        self._max_steps = max_steps
+        self._spent = 0
+        step = NODE.get()  # the team step (its lead)
+        self._here = (step.id,) if step is not None and step.id else ()
+
+    def _count(self, turns: int) -> None:
+        self._spent += turns
+        if self._spent > self._max_steps:
+            raise StepLimitError(
+                f"team {self._team.name} reached its step limit ({self._max_steps} steps). Raise the team's max steps, or check its rounds."
+            )
+
+    async def _superstep(self, work: Coroutine[Any, Any, list[tuple[str, dict[str, Any]]]], turns: int = 1) -> None:
+        try:
+            self._count(turns)
+        except StepLimitError:
+            work.close()  # never started
+            raise
+        for _who, update in await work:  # the turns are sequential: each one's writes through the reducers, in order
+            for name, value in update.items():
+                if name in self._table:
+                    self.values[name] = keys_mod.apply_write(self._table.get(name), self.values.get(name), value)
+
+    async def _worker_turn(self, node: Node) -> list[tuple[str, dict[str, Any]]]:
+        # a worker's turn runs in the team step's run, on the way through the team step: a question asked inside it
+        # names the lead too (as a map's worker's does), so the lead's answer box offers it
+        parent = RUN.get()
+        token = RUN.set(dataclasses.replace(parent, calls=parent.calls + self._here)) if parent is not None and self._here else None
+        try:
+            return [(node.label, await _member(self._rt, node, dict(self.values), self._team.tool_run, self._team.name))]
+        finally:
+            if token is not None:
+                RUN.reset(token)
+
+    async def _lead_turn(self, fn: Callable[..., Any]) -> list[tuple[str, dict[str, Any]]]:
+        return [(self._team.name, dict(await scheduler.call_fn(fn, dict(self.values)) or {}))]
+
+    async def _fan_out(self, items: list[Any]) -> list[tuple[str, dict[str, Any]]]:
+        updates = await map_items(
+            self._rt,
+            dict(self.values),
+            items,
+            self._team.workers,
+            item_key=self._team.item_key,
+            team=self._team.name,
+            tool_run=self._team.tool_run,
+        )
+        return list(zip([worker.label for _ in items for worker in self._team.workers], updates, strict=True))
+
+    async def run(self) -> dict[str, Any]:
+        if self._team.process == "map":
+            return await self._run_map()
+        return await self._run_supervised()
+
+    async def _run_map(self) -> dict[str, Any]:
+        items = items_of(self.values.get(self._team.over))
+        if items and self._team.workers:
+            await self._superstep(self._fan_out(items), len(items) * len(self._team.workers))
+        await self._superstep(self._lead_turn(self._team.aggregate))
+        return self.values
+
+    async def _run_supervised(self) -> dict[str, Any]:
+        members = {worker.name: worker for worker in self._team.workers}
+        supervisor = self._team.supervisor or (lambda seen: {"team_next": next_in_order(seen, members)})
+        current_step = _SUPERVISOR
+        while current_step != END:
+            if current_step == _SUPERVISOR:
+                await self._superstep(self._lead_turn(supervisor))
+                chosen = self.values["team_next"]
+                if chosen != FINISH and chosen not in members:
+                    raise ValueError(f"team {self._team.name}: the supervisor chose {chosen!r}, which is not one of its workers")
+                current_step = _AGGREGATE if chosen == FINISH else chosen
+            elif current_step == _AGGREGATE:
+                await self._superstep(self._lead_turn(self._team.aggregate))
+                current_step = END
+            else:
+                await self._superstep(self._worker_turn(members[current_step]))
+                current_step = _SUPERVISOR
+        return self.values
+
+
 async def run_team(team: Team, state: Mapping[str, Any], *, keys: Mapping[str, Key] | None = None) -> dict[str, Any]:
     """Runs a team from the team step's state and returns the team's final state (`team_updates` is what the step
     hands back through `merge_updates`). keys: the reducers of the step's activity (default: the running one's).
@@ -262,73 +351,9 @@ async def run_team(team: Team, state: Mapping[str, Any], *, keys: Mapping[str, K
         keys = current.keys
     table = _team_keys(keys, team.pins)
     values = _team_input(table, state)
-    assert team.max_steps is not None  # __post_init__
-    max_steps = team.max_steps
-    spent = 0
-
-    def count(turns: int) -> None:
-        nonlocal spent
-        spent += turns
-        if spent > max_steps:
-            raise StepLimitError(
-                f"team {team.name} reached its step limit ({max_steps} steps). Raise the team's max steps, or check its rounds."
-            )
-
-    async def superstep(work: Coroutine[Any, Any, list[tuple[str, dict[str, Any]]]], turns: int = 1) -> None:
-        try:
-            count(turns)
-        except StepLimitError:
-            work.close()  # never started
-            raise
-        for _who, update in await work:  # the turns are sequential: each one's writes through the reducers, in order
-            for name, value in update.items():
-                if name in table:
-                    values[name] = keys_mod.apply_write(table.get(name), values.get(name), value)
-
-    step = NODE.get()  # the team step (its lead)
-    here = (step.id,) if step is not None and step.id else ()
-
-    async def turn(node: Node) -> list[tuple[str, dict[str, Any]]]:
-        # a worker's turn runs in the team step's run, on the way through the team step: a question asked inside it
-        # names the lead too (as a map's worker's does), so the lead's answer box offers it
-        parent = RUN.get()
-        token = RUN.set(dataclasses.replace(parent, calls=parent.calls + here)) if parent is not None and here else None
-        try:
-            return [(node.label, await _member(rt, node, dict(values), team.tool_run, team.name))]
-        finally:
-            if token is not None:
-                RUN.reset(token)
-
-    async def lead(fn: Callable[..., Any]) -> list[tuple[str, dict[str, Any]]]:
-        return [(team.name, dict(await scheduler.call_fn(fn, dict(values)) or {}))]
-
-    async def fan_out(items: list[Any]) -> list[tuple[str, dict[str, Any]]]:
-        updates = await map_items(rt, dict(values), items, team.workers, item_key=team.item_key, team=team.name, tool_run=team.tool_run)
-        return list(zip([worker.label for _ in items for worker in team.workers], updates, strict=True))
-
-    if team.process == "map":
-        items = items_of(values.get(team.over))
-        if items and team.workers:
-            await superstep(fan_out(items), len(items) * len(team.workers))
-        await superstep(lead(team.aggregate))
-        return values
-    members = {worker.name: worker for worker in team.workers}
-    supervisor = team.supervisor or (lambda seen: {"team_next": next_in_order(seen, members)})
-    current_step = _SUPERVISOR
-    while current_step != END:
-        if current_step == _SUPERVISOR:
-            await superstep(lead(supervisor))
-            chosen = values["team_next"]
-            if chosen != FINISH and chosen not in members:
-                raise ValueError(f"team {team.name}: the supervisor chose {chosen!r}, which is not one of its workers")
-            current_step = _AGGREGATE if chosen == FINISH else chosen
-        elif current_step == _AGGREGATE:
-            await superstep(lead(team.aggregate))
-            current_step = END
-        else:
-            await superstep(turn(members[current_step]))
-            current_step = _SUPERVISOR
-    return values
+    if team.max_steps is None:
+        raise ValueError(f"team {team.name}: max_steps is not set")
+    return await _TeamRun(rt, team, table, values, team.max_steps).run()
 
 
 def _team_keys(keys: Mapping[str, Key], pins: bool) -> dict[str, Key]:

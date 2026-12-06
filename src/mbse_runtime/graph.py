@@ -16,13 +16,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from mbse_runtime.keys import Key
 
 END = "__end__"
 
-CONTROL_KINDS = ("fork", "join", "merge", "flow_final", "activity_final")
+ControlKind = Literal["fork", "join", "merge", "flow_final", "activity_final"]
+CONTROL_KINDS: tuple[ControlKind, ...] = ("fork", "join", "merge", "flow_final", "activity_final")
+StepFn = Callable[[dict[str, Any]], Any]
+RouteFn = Callable[[dict[str, Any]], Any]
+
+
+def _empty_routes() -> dict[str, RouteFn]:
+    return {}
 
 
 @dataclass(frozen=True)
@@ -95,7 +102,7 @@ class Node:
     """
 
     name: str
-    fn: Callable[..., Any]
+    fn: StepFn
     title: str = ""
     kind: str = "python"
     id: str = ""
@@ -172,7 +179,7 @@ class Activity:
     keys: Mapping[str, Key]
     nodes: Sequence[Node | Control]
     edges: Sequence[tuple[str, str]] = ()
-    routes: Mapping[str, Callable[..., Any]] = field(default_factory=dict)
+    routes: Mapping[str, RouteFn] = field(default_factory=_empty_routes)
     entries: tuple[str, ...] = ()
     max_steps: int = 50
     regions: Sequence[Region] = ()
@@ -183,94 +190,140 @@ class Activity:
 
     def __post_init__(self) -> None:
         nodes = tuple(self.nodes)
+        entries = tuple(self.entries)
+        regions = tuple(self.regions)
         set_ = object.__setattr__
         set_(self, "nodes", nodes)
-        set_(self, "entries", tuple(self.entries))
-        set_(self, "regions", tuple(self.regions))
-        by_name: dict[str, Node | Control] = {}
-        for node in nodes:
-            if node.name in by_name:
-                raise ValueError(f"«activity» {self.name}: two nodes are named {node.name!r}")
-            if node.name == END:
-                raise ValueError(f"«activity» {self.name}: {END!r} is not a node name")
-            if isinstance(node, Control) and node.kind not in CONTROL_KINDS:
-                raise ValueError(f"«activity» {self.name}: control node {node.name!r} has the unknown kind {node.kind!r}")
-            by_name[node.name] = node
-        set_(self, "by_name", by_name)
+        set_(self, "entries", entries)
+        set_(self, "regions", regions)
         prefix = f"«activity» {self.name}: "
 
-        def known(name: str, what: str, end: bool = True) -> None:
-            if name not in by_name and not (end and name == END):
-                raise ValueError(f"{prefix}{what} names {name!r}, which is not one of its nodes")
+        by_name = _index_nodes(prefix, nodes)
+        set_(self, "by_name", by_name)
 
-        out: dict[str, list[str]] = {}
-        incoming: dict[str, list[str]] = {}
-        for raw_source, target in self.edges:
-            source: Any = raw_source
-            if not isinstance(source, str):
-                raise ValueError(f"{prefix}an edge from {source!r}: a source is one node name (use a join)")
-            known(source, "an edge", end=False)
-            known(target, "an edge")
-            out.setdefault(source, []).append(target)
-            if target != END:
-                incoming.setdefault(target, []).append(source)
+        out, incoming = _collect_edges(prefix, self.edges, by_name)
+        region_names = _validate_refs(prefix, self.routes, entries, regions, by_name)
+        _collect_catch_incoming(prefix, nodes, by_name, region_names, incoming)
+        _validate_topology(prefix, nodes, out, incoming, self.routes)
 
-        for name in self.routes:
-            known(name, "a route", end=False)
-            if not isinstance(by_name[name], Node):
-                raise ValueError(f"{prefix}a route names {name!r}, which is not a step")
-        for name in self.entries:
-            known(name, "an entry", end=False)
-        region_names: set[str] = set()
-        for region in self.regions:
-            if region.name in region_names:
-                raise ValueError(f"{prefix}two regions are named {region.name!r}")
-            region_names.add(region.name)
-            for name in region.nodes:
-                known(name, f"region {region.name!r}", end=False)
-
-        # handler -> its ways in from clauses: one per step for a step's own clauses, one per try region for a region's
-        # clauses (every protected step of a region carries the region's clause; the region is one way in, as the
-        # checker counts it), each named by the first step (in node order) that carries it
-        handlers: dict[str, dict[tuple[str, str], str]] = {}
-        for node in nodes:
-            if not isinstance(node, Node):
-                continue
-            for clause in node.catch:
-                known(clause.goto, f"a clause of {node.name!r}")
-                if clause.region is not None and clause.region not in region_names:
-                    raise ValueError(f"{prefix}a clause of {node.name!r} names the region {clause.region!r}, which it does not have")
-                if clause.goto != END:
-                    way = ("region", clause.region) if clause.region is not None else ("step", node.name)
-                    handlers.setdefault(clause.goto, {}).setdefault(way, node.name)
-        for target, ways in handlers.items():
-            incoming.setdefault(target, []).extend(ways.values())
-
-        for node in nodes:
-            ways_out = len(out.get(node.name, ()))
-            ways_in = len(incoming.get(node.name, ()))
-            if isinstance(node, Node):
-                if ways_out > 1 and node.name not in self.routes:
-                    raise ValueError(
-                        f"{prefix}step {node.name!r} has {ways_out} outgoing edges: "
-                        "use a fork to run several flows, or a router to choose one"
-                    )
-                if ways_in > 1:
-                    raise ValueError(
-                        f"{prefix}step {node.name!r} has {ways_in} incoming flows: "
-                        "use a merge (one flow at a time) or a join (all together) in front of it"
-                    )
-            elif node.kind == "fork":
-                if ways_out < 1:
-                    raise ValueError(f"{prefix}fork {node.name!r} has no outgoing edge")
-                if ways_in > 1:
-                    raise ValueError(f"{prefix}fork {node.name!r} has {ways_in} incoming flows: use a merge in front of it")
-            elif node.kind in ("merge", "join"):
-                if ways_out != 1:
-                    raise ValueError(f"{prefix}{node.kind} {node.name!r} has {ways_out} outgoing edges, it needs exactly one")
-                if node.kind == "join" and ways_in < 1:
-                    raise ValueError(f"{prefix}join {node.name!r} has no incoming edge")
-            elif ways_out:
-                raise ValueError(f"{prefix}{node.kind.replace('_', ' ')} {node.name!r} has an outgoing edge")
         set_(self, "out", {name: tuple(targets) for name, targets in out.items()})
         set_(self, "incoming", {name: tuple(sources) for name, sources in incoming.items()})
+
+
+def _require_known(prefix: str, by_name: Mapping[str, Node | Control], name: str, what: str, *, end: bool = True) -> None:
+    if name not in by_name and not (end and name == END):
+        raise ValueError(f"{prefix}{what} names {name!r}, which is not one of its nodes")
+
+
+def _index_nodes(prefix: str, nodes: tuple[Node | Control, ...]) -> dict[str, Node | Control]:
+    by_name: dict[str, Node | Control] = {}
+    for node in nodes:
+        if node.name in by_name:
+            raise ValueError(f"{prefix}two nodes are named {node.name!r}")
+        if node.name == END:
+            raise ValueError(f"{prefix}{END!r} is not a node name")
+        if isinstance(node, Control) and node.kind not in CONTROL_KINDS:
+            raise ValueError(f"{prefix}control node {node.name!r} has the unknown kind {node.kind!r}")
+        by_name[node.name] = node
+    return by_name
+
+
+def _collect_edges(
+    prefix: str,
+    edges: Sequence[tuple[str, str]],
+    by_name: Mapping[str, Node | Control],
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    out: dict[str, list[str]] = {}
+    incoming: dict[str, list[str]] = {}
+    for raw_source, target in edges:
+        source: Any = raw_source
+        if not isinstance(source, str):
+            raise ValueError(f"{prefix}an edge from {source!r}: a source is one node name (use a join)")
+        _require_known(prefix, by_name, source, "an edge", end=False)
+        _require_known(prefix, by_name, target, "an edge")
+        out.setdefault(source, []).append(target)
+        if target != END:
+            incoming.setdefault(target, []).append(source)
+    return out, incoming
+
+
+def _validate_refs(
+    prefix: str,
+    routes: Mapping[str, RouteFn],
+    entries: tuple[str, ...],
+    regions: tuple[Region, ...],
+    by_name: Mapping[str, Node | Control],
+) -> set[str]:
+    for name in routes:
+        _require_known(prefix, by_name, name, "a route", end=False)
+        if not isinstance(by_name[name], Node):
+            raise ValueError(f"{prefix}a route names {name!r}, which is not a step")
+    for name in entries:
+        _require_known(prefix, by_name, name, "an entry", end=False)
+    region_names: set[str] = set()
+    for region in regions:
+        if region.name in region_names:
+            raise ValueError(f"{prefix}two regions are named {region.name!r}")
+        region_names.add(region.name)
+        for name in region.nodes:
+            _require_known(prefix, by_name, name, f"region {region.name!r}", end=False)
+    return region_names
+
+
+def _collect_catch_incoming(
+    prefix: str,
+    nodes: tuple[Node | Control, ...],
+    by_name: Mapping[str, Node | Control],
+    region_names: set[str],
+    incoming: dict[str, list[str]],
+) -> None:
+    # handler -> its ways in from clauses: one per step for a step's own clauses, one per try region for a region's
+    # clauses (every protected step of a region carries the region's clause; the region is one way in, as the
+    # checker counts it), each named by the first step (in node order) that carries it
+    handlers: dict[str, dict[tuple[str, str], str]] = {}
+    for node in nodes:
+        if not isinstance(node, Node):
+            continue
+        for clause in node.catch:
+            _require_known(prefix, by_name, clause.goto, f"a clause of {node.name!r}")
+            if clause.region is not None and clause.region not in region_names:
+                raise ValueError(f"{prefix}a clause of {node.name!r} names the region {clause.region!r}, which it does not have")
+            if clause.goto != END:
+                way = ("region", clause.region) if clause.region is not None else ("step", node.name)
+                handlers.setdefault(clause.goto, {}).setdefault(way, node.name)
+    for target, ways in handlers.items():
+        incoming.setdefault(target, []).extend(ways.values())
+
+
+def _validate_topology(
+    prefix: str,
+    nodes: tuple[Node | Control, ...],
+    out: Mapping[str, list[str]],
+    incoming: Mapping[str, list[str]],
+    routes: Mapping[str, RouteFn],
+) -> None:
+    for node in nodes:
+        ways_out = len(out.get(node.name, ()))
+        ways_in = len(incoming.get(node.name, ()))
+        if isinstance(node, Node):
+            if ways_out > 1 and node.name not in routes:
+                raise ValueError(
+                    f"{prefix}step {node.name!r} has {ways_out} outgoing edges: use a fork to run several flows, or a router to choose one"
+                )
+            if ways_in > 1:
+                raise ValueError(
+                    f"{prefix}step {node.name!r} has {ways_in} incoming flows: "
+                    "use a merge (one flow at a time) or a join (all together) in front of it"
+                )
+        elif node.kind == "fork":
+            if ways_out < 1:
+                raise ValueError(f"{prefix}fork {node.name!r} has no outgoing edge")
+            if ways_in > 1:
+                raise ValueError(f"{prefix}fork {node.name!r} has {ways_in} incoming flows: use a merge in front of it")
+        elif node.kind in ("merge", "join"):
+            if ways_out != 1:
+                raise ValueError(f"{prefix}{node.kind} {node.name!r} has {ways_out} outgoing edges, it needs exactly one")
+            if node.kind == "join" and ways_in < 1:
+                raise ValueError(f"{prefix}join {node.name!r} has no incoming edge")
+        elif ways_out:
+            raise ValueError(f"{prefix}{node.kind.replace('_', ' ')} {node.name!r} has an outgoing edge")

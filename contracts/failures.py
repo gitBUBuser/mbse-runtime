@@ -3,15 +3,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 from contracts.case import Group
-from contracts.support import S, SlowTimeout, act, fork, join, merge
-from mbse_runtime.graph import END, Catch, Retry
+from contracts.support import Probe, S, SlowTimeout, act, fork, join, merge
+from mbse_runtime.graph import END, Activity, Catch, Retry
 
 cases = Group("failures")
 IN = "in"
 
 
-def err(step: str, message: str, kind: str = "python", attempts: int = 1) -> dict:
+def err(step: str, message: str, kind: str = "python", attempts: int = 1) -> dict[str, Any]:
     return {"type": kind, "message": message, "step": step, "attempts": attempts}
 
 
@@ -29,7 +32,7 @@ ANY = (Catch(("any",), "h"),)
         {"type": "node_started", "node": "h"},
     ],
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a", fail=ValueError, catch=ANY), S(p, "h"), S(p, "after")], ("a", "after"))
 
 
@@ -39,7 +42,7 @@ def _(p):
     final={"log": [IN, "a", "h", "z", "z2"], "error": err("m", "m failed")},
     ran={"a": 1, "h": 1, "z": 1, "z2": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [S(p, "a"), S(p, "m", fail=ValueError, catch=ANY), S(p, "z", delay=0.02), S(p, "z2"), S(p, "h")]
     return act(nodes, ("z", "z2"), entries=("a", "m", "z"))
 
@@ -50,7 +53,7 @@ def _(p):
     error=ValueError,
     message="a failed",
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a", fail=ValueError)])
 
 
@@ -60,12 +63,12 @@ def _(p):
     error=ValueError,
     message="a failed",
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a", fail=ValueError, catch=(Catch(("llm",), "h"),)), S(p, "h")])
 
 
-def _catching(types, fail=ValueError, kind="python"):
-    def build(p):
+def _catching(types: tuple[str, ...], fail: type[BaseException] = ValueError, kind: str = "python") -> Callable[[Probe], Activity]:
+    def build(p: Probe) -> Activity:
         return act([S(p, "a", fail=fail, kind=kind, catch=(Catch(types, "h"),)), S(p, "h")])
 
     return build
@@ -109,7 +112,7 @@ for kind in ("llm", "tool"):
     final={"log": [IN, "q"], "error": err("a", "a failed")},
     ran={"q": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     clauses = (Catch(("llm",), "p"), Catch(("python",), "q"), Catch(("any",), "p"))
     return act([S(p, "a", fail=ValueError, catch=clauses), S(p, "p"), S(p, "q")])
 
@@ -120,7 +123,7 @@ def _(p):
     final={"errors": [err("a", "a failed")], "log": [IN, "p", "q"]},
     ran={"p": 1, "q": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [S(p, "a", fail=ValueError, catch=(Catch(("any",), "f", key="errors"),)), fork("f"), S(p, "p"), S(p, "q")]
     return act(nodes, ("f", "p"), ("f", "q"))
 
@@ -130,7 +133,7 @@ def _(p):
     rule="a clause whose key is None stores nothing; END ends the token",
     final={"error": {}, "log": [IN]},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a", fail=ValueError, catch=(Catch(("any",), END, key=None),))])
 
 
@@ -140,9 +143,9 @@ def _(p):
     final={"errors": [err("a", "a failed"), err("b", "b failed")], "log": [IN, "h", "h"]},
     ran={"h": 2},
 )
-def _(p):
-    catch = lambda: (Catch(("any",), "m", key="errors"),)  # noqa: E731
-    nodes = [S(p, "a", fail=ValueError, catch=catch()), S(p, "b", fail=ValueError, catch=catch(), delay=0.02), merge("m"), S(p, "h")]
+def _(p: Probe) -> Activity:
+    catch = (Catch(("any",), "m", key="errors"),)
+    nodes = [S(p, "a", fail=ValueError, catch=catch), S(p, "b", fail=ValueError, catch=catch, delay=0.02), merge("m"), S(p, "h")]
     return act(nodes, ("m", "h"), entries=("a", "b"))
 
 
@@ -152,7 +155,7 @@ def _(p):
     final={"error": err("Step A", "a failed", "llm", 3)},
     ran={"h": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [S(p, "a", title="Step A", kind="llm", fail=ValueError, retry=Retry(3, 0.0, 1.0), catch=ANY), S(p, "h")]
     return act(nodes)
 
@@ -168,7 +171,7 @@ def _(p):
         {"type": "node_finished", "node": "a", "error": None},
     ],
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a", fail=ValueError, times=2, retry=Retry(3, 0.0, 1.0))])
 
 
@@ -183,7 +186,7 @@ def _(p):
         {"type": "error_caught", "node": "a", "attempts": 3, "goto": ["h"]},
     ],
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a", title="Step A", fail=ValueError, retry=Retry(3, 0.0, 1.0), catch=ANY), S(p, "h")])
 
 
@@ -194,7 +197,7 @@ def _(p):
     ran={"h": 1},
     events=[{"type": "error_caught", "attempts": 1}],
 )
-def _(p):
+def _(p: Probe) -> Activity:
     retry = Retry(3, 0.0, 1.0, ("python",))
     return act([S(p, "a", fail=TimeoutError, retry=retry, catch=ANY), S(p, "h")])
 
@@ -206,7 +209,7 @@ def _(p):
     ran={"h": 1, "b": 1},
     events=[{"type": "log", "level": "warning", "message": "join 'j' never fired: 1 of 2 flows arrived"}],
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [fork("f"), S(p, "a", fail=ValueError, catch=ANY), S(p, "b"), S(p, "h"), join("j"), S(p, "z")]
     return act(nodes, ("f", "a"), ("f", "b"), ("a", "j"), ("b", "j"), ("j", "z"), entries=("f",))
 
@@ -218,6 +221,6 @@ def _(p):
     message="a failed",
     ran={},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [fork("f"), S(p, "a", fail=ValueError), S(p, "b", delay=0.2), S(p, "c", delay=30)]
     return act(nodes, ("f", "a"), ("f", "b"), ("b", "c"), entries=("f",))

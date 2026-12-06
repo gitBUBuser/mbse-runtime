@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import dataclasses
+import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
@@ -216,3 +217,19 @@ async def run_sync(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return await loop.run_in_executor(rt.step_executor, work)
     finally:
         rt.clock.busy -= 1
+
+
+def is_async(fn: Callable[..., Any]) -> bool:
+    """True for an async function or a callable instance with an async `__call__`."""
+    return inspect.iscoroutinefunction(fn) or (callable(fn) and inspect.iscoroutinefunction(fn.__call__))
+
+
+async def call_fn(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Calls a user or step callable: awaits async callables on the loop, runs sync callables on `Runtime.step_executor`
+    (`run_sync`) with context copied, and awaits any awaitable returned by a sync wrapper."""
+    if is_async(fn):
+        return await fn(*args, **kwargs)
+    result = await run_sync(fn, *args, **kwargs)
+    if inspect.isawaitable(result):
+        result = await result
+    return result

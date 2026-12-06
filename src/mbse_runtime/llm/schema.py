@@ -23,17 +23,27 @@ def title_of(schema: Mapping[str, Any]) -> str:
 
 
 def _resolve(node: Any, root: Mapping[str, Any]) -> Any:
+    seen: set[str] = set()
     while isinstance(node, Mapping) and isinstance(node.get("$ref"), str) and node["$ref"].startswith("#/"):
+        ref = node["$ref"]
+        if ref in seen:
+            raise ValueError(f"cyclic schema $ref: {ref}")
+        seen.add(ref)
         target: Any = root
-        for part in node["$ref"][2:].split("/"):
+        for part in ref[2:].split("/"):
             target = target.get(part, {}) if isinstance(target, Mapping) else {}
         node = {**target, **{k: v for k, v in node.items() if k != "$ref"}}
     return node
 
 
-def default_of(node: Any, root: Mapping[str, Any]) -> Any:
+def default_of(node: Any, root: Mapping[str, Any], _seen: frozenset[str] = frozenset()) -> Any:
     """A field's default: its `default`, else the empty value of its type (a «dataType» object: its fields' defaults),
     as an IR producer writes them."""
+    ref = node.get("$ref") if isinstance(node, Mapping) and isinstance(node.get("$ref"), str) else None
+    if ref is not None:
+        if ref in _seen:
+            raise ValueError(f"cyclic schema $ref: {ref}")
+        _seen = _seen | {ref}
     node = _resolve(node, root)
     if not isinstance(node, Mapping):
         return None
@@ -42,7 +52,7 @@ def default_of(node: Any, root: Mapping[str, Any]) -> Any:
         value = copy.deepcopy(node["default"])
         return float(value) if kind == "number" and isinstance(value, int) and not isinstance(value, bool) else value
     if kind == "object":
-        return {name: default_of(sub, root) for name, sub in (node.get("properties") or {}).items()}
+        return {name: default_of(sub, root, _seen) for name, sub in (node.get("properties") or {}).items()}
     return copy.deepcopy(_EMPTY.get(kind)) if isinstance(kind, str) else None
 
 

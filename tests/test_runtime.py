@@ -13,7 +13,6 @@ from typing import Any
 
 from mbse_runtime import END, Activity, ActivityPlan, Key, Manifest, Node, Runtime, RuntimeConfig
 from mbse_runtime.approvals import ask
-from mbse_runtime.clock import POLL
 from mbse_runtime.keys import table
 from mbse_runtime.llm import call_llm
 
@@ -27,9 +26,12 @@ class Quiet:
 
     def __init__(self) -> None:
         self.sent: list[Any] = []
+        self.received: asyncio.Event | None = None
 
     async def send(self, request: Any) -> None:
         self.sent.append(request)
+        if self.received is not None:
+            self.received.set()
 
     async def settled(self, request: Any, outcome: dict[str, Any]) -> None:
         return None
@@ -79,13 +81,13 @@ def test_two_runtimes_run_concurrently_and_share_nothing(tmp_path, capsys):
     b, channel_b, events_b = _runtime(tmp_path)
 
     async def answer_both() -> None:
-        while not (channel_a.sent and channel_b.sent):
-            await asyncio.sleep(POLL)
+        assert channel_a.received is not None and channel_b.received is not None
+        await asyncio.wait_for(asyncio.gather(channel_a.received.wait(), channel_b.received.wait()), 5)
         request_a, request_b = channel_a.sent[0], channel_b.sent[0]
         assert [r.id for r in a.approvals.pending()] == [request_a.id]  # each broker holds its own question
         assert [r.id for r in b.approvals.pending()] == [request_b.id]
         assert await a.webhooks.ensure_serving() and await b.webhooks.ensure_serving()
-        port_a, port_b = a.webhooks.address[1], b.webhooks.address[1]  # type: ignore[index]
+        port_a, port_b = a.webhooks.address[1], b.webhooks.address[1]
         assert port_a != port_b  # port 0 in code: no collision
         # B's question is unknown to A's server; A's own is answered there with its token
         assert await _post(port_a, f"/approvals/{request_b.id}", {"token": request_b.token, "answer": "yes"}) == 404
@@ -95,6 +97,8 @@ def test_two_runtimes_run_concurrently_and_share_nothing(tmp_path, capsys):
         await b.webhooks.stop()
 
     async def both() -> list[Any]:
+        channel_a.received = asyncio.Event()
+        channel_b.received = asyncio.Event()
         return await asyncio.gather(a.run_program(_manifest("A")), b.run_program(_manifest("B")), answer_both())
 
     states_a, states_b, _ = asyncio.run(both())
@@ -139,7 +143,7 @@ def test_two_runtimes_load_the_same_hooks_file_as_two_modules(tmp_path):
     a.hooks.load_file(str(hooks))
     b.hooks.load_file(str(hooks))
     asyncio.run(a.hooks.call("on_run_start", "A#1"))
-    assert a.hooks.module.CALLS == ["A#1"] and b.hooks.module.CALLS == []  # type: ignore[union-attr]
+    assert a.hooks.module.CALLS == ["A#1"] and b.hooks.module.CALLS == []
     assert a.hooks.module is not b.hooks.module
 
 
@@ -170,5 +174,7 @@ def test_importing_the_runtime_starts_nothing_and_reads_nothing():
         "assert not [k for k in os.environ if k.startswith('MBSE_') and k not in START], 'the environment changed'\n"
     )
     environment = {"PYTHONPATH": str(SRC), "SYSTEMROOT": "C:\\Windows", "PATH": ""}
-    done = subprocess.run([sys.executable, "-c", "START = set()\n" + code], capture_output=True, text=True, env=environment, timeout=60)
+    done = subprocess.run(
+        [sys.executable, "-c", "START = set()\n" + code], capture_output=True, text=True, env=environment, timeout=60, check=False
+    )
     assert done.returncode == 0, done.stderr

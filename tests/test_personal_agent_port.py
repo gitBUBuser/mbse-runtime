@@ -78,6 +78,21 @@ def test_a_wait_for_a_person_does_not_restart_the_step_count(monkeypatch):
         replay(monkeypatch, scenario, limited)
 
 
+async def _wait_for_pending(count: int):
+    for _ in range(1000):
+        if len(approvals.pending()) == count:
+            return approvals.pending()
+        await asyncio.sleep(POLL)
+    raise AssertionError(f"{len(approvals.pending())} requests wait, expected {count}")
+
+
+async def _wait_for_commands(commands: list[str], expected: int) -> None:
+    for _ in range(1000):  # this sub-agent finishes while its siblings still wait
+        if len(commands) == expected:
+            return
+        await asyncio.sleep(POLL)
+
+
 @pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0), (1, 2, 0)])
 def test_sub_agents_wait_at_exec_approval_together_and_are_answered_in_any_order(monkeypatch, order):
     tasks = ["first task", "second task", "third task"]
@@ -99,7 +114,7 @@ def test_sub_agents_wait_at_exec_approval_together_and_are_answered_in_any_order
     answers.install(monkeypatch)
     current().llm.set_client(Client(answers))
     monkeypatch.setenv("MBSE_IDE", "127.0.0.1:9")  # the IDE channel: every request waits for `answer`
-    monkeypatch.setattr(sys.stdout, "write", lambda text: len(text))
+    monkeypatch.setattr(sys.stdout, "write", len)
     results = []
     commands = []
 
@@ -115,28 +130,18 @@ def test_sub_agents_wait_at_exec_approval_together_and_are_answered_in_any_order
     monkeypatch.setattr(port, "SESSIONS_SPAWN_TEAM", dataclasses.replace(port.SESSIONS_SPAWN_TEAM, aggregate=aggregate))
     monkeypatch.setattr(port.mcp, "mcp_call_tool", command)
 
-    async def waiting(count):
-        for _ in range(1000):
-            if len(approvals.pending()) == count:
-                return approvals.pending()
-            await asyncio.sleep(POLL)
-        raise AssertionError(f"{len(approvals.pending())} requests wait, expected {count}")
-
     async def go():
         inputs = {"message": "big job", "session": "main"}
         run = asyncio.create_task(scheduler.run_activity(current(), port.AGENT_LOOP, inputs, path="Agent Loop#1"))
-        requests = sorted(await waiting(3), key=lambda request: request.key)
+        requests = sorted(await _wait_for_pending(3), key=lambda request: request.key)
         assert [request.key for request in requests] == [
             (f"Agent Loop#1/sessions_spawn[{item}]/sub_agent_session", port.EXEC_APPROVAL, 1) for item in range(3)
         ]
         for left, item in zip((2, 1, 0), order, strict=True):
             assert approvals.answer(requests[item].id, "allow-once", channel="ide") == "answered"
             if left:
-                await waiting(left)
-                for _ in range(1000):  # this sub-agent finishes while its siblings still wait
-                    if len(commands) == 3 - left:
-                        break
-                    await asyncio.sleep(POLL)
+                await _wait_for_pending(left)
+                await _wait_for_commands(commands, 3 - left)
                 assert not run.done()
         return await asyncio.wait_for(run, 20)
 

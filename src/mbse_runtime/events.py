@@ -28,6 +28,7 @@ calls `rt.events.emit`.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import inspect
 import logging
@@ -38,12 +39,13 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol
 
 from mbse_runtime import context
-from mbse_runtime.clock import POLL
 
 if TYPE_CHECKING:
     from mbse_runtime.runtime import Runtime
 
 log = logging.getLogger("mbse_runtime.events")
+
+MAX_USER_SINK_PENDING = 10_000  # bounded per-sink backlog so a slow user sink cannot exhaust memory
 
 Sink = Callable[[dict[str, Any]], Any]
 
@@ -57,12 +59,15 @@ class Wire(Protocol):
 class _UserSink:
     """One user sink's lane: a queue and at most one worker draining it, so the sink sees events in emission order."""
 
-    def __init__(self, bus: EventBus, fn: Sink) -> None:
+    def __init__(self, bus: EventBus, fn: Sink, *, on_idle: Callable[[], None], max_pending: int = MAX_USER_SINK_PENDING) -> None:
         self.bus = bus
         self.fn = fn
-        self.is_async = inspect.iscoroutinefunction(fn) or (callable(fn) and inspect.iscoroutinefunction(fn.__call__))
+        self.on_idle = on_idle
+        self.max_pending = max_pending
+        self.is_async = context.is_async(fn)
         self.pending: deque[tuple[dict[str, Any], contextvars.Context]] = deque()
         self.busy = False  # a worker is draining (or about to)
+        self.dropped = 0
         self.lock = threading.Lock()
 
     def idle(self) -> bool:
@@ -71,6 +76,9 @@ class _UserSink:
 
     def push(self, event: dict[str, Any], loop: asyncio.AbstractEventLoop | None) -> None:
         with self.lock:
+            if len(self.pending) >= self.max_pending:
+                self.dropped += 1
+                return
             self.pending.append((event, contextvars.copy_context()))
             if self.busy:
                 return
@@ -84,13 +92,19 @@ class _UserSink:
             with self.lock:
                 self.pending.clear()
                 self.busy = False
+            self.on_idle()
 
     def _next(self) -> tuple[dict[str, Any], contextvars.Context] | None:
+        became_idle = False
         with self.lock:
             if not self.pending:
                 self.busy = False
-                return None
-            return self.pending.popleft()
+                became_idle = True
+            else:
+                return self.pending.popleft()
+        if became_idle:
+            self.on_idle()
+        return None
 
     def _drain_sync(self) -> None:
         while (item := self._next()) is not None:
@@ -115,12 +129,14 @@ class _UserSink:
                 with self.lock:
                     self.pending.clear()
                     self.busy = False
+                self.on_idle()
                 raise
 
     def drop(self) -> int:
         with self.lock:
-            dropped = len(self.pending)
+            dropped = len(self.pending) + self.dropped
             self.pending.clear()
+            self.dropped = 0
         return dropped
 
 
@@ -137,6 +153,7 @@ class EventBus:
         self._user_sinks: list[_UserSink] = []
         self._loop: asyncio.AbstractEventLoop | None = None  # the event loop that last emitted (for async user sinks)
         self._wires: list[Wire] = []
+        self._idle_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self._lock = threading.Lock()  # sync steps run in threads, and their helpers emit too
         self.seq = 0
 
@@ -189,7 +206,7 @@ class EventBus:
     def add_user_sink(self, sink: Sink) -> Callable[[], None]:
         """Adds a sink that is user code (see the module docstring): it gets its own lane and never runs inside `emit`.
         Returns a function that removes it again (events already queued for it are still delivered)."""
-        lane = _UserSink(self, sink)
+        lane = _UserSink(self, sink, on_idle=self._notify_idle)
         self._user_sinks.append(lane)
 
         def remove() -> None:
@@ -202,12 +219,40 @@ class EventBus:
         """Whether every user sink has seen everything emitted so far."""
         return all(lane.idle() for lane in list(self._user_sinks))
 
+    def _notify_idle(self) -> None:
+        with self._lock:
+            waiters = list(self._idle_waiters)
+        for loop, ready in waiters:
+            if not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(ready.set)
+
     async def flush(self, timeout: float = 2.0) -> None:
         """Waits (at most `timeout` seconds) until every user sink has seen what was emitted; what is left after that is
         dropped with a warning."""
-        deadline = time.monotonic() + timeout
-        while not self.sinks_idle() and time.monotonic() < deadline:
-            await asyncio.sleep(POLL)
+        if not self.sinks_idle():
+            loop = asyncio.get_running_loop()
+            ready = asyncio.Event()
+            waiter = (loop, ready)
+            with self._lock:
+                self._idle_waiters.append(waiter)
+            try:
+                deadline = time.monotonic() + timeout
+                while not self.sinks_idle():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    ready.clear()
+                    if self.sinks_idle():
+                        break
+                    try:
+                        await asyncio.wait_for(ready.wait(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        break
+            finally:
+                with self._lock:
+                    if waiter in self._idle_waiters:
+                        self._idle_waiters.remove(waiter)
         self._drop_pending()
 
     def flush_blocking(self, timeout: float = 2.0) -> None:

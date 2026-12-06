@@ -31,16 +31,19 @@ from __future__ import annotations
 import collections.abc
 import enum
 import inspect
+import logging
 import re
 import sys
 import types
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Union
 
 from mbse_runtime import context
 from mbse_runtime.toolspec import ToolSpec, check_arguments
+
+log = logging.getLogger("mbse_runtime.tools")
 
 _SECTIONS = ("args", "arguments", "parameters", "params", "returns", "return", "raises", "yields", "example", "examples", "note", "notes")
 _HEADER = re.compile(r"^(\w+):\s*$")
@@ -136,7 +139,7 @@ def _model_schema(annotation: Any) -> dict[str, Any]:
     """A model's own schema, its `$ref`s inlined and its titles dropped."""
     try:
         raw = annotation.model_json_schema()
-    except Exception:  # a model whose schema cannot be made: no constraint
+    except (TypeError, ValueError, AttributeError, RuntimeError):  # a model whose schema cannot be made: no constraint
         return {}
     if not isinstance(raw, dict):
         return {}
@@ -146,7 +149,13 @@ def _model_schema(annotation: Any) -> dict[str, Any]:
 def _typed_dict_hints(cls: Any) -> dict[str, Any]:
     try:
         return typing.get_type_hints(cls)
-    except Exception:  # a field annotation that cannot be resolved here: that field is any value
+    except (
+        NameError,
+        TypeError,
+        AttributeError,
+        SyntaxError,
+        ValueError,
+    ):  # a field annotation that cannot be resolved here: that field is any value
         return {name: Any for name in getattr(cls, "__annotations__", {})}
 
 
@@ -164,6 +173,63 @@ def _fixed_tuple(args: tuple[Any, ...]) -> bool:
     return bool(args) and not (len(args) == 2 and args[1] is Ellipsis)
 
 
+def _uniform_json_type(values: Sequence[Any]) -> str | None:
+    kinds = {_json_type(value) for value in values}
+    if len(kinds) == 1 and "" not in kinds:
+        return kinds.pop()
+    return None
+
+
+def _typed_dict_schema(annotation: Any, seen: tuple[Any, ...]) -> dict[str, Any]:
+    hints = _typed_dict_hints(annotation)
+    required = getattr(annotation, "__required_keys__", frozenset())
+    schema: dict[str, Any] = {
+        "properties": {name: schema_of(hint, (*seen, annotation)) for name, hint in hints.items()},
+        "type": "object",
+    }
+    if any(name in required for name in hints):
+        schema["required"] = [name for name in hints if name in required]
+    return _described(schema, annotation)
+
+
+def _enum_schema(annotation: Any) -> dict[str, Any]:
+    values = [member.value for member in annotation]
+    enum_schema: dict[str, Any] = {"enum": values}
+    if uniform := _uniform_json_type(values):
+        enum_schema["type"] = uniform
+    return _described(enum_schema, annotation)
+
+
+def _literal_schema(args: tuple[Any, ...]) -> dict[str, Any]:
+    literal: dict[str, Any] = {"const": args[0]} if len(args) == 1 else {"enum": list(args)}
+    if uniform := _uniform_json_type(args):
+        literal["type"] = uniform
+    return dict(sorted(literal.items()))
+
+
+def _tuple_schema(annotation: Any, origin: Any, args: tuple[Any, ...], seen: tuple[Any, ...]) -> dict[str, Any]:
+    if args == ((),):  # `tuple[()]` before Python 3.11
+        args = ()
+    if _fixed_tuple(args) or (origin is tuple and not args and annotation is not tuple):  # `tuple[int, str]`, `tuple[()]`
+        places = {"prefixItems": [schema_of(a, seen) for a in args]} if args else {}
+        return {"maxItems": len(args), "minItems": len(args), **places, "type": "array"}
+    return {"items": schema_of(args[0] if args else Any, seen), "type": "array"}
+
+
+def _container_schema(annotation: Any, origin: Any, args: tuple[Any, ...], seen: tuple[Any, ...]) -> dict[str, Any]:
+    container = origin or annotation
+    if container is tuple:
+        return _tuple_schema(annotation, origin, args, seen)
+    if container in _LISTS:
+        return {"items": schema_of(args[0] if args else Any, seen), "type": "array"}
+    if container in _SETS:
+        return {"items": schema_of(args[0] if args else Any, seen), "type": "array", "uniqueItems": True}
+    if container in _DICTS:
+        value = args[1] if len(args) == 2 else Any
+        return {"additionalProperties": True if value is Any else schema_of(value, seen), "type": "object"}
+    return {}
+
+
 def schema_of(annotation: Any, seen: tuple[Any, ...] = ()) -> dict[str, Any]:
     """The JSON Schema of a type hint; an annotation it does not know is no constraint (`{}`), never an error."""
     try:
@@ -176,47 +242,15 @@ def schema_of(annotation: Any, seen: tuple[Any, ...] = ()) -> dict[str, Any]:
     if _is_model(annotation):
         return _model_schema(annotation)
     if typing.is_typeddict(annotation):
-        hints = _typed_dict_hints(annotation)
-        required = getattr(annotation, "__required_keys__", frozenset())
-        schema: dict[str, Any] = {
-            "properties": {name: schema_of(hint, (*seen, annotation)) for name, hint in hints.items()},
-            "type": "object",
-        }
-        if any(name in required for name in hints):
-            schema["required"] = [name for name in hints if name in required]
-        return _described(schema, annotation)
+        return _typed_dict_schema(annotation, seen)
     if _is_enum(annotation):
-        values = [member.value for member in annotation]
-        kinds = {_json_type(value) for value in values}
-        enum_schema: dict[str, Any] = {"enum": values}
-        if len(kinds) == 1 and "" not in kinds:
-            enum_schema["type"] = kinds.pop()
-        return _described(enum_schema, annotation)
+        return _enum_schema(annotation)
     origin, args = typing.get_origin(annotation), typing.get_args(annotation)
     if origin in _UNIONS:
         return {"anyOf": [schema_of(arg, seen) for arg in args]}
     if origin is Literal:
-        kinds = {_json_type(value) for value in args}
-        literal: dict[str, Any] = {"const": args[0]} if len(args) == 1 else {"enum": list(args)}
-        if len(kinds) == 1 and "" not in kinds:
-            literal["type"] = kinds.pop()
-        return dict(sorted(literal.items()))
-    container = origin or annotation
-    if container is tuple:
-        if args == ((),):  # `tuple[()]` before Python 3.11
-            args = ()
-        if _fixed_tuple(args) or (origin is tuple and not args and annotation is not tuple):  # `tuple[int, str]`, `tuple[()]`
-            places = {"prefixItems": [schema_of(a, seen) for a in args]} if args else {}
-            return {"maxItems": len(args), "minItems": len(args), **places, "type": "array"}
-        return {"items": schema_of(args[0] if args else Any, seen), "type": "array"}
-    if container in _LISTS:
-        return {"items": schema_of(args[0] if args else Any, seen), "type": "array"}
-    if container in _SETS:
-        return {"items": schema_of(args[0] if args else Any, seen), "type": "array", "uniqueItems": True}
-    if container in _DICTS:
-        value = args[1] if len(args) == 2 else Any
-        return {"additionalProperties": True if value is Any else schema_of(value, seen), "type": "object"}
-    return {}
+        return _literal_schema(args)
+    return _container_schema(annotation, origin, args, seen)
 
 
 def _jsonable(value: Any) -> tuple[bool, Any]:
@@ -235,7 +269,7 @@ def _jsonable(value: Any) -> tuple[bool, Any]:
     if _is_model(type(value)) and callable(model_dump):
         try:
             return _jsonable(model_dump(mode="json"))
-        except Exception:
+        except (TypeError, ValueError, AttributeError, RuntimeError):
             return False, None
     return False, None
 
@@ -259,7 +293,8 @@ def _as_declared(annotation: Any, value: Any) -> Any:
             if len(options) == 1 or _accepts(option, value):
                 try:
                     return _as_declared(option, value)
-                except Exception:
+                except (TypeError, ValueError, KeyError, AttributeError) as error:
+                    log.debug("union option %r rejected value: %s", option, error)
                     continue
         return value
     container = origin or annotation
@@ -284,7 +319,7 @@ def _accepts(option: Any, value: Any) -> bool:
 
     try:
         return bool(jsonschema.Draft202012Validator(schema_of(option)).is_valid(value))
-    except Exception:
+    except (jsonschema.SchemaError, jsonschema.ValidationError, TypeError, ValueError):
         return False
 
 
@@ -298,12 +333,14 @@ class FunctionTool(ToolSpec):
     func: Callable[..., Any] | None = None
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        assert self.func is not None
+        if self.func is None:
+            raise RuntimeError(f"tool {self.name!r} has no bound function")
         return self.func(*args, **kwargs)
 
     @property
     def __wrapped__(self) -> Callable[..., Any]:
-        assert self.func is not None
+        if self.func is None:
+            raise RuntimeError(f"tool {self.name!r} has no bound function")
         return self.func
 
 
@@ -314,14 +351,23 @@ def _hints(func: Callable[..., Any]) -> dict[str, Any]:
             # schema: read the annotations of a stand-in without defaults.
             return typing.get_type_hints(types.SimpleNamespace(__annotations__=func.__annotations__, __globals__=func.__globals__))
         return typing.get_type_hints(func)
-    except Exception:  # an annotation that cannot be resolved here: that parameter is any value
+    except (
+        NameError,
+        TypeError,
+        AttributeError,
+        SyntaxError,
+        ValueError,
+    ):  # an annotation that cannot be resolved here: that parameter is any value
         hints: dict[str, Any] = {}
         for name, parameter in inspect.signature(func).parameters.items():
             annotation = parameter.annotation
             if isinstance(annotation, str):
                 try:
-                    annotation = eval(annotation, getattr(func, "__globals__", {}))  # the tool's own annotation
-                except Exception:
+                    resolved = typing.get_type_hints(
+                        types.SimpleNamespace(__annotations__={name: annotation}, __globals__=getattr(func, "__globals__", {}))
+                    )
+                    annotation = resolved.get(name, Any)
+                except (NameError, TypeError, AttributeError, SyntaxError, ValueError):
                     annotation = Any
             if annotation is not inspect.Parameter.empty:
                 hints[name] = annotation
@@ -364,9 +410,7 @@ def build(func: Callable[..., Any], name: str | None = None, description: str | 
     async def run(args: dict[str, Any]) -> Any:
         given = check_arguments(args, parameters)
         kwargs = {key: _as_declared(hints.get(key, Any), given[key]) for key in names if key in given}
-        if inspect.iscoroutinefunction(func):
-            return await func(**kwargs)
-        return await context.run_sync(func, **kwargs)  # the step executor, with the context copied
+        return await context.call_fn(func, **kwargs)
 
     return FunctionTool(tool_name, tool_description, parameters, run, func=func)
 

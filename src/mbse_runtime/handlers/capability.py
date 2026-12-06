@@ -20,32 +20,31 @@ inputs and its code may come from data (the tool-repair loop).
 
 from __future__ import annotations
 
-import inspect
-import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 from mbse_runtime import context, mcp, usercode
+from mbse_runtime import keys as keys_mod
 from mbse_runtime.handlers import LoadContext, StepFunction
+from mbse_runtime.ir.text import bound_text, uri_filler
 from mbse_runtime.ir.values import Value, compile_value
 from mbse_runtime.toolspec import ToolSpec
-
-URI_PLACEHOLDER = re.compile(r"\{([A-Za-z_]\w*)\}")  # `{name}` in a URI template
 
 
 def build_read(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     where = node["title"]
     bindings = {name: compile_value(ref, load.expressions, where=f"{where}: {name}") for name, ref in node["bindings"].items()}
-    store = _store(node["key"], load)
+    key = node["key"]
+    keys = load.keys
     source = node["source"]
     if source is None:
         return _nothing
     if "server" in source:
         server = source["server"]
-        parts = _template(node["uri"], bindings)
+        fill = uri_filler(node["uri"], bindings)
 
         async def read_from_server(state: Mapping[str, Any]) -> dict[str, Any]:
-            return store(await mcp.mcp_read_resource(server, _fill(parts, bindings, state)))
+            return keys_mod.write_entry(keys, key, await mcp.mcp_read_resource(server, fill(state)))
 
         return read_from_server
     capability = _capability(load, source["capability"])
@@ -53,15 +52,17 @@ def build_read(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     values = {name: bindings.get(name) or _state_text(name) for name in _parameters(capability)}
 
     async def read_from_function(state: Mapping[str, Any]) -> dict[str, Any]:
-        result = await _result(function(**{name: str(value(state)) for name, value in values.items()}))
-        return store(str(result))
+        kwargs = {name: str(value(state)) for name, value in values.items()}
+        result = await context.call_fn(function, **kwargs)
+        return keys_mod.write_entry(keys, key, str(result))
 
     return read_from_function
 
 
 def build_call(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     arguments = _arguments(node, load)
-    store = _store(node["key"], load)
+    key = node["key"]
+    keys = load.keys
     source = node["source"]
     if source is None:
         return _nothing
@@ -70,20 +71,21 @@ def build_call(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         server = source["server"]
 
         async def call_on_server(state: Mapping[str, Any]) -> dict[str, Any]:
-            return store(await mcp.mcp_call_tool(server, tool, {name: value(state) for name, value in arguments}))
+            return keys_mod.write_entry(keys, key, await mcp.mcp_call_tool(server, tool, {name: value(state) for name, value in arguments}))
 
         return call_on_server
     spec = capability_tool(_capability(load, source["capability"]), load)
 
     async def call_function(state: Mapping[str, Any]) -> dict[str, Any]:
-        return store(str(await spec.ainvoke({name: value(state) for name, value in arguments})))
+        return keys_mod.write_entry(keys, key, str(await spec.ainvoke({name: value(state) for name, value in arguments})))
 
     return call_function
 
 
 def build_prompt(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     arguments = _arguments(node, load)
-    store = _store(node["key"], load)
+    key = node["key"]
+    keys = load.keys
     source = node["source"]
     if source is None:
         return _nothing
@@ -92,14 +94,17 @@ def build_prompt(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         server = source["server"]
 
         async def prompt_from_server(state: Mapping[str, Any]) -> dict[str, Any]:
-            return store(await mcp.mcp_get_prompt(server, prompt, {name: str(value(state)) for name, value in arguments}))
+            return keys_mod.write_entry(
+                keys, key, await mcp.mcp_get_prompt(server, prompt, {name: str(value(state)) for name, value in arguments})
+            )
 
         return prompt_from_server
     function = load.code.prompt(_capability(load, source["capability"]))
 
     async def prompt_from_function(state: Mapping[str, Any]) -> dict[str, Any]:
-        result = await _result(function(**{name: str(value(state)) for name, value in arguments}))
-        return store(str(result))
+        kwargs = {name: str(value(state)) for name, value in arguments}
+        result = await context.call_fn(function, **kwargs)
+        return keys_mod.write_entry(keys, key, str(result))
 
     return prompt_from_function
 
@@ -133,7 +138,7 @@ def capability_tool(capability: Mapping[str, Any], load: LoadContext) -> ToolSpe
                 own,
                 args or {},
                 source,
-                patch=usercode.bound_text(value(context.run_state())),
+                patch=bound_text(value(context.run_state())),
                 signature=signature,
                 pins=pins,
                 examples=examples,
@@ -154,14 +159,6 @@ def _arguments(node: Mapping[str, Any], load: LoadContext) -> list[tuple[str, Va
     return [(a["name"], compile_value(a["value"], load.expressions, where=f"{node['title']}: {a['name']}")) for a in node["arguments"]]
 
 
-def _store(key: str | None, load: LoadContext) -> Callable[[Any], dict[str, Any]]:
-    if key is None:  # the call happened; its result is not stored
-        return lambda value: {}
-    if key in load.keys and load.keys[key].reducer == "append":
-        return lambda value: {key: [value]}
-    return lambda value: {key: value}
-
-
 def _capability(load: LoadContext, capability_id: str) -> Mapping[str, Any]:
     for capability in load.model["capabilities"]:
         if capability["id"] == capability_id:
@@ -175,24 +172,3 @@ def _parameters(capability: Mapping[str, Any]) -> list[str]:
 
 def _state_text(name: str) -> Value:
     return lambda state: state.get(name, "")
-
-
-async def _result(value: Any) -> Any:
-    return await value if inspect.isawaitable(value) else value
-
-
-def _template(uri: str, bindings: Mapping[str, Value]) -> list[str | tuple[str]]:
-    """The URI split into literal text and the names of its bound `{name}` segments (an unbound one stays literal)."""
-    parts: list[str | tuple[str]] = []
-    last = 0
-    for match in URI_PLACEHOLDER.finditer(uri):
-        if match.group(1) in bindings:
-            parts.append(uri[last : match.start()])
-            parts.append((match.group(1),))
-            last = match.end()
-    parts.append(uri[last:])
-    return parts
-
-
-def _fill(parts: list[str | tuple[str]], bindings: Mapping[str, Value], state: Mapping[str, Any]) -> str:
-    return "".join(part if isinstance(part, str) else str(bindings[part[0]](state)) for part in parts)

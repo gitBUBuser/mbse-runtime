@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from contracts.support import Probe, S, act, activity_final, flow_final, fork, join, merge
 from mbse_runtime.graph import END, Activity, Catch
@@ -87,7 +87,7 @@ REFUSED = [
     Refused(
         "an edge from a tuple of sources",
         "there are no implicit joins; use a join node",
-        lambda p: act([S(p, "a"), S(p, "b")], (("a", "b"), "b")),
+        lambda p: act([S(p, "a"), S(p, "b")], cast(Any, (("a", "b"), "b"))),
         "a source is one node name",
     ),
     Refused(

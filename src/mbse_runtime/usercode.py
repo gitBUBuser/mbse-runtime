@@ -17,13 +17,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from mbse_runtime import context
+from mbse_runtime import keys as keys_mod
 from mbse_runtime.errors import CodeRejected
-from mbse_runtime.failures import CATEGORIES, attach
+from mbse_runtime.failures import CATEGORIES, attach, make_error
 
 DEFAULT_CODE_TIMEOUT = 10.0  # seconds patched code may run (MBSE_CODE_TIMEOUT)
 
@@ -40,7 +42,7 @@ def code_update(node_name: str, result: Any, keys: Mapping[str, Any], known: fro
     unknown = sorted(str(key) for key in result if key not in known)
     if unknown:
         logging.getLogger("mbse_runtime.model").warning(f"[{node_name}] ignored keys that are not in the state: {', '.join(unknown)}")
-    return {key: [value] if key in keys and keys[key].reducer == "append" else value for key, value in result.items() if key in known}
+    return {key: keys_mod.wrap_write(keys, key, value) for key, value in result.items() if key in known}
 
 
 def pin_result(node_name: str, result: Any, pins: Mapping[str, str]) -> dict[str, Any]:
@@ -55,16 +57,8 @@ def pin_result(node_name: str, result: Any, pins: Mapping[str, str]) -> dict[str
         )
     missing = sorted(pin for pin in pins if pin not in result)
     if missing:
-        print(f"[{node_name}] did not return: {', '.join(missing)}", file=sys.stderr)
+        sys.stderr.write(f"[{node_name}] did not return: {', '.join(missing)}\n")
     return {key: result[pin] for pin, key in pins.items() if pin in result}
-
-
-def bound_text(value: Any) -> str | None:
-    """A definition from data: its text, or None - the step's own definition - for nothing or an empty text."""
-    if value is None:
-        return None
-    text = value if isinstance(value, str) else str(value)
-    return text if text.strip() else None
 
 
 def strip_fences(code: str) -> str:
@@ -150,9 +144,38 @@ def _runs_patch(step: str, source: str, code: str, signature: str, pins: tuple[s
     return True
 
 
-# --- code from data: the safety gate and the isolated runner (verbatim from the former generated runtime) ----------------
+# --- code from data: the safety gate and the isolated runner ------------------------------------------------------------
 
-_GATED: dict[str, str] = {}  # patched functions that passed the gate -> their name
+_ISOLATED_KEEP_ENV = (
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "PATH",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "LANG",
+    "LC_ALL",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+)
+
+_ISOLATED_SECRET_PREFIXES = ("MBSE_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "AZURE_", "AWS_", "GITHUB_")
+_ISOLATED_SECRET_SUFFIXES = ("_API_KEY", "_KEY", "_TOKEN", "_SECRET")
+
+
+def _isolated_env() -> dict[str, str]:
+    """Minimal environment for isolated patched code: OS essentials only, never provider keys or runtime tokens."""
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if upper in _ISOLATED_KEEP_ENV and not (upper.startswith(_ISOLATED_SECRET_PREFIXES) or upper.endswith(_ISOLATED_SECRET_SUFFIXES)):
+            env[key] = value
+    env["PYTHONUTF8"] = "1"
+    return env
+
 
 _ISOLATED = r"""
 import json, sys, traceback
@@ -185,16 +208,22 @@ def _patched_function(source: str, signature: str) -> str:
     return signature + "\n" + textwrap.indent(source, "    ")
 
 
-def _call_isolated(step: str, function_source: str, name: str, inputs: Mapping[str, Any]) -> Any:
-    """Calls a patched function in a separate Python process, with a timeout; its exception is raised here."""
-    import builtins
+def _invoke_isolated(step: str, function_source: str, name: str, inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """Runs a patched function in a separate Python process and returns the raw JSON reply dict."""
     import subprocess
 
     timeout = _timeout()
     request = json.dumps({"source": function_source, "name": name, "inputs": inputs}, default=str)
     try:
         run = subprocess.run(
-            [sys.executable, "-I", "-c", _ISOLATED], input=request, capture_output=True, text=True, encoding="utf-8", timeout=timeout
+            [sys.executable, "-I", "-c", _ISOLATED],
+            input=request,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=_isolated_env(),
+            timeout=timeout,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         raise TimeoutError(f"the patched code of {step} ran longer than {timeout:g} s") from None
@@ -203,32 +232,47 @@ def _call_isolated(step: str, function_source: str, name: str, inputs: Mapping[s
         raise RuntimeError(f"the patched code of {step} ended without an answer: {run.stderr.strip()[-500:]}")
     if run.stdout[:marker].strip():
         logging.getLogger("mbse_runtime.model").warning(run.stdout[:marker].strip())  # what the patched code printed
-    reply = json.loads(run.stdout[marker + len("\n@@mbse-code ") :])
+    return json.loads(run.stdout[marker + len("\n@@mbse-code ") :])
+
+
+def _call_isolated(step: str, function_source: str, name: str, inputs: Mapping[str, Any]) -> Any:
+    """Calls a patched function in a separate Python process, with a timeout; its exception is raised here."""
+    reply = _invoke_isolated(step, function_source, name, inputs)
     if "error" not in reply:
         return reply["result"]
-    cls = getattr(builtins, reply["error"], None)
-    if not (isinstance(cls, type) and issubclass(cls, Exception)):
-        cls = type(reply["error"], (Exception,), {})
-    try:
-        error = cls(reply["message"])
-    except Exception:
-        error = type(reply["error"], (Exception,), {})(reply["message"])
+    error = make_error(reply["error"], reply["message"])
     attach(error, mbse_traceback=reply["traceback"])
     raise error
 
 
 def _gate(step: str, function_source: str, pins: tuple[str, ...], examples: tuple[Any, ...]) -> str:
-    """The safety gate of patched code: it parses, its function takes the step's inputs, its test cases pass."""
+    """The safety gate of patched code: it parses, defines only pure functions/imports (no top-level executable
+    statements, no async def, no *args/**kwargs), matches the step's inputs, and passes its test cases."""
     import ast
 
     try:
         tree = ast.parse(function_source)
     except SyntaxError as error:
         raise CodeRejected(f"patched code rejected: syntax error: {error.msg} (line {error.lineno})") from None
-    functions = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+
+    functions: list[ast.FunctionDef] = []
+    for index, node in enumerate(tree.body):
+        if isinstance(node, ast.AsyncFunctionDef):
+            raise CodeRejected("patched code rejected: async functions are not supported")
+        if isinstance(node, ast.FunctionDef):
+            functions.append(node)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        elif index == 0 and isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            continue  # module docstring only
+        else:
+            raise CodeRejected(f"patched code rejected: top-level {type(node).__name__} statements are not allowed")
+
     if not functions:
         raise CodeRejected("patched code rejected: it defines no function")
     arguments = functions[0].args
+    if arguments.vararg is not None or arguments.kwarg is not None:
+        raise CodeRejected("patched code rejected: *args and **kwargs are not allowed")
     names = [a.arg for a in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]]
     if sorted(names) != sorted(pins):
         raise CodeRejected(
@@ -236,23 +280,33 @@ def _gate(step: str, function_source: str, pins: tuple[str, ...], examples: tupl
         )
     for number, (given, expected) in enumerate(examples, 1):
         try:
-            got = _call_isolated(step, function_source, functions[0].name, given)
-        except Exception as error:
+            reply = _invoke_isolated(step, function_source, functions[0].name, given)
+        except (TimeoutError, OSError, ValueError, RuntimeError) as error:
             raise CodeRejected(f"patched code rejected: test case {number} raised {type(error).__name__}: {error}") from None
-        if got != expected:
-            raise CodeRejected(f"patched code rejected: test case {number} failed: expected {expected!r}, got {got!r}")
+        if "error" in reply:
+            raise CodeRejected(f"patched code rejected: test case {number} raised {reply['error']}: {reply['message']}") from None
+        if reply["result"] != expected:
+            raise CodeRejected(f"patched code rejected: test case {number} failed: expected {expected!r}, got {reply['result']!r}")
     return functions[0].name
+
+
+def _gate_cache_key(function_source: str, pins: tuple[str, ...], examples: tuple[Any, ...]) -> tuple[str, tuple[str, ...], str]:
+    return function_source, tuple(pins), json.dumps(examples, sort_keys=True, default=str)
 
 
 def _run_patched(
     step: str, source: str, signature: str, pins: tuple[str, ...], inputs: Mapping[str, Any], examples: tuple[Any, ...]
 ) -> Any:
-    """Patched code: through the gate once, then run in a separate process."""
+    """Patched code: through the gate once per runtime/(source, pins, examples), then run in a separate process."""
     function_source = _patched_function(source, signature)
-    name = _GATED.get(function_source)
+    current = context.CURRENT.get()
+    cache = current.gated_code if current is not None else None
+    key = _gate_cache_key(function_source, pins, examples)
+    name = cache.get(key) if cache is not None else None
     if name is None:
         name = _gate(step, function_source, pins, examples)
-        _GATED[function_source] = name
+        if cache is not None:
+            cache[key] = name
     return _call_isolated(step, function_source, name, inputs)
 
 
@@ -265,7 +319,7 @@ class RaisedError(Exception):
 
 def raised_error(value: Any, type_: str, step: str) -> Exception:
     """What a <<raise>> step raises: the error dict it is handed (its type, message and step kept), or its value as the message."""
-    message, origin, category, cls = "raised", step, "python", RaisedError
+    message, origin, category = "raised", step, "python"
     if isinstance(value, dict):
         message = str(value.get("message", value))
         origin = value.get("step") or step
@@ -276,7 +330,9 @@ def raised_error(value: Any, type_: str, step: str) -> Exception:
     if type_ in CATEGORIES and type_ != "any":
         category = type_
     elif type_ and type_ != "any":
-        category, cls = "python", type(type_.rsplit(".", 1)[-1], (RaisedError,), {})
-    error = cls(message)
+        error = make_error(type_, message, bases=(RaisedError,), use_builtins=False)
+        attach(error, mbse_type="python", mbse_step=origin)
+        return error
+    error = RaisedError(message)
     attach(error, mbse_type=category, mbse_step=origin)
     return error

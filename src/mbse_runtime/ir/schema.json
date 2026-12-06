@@ -113,7 +113,7 @@
   "additionalProperties": false,
   "$defs": {
     "ValueRef": {
-      "description": "Where a binding slot gets its value (decided 2026-12-01). Compiled once at load (ir/values.py).",
+      "description": "Where a binding slot gets its value. Compiled once at load (ir/values.py).",
       "oneOf": [
         {
           "$ref": "#/$defs/KeyRef"
@@ -386,7 +386,7 @@
         "from": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "to": {
           "type": "string",
@@ -410,7 +410,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -424,7 +424,7 @@
           "items": {
             "type": "string",
             "minLength": 1,
-            "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+            "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
           }
         }
       },
@@ -493,7 +493,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "kind": {
           "enum": [
@@ -514,7 +514,7 @@
         },
         "parameters": {
           "type": "object",
-          "description": "JSON Schema of its arguments, precomputed (decision 6)."
+          "description": "Precomputed JSON Schema of its arguments."
         },
         "uri": {
           "type": "string",
@@ -647,7 +647,7 @@
             "capability": {
               "type": "string",
               "minLength": 1,
-              "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+              "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
             }
           },
           "required": [
@@ -710,7 +710,7 @@
     },
     "ContextEntry": {
       "type": "object",
-      "description": "One part of an agent's context, in order. Every agent has an explicit list (decision 5): system = the non-data entries with role system; user = role user plus data; data splits user parts into before / after. Several MCP fetches are gathered first (system, before, after). Empty parts are skipped; parts join with a blank line. A resource part is '# Resource <uri template>\\n<text>'.",
+      "description": "One part of an agent's context, in order. Every agent has an explicit list: system = the non-data entries with role system; user = role user plus data; data splits user parts into before / after. Several MCP fetches are gathered first (system, before, after). Empty parts are skipped; parts join with a blank line. A resource part is '# Resource <uri template>\\n<text>'.",
       "properties": {
         "kind": {
           "enum": [
@@ -773,7 +773,7 @@
         "activity": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "description": {
           "type": "string",
@@ -826,7 +826,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         }
       },
       "required": [
@@ -1014,7 +1014,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -1044,7 +1044,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -1074,7 +1074,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -1104,7 +1104,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -1134,7 +1134,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -1164,7 +1164,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -1223,7 +1223,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -1282,7 +1282,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -1345,7 +1345,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -1431,7 +1431,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -1568,7 +1568,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -1636,7 +1636,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -1759,7 +1759,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -1851,7 +1851,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -1943,7 +1943,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -2035,7 +2035,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -2110,7 +2110,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -2194,7 +2194,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -2321,7 +2321,7 @@
             "id": {
               "type": "string",
               "minLength": 1,
-              "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+              "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
             },
             "name": {
               "type": "string",
@@ -2358,7 +2358,7 @@
             "id": {
               "type": "string",
               "minLength": 1,
-              "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+              "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
             },
             "name": {
               "type": "string",
@@ -2467,7 +2467,7 @@
             "id": {
               "type": "string",
               "minLength": 1,
-              "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+              "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
             },
             "name": {
               "type": "string",
@@ -2556,7 +2556,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -2731,7 +2731,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "label": {
           "type": "string",
@@ -2754,7 +2754,7 @@
               "items": {
                 "type": "string",
                 "minLength": 1,
-                "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+                "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
               },
               "description": "The trigger's own start nodes; null = the activity's entries."
             },
@@ -2788,7 +2788,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "label": {
           "type": "string",
@@ -2811,7 +2811,7 @@
               "items": {
                 "type": "string",
                 "minLength": 1,
-                "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+                "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
               },
               "description": "The trigger's own start nodes; null = the activity's entries."
             },
@@ -2845,7 +2845,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "label": {
           "type": "string",
@@ -2868,7 +2868,7 @@
               "items": {
                 "type": "string",
                 "minLength": 1,
-                "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+                "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
               },
               "description": "The trigger's own start nodes; null = the activity's entries."
             },
@@ -2906,7 +2906,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "label": {
           "type": "string",
@@ -2929,7 +2929,7 @@
               "items": {
                 "type": "string",
                 "minLength": 1,
-                "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+                "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
               },
               "description": "The trigger's own start nodes; null = the activity's entries."
             },
@@ -2967,7 +2967,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "label": {
           "type": "string",
@@ -2990,7 +2990,7 @@
               "items": {
                 "type": "string",
                 "minLength": 1,
-                "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+                "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
               },
               "description": "The trigger's own start nodes; null = the activity's entries."
             },
@@ -3028,7 +3028,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "label": {
           "type": "string",
@@ -3051,7 +3051,7 @@
               "items": {
                 "type": "string",
                 "minLength": 1,
-                "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+                "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
               },
               "description": "The trigger's own start nodes; null = the activity's entries."
             },
@@ -3111,7 +3111,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string",
@@ -3135,7 +3135,7 @@
               "items": {
                 "type": "string",
                 "minLength": 1,
-                "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+                "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
               },
               "minItems": 1
             }
@@ -3157,7 +3157,7 @@
           "items": {
             "type": "string",
             "minLength": 1,
-            "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+            "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
           }
         },
         "nodes": {
@@ -3207,7 +3207,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         },
         "name": {
           "type": "string"
@@ -3239,7 +3239,7 @@
         "block": {
           "type": "string",
           "minLength": 1,
-          "description": "A model id (SemanticNode.Id / activity id): every reference between IR objects uses ids."
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
         }
       },
       "required": [

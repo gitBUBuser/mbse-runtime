@@ -8,7 +8,6 @@ so the handler sees it. The results of one runtime are kept in its `Requirements
 
 from __future__ import annotations
 
-import inspect
 import json
 import sys
 from collections.abc import Callable
@@ -33,7 +32,7 @@ class Requirements:
         node = context.current_node()
         where = {"node": node.id} if node is not None else {}  # the step whose output it checked
         self._rt.events.emit("requirement_checked", requirement=requirement_id, satisfied=satisfied, **where)
-        print(f"[{requirement_id}] {'VERIFIED' if satisfied else 'VIOLATED'}: {text}", file=sys.stderr)
+        sys.stderr.write(f"[{requirement_id}] {'VERIFIED' if satisfied else 'VIOLATED'}: {text}\n")
         if not satisfied and (strict or not self._rt.config.requirements_warn):
             raise RequirementViolation(f"{requirement_id} violated: {text}")
 
@@ -57,7 +56,7 @@ def verify_requirement(requirement_id: str, text: str, satisfied: bool, strict: 
 
 def with_requirements(step: Callable[..., Any], check: Callable[[Any, Any], None]) -> Callable[..., Any]:
     """Wraps an activity step: after it runs, `check(state, update)` verifies the requirements it satisfies."""
-    if inspect.iscoroutinefunction(step):
+    if context.is_async(step):
 
         async def run_async(state: Any) -> Any:
             update = await step(state)

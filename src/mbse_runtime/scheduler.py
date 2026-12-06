@@ -40,10 +40,11 @@ import asyncio
 import copy
 import inspect
 import logging
+import sys
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -138,21 +139,8 @@ def input_state(keys: Mapping[str, Key], state: Mapping[str, Any]) -> dict[str, 
     return values
 
 
-def is_async(fn: Callable[..., Any]) -> bool:
-    return inspect.iscoroutinefunction(fn) or (callable(fn) and inspect.iscoroutinefunction(fn.__call__))
-
-
-async def call_fn(fn: Callable[..., Any], *args: Any) -> Any:
-    """Calls a node or team function: a coroutine function is awaited, a sync one runs in the runtime's step executor
-    (`context.run_sync`) with the current context copied, so it sees the run and node. A sync function cannot be cancelled once it runs: a
-    cancelled task stops waiting for it, but the thread finishes. A sync function that returns an awaitable (a
-    wrapper around an async one) has it awaited here."""
-    if is_async(fn):
-        return await fn(*args)
-    result = await context.run_sync(fn, *args)
-    if inspect.isawaitable(result):
-        result = await result
-    return result
+is_async = context.is_async
+call_fn = context.call_fn
 
 
 def node_info(node: Node, state: Mapping[str, Any]) -> NodeInfo:
@@ -196,6 +184,51 @@ async def gather_or_cancel(coros: Iterable[Awaitable[Any]]) -> list[Any]:
 # --- one run ------------------------------------------------------------------------------------------------------
 
 Lineage = tuple[tuple[int, frozenset[int]], ...]
+OrderKey = tuple[tuple[tuple[int, int, int], ...], int]
+_DONE: frozenset[int] = frozenset()
+
+
+class _History:
+    """Append-only record-id chain shared across forks without copying and flattened on joins."""
+
+    __slots__ = ("items", "parent")
+
+    def __init__(self, items: list[int] | None = None, parent: _History | None = None) -> None:
+        self.parent = parent
+        self.items: list[int] = [] if items is None else items
+
+    def append(self, record: int) -> None:
+        self.items.append(record)
+
+    def fork(self) -> _History:
+        return _History(parent=self if self.items else self.parent)
+
+    def collect(self, into: set[int], seen: set[int]) -> None:
+        chunk: _History | None = self
+        while chunk is not None:
+            chunk_id = id(chunk)
+            if chunk_id in seen:
+                break
+            seen.add(chunk_id)
+            into.update(chunk.items)
+            chunk = chunk.parent
+
+
+class _Record:
+    """One committed write with its precomputed scope-tree sort key and open fork frames."""
+
+    __slots__ = ("id", "key", "label", "open_frames", "order_key", "value")
+
+    def __init__(self, record_id: int, lineage: Lineage, key: str, value: Any, label: str) -> None:
+        self.id = record_id
+        self.key = key
+        self.value = value
+        self.label = label
+        self.order_key: OrderKey = (
+            tuple((frame, sys.maxsize, 0) if branches is _DONE else (frame, max(branches), len(branches)) for frame, branches in lineage),
+            record_id,
+        )
+        self.open_frames: Lineage = tuple((frame, branches) for frame, branches in lineage if branches is not _DONE)
 
 
 @dataclass(eq=False)
@@ -205,7 +238,7 @@ class _Token:
     node: str
     state: dict[str, Any]
     lineage: Lineage = ()
-    history: tuple[int, ...] = ()
+    history: _History = field(default_factory=_History)
 
 
 @dataclass
@@ -228,8 +261,9 @@ class _Run:
         self.run = run
         self.top = top
         self.input: dict[str, Any] = {}
-        self.records: list[tuple[int, Lineage, str, Any, str]] = []
+        self.records: list[_Record] = []
         self.frames = 0  # fork firings so far (frame 0 is the entries' virtual fork)
+        self.frame_sizes: dict[int, int] = {}  # frame -> total branch count, so completed forks collapse on join
         self.steps = 0  # steps started: the step limit counts these
         self.running: dict[asyncio.Future[_Outcome], _Token] = {}
         self.queues: dict[str, dict[str, deque[_Token]]] = {}  # join -> incoming source -> its flows, first in first out
@@ -284,6 +318,8 @@ class _Run:
             if name not in activity.by_name:
                 raise ValueError(f"«activity» {activity.name} has no node {name!r} to start at")
         try:
+            if len(start) > 1:
+                self.frame_sizes[0] = len(start)
             for index, name in enumerate(start):
                 lineage: Lineage = ((0, frozenset({index})),) if len(start) > 1 else ()
                 self._arrive(_Token(name, copy.deepcopy(self.input), lineage), name)
@@ -360,8 +396,9 @@ class _Run:
             self._flow_event(node, out)
             self.frames += 1
             frame = self.frames
+            self.frame_sizes[frame] = len(out)
             for index, target in enumerate(out):
-                branch = _Token(target, copy.deepcopy(token.state), (*token.lineage, (frame, frozenset({index}))), token.history)
+                branch = _Token(target, copy.deepcopy(token.state), (*token.lineage, (frame, frozenset({index}))), token.history.fork())
                 self._arrive(branch, target, name)
         elif node.kind == "merge":
             self._flow_event(node, out)
@@ -385,7 +422,7 @@ class _Run:
         target = self.activity.out[node.name][0]
         while all(queues.values()):
             heads = [queue[0] for queue in queues.values()]
-            if len(heads) == 1 and not heads[0].lineage:  # nothing was forked: the join only passes it on
+            if len(heads) == 1 and not self._has_open_frame(heads[0].lineage):  # nothing open was forked: pass it on
                 queues[sources[0]].popleft()
                 self._flow_event(node, [target])
                 self._arrive(heads[0], target, node.name)
@@ -398,9 +435,10 @@ class _Run:
             frame, branches = shared
             first = heads[0]
             cut = next(index for index, (number, _) in enumerate(first.lineage) if number == frame)
-            history = tuple(sorted({i for head in heads for i in head.history}, key=self._order))
-            self._check(history)
-            joined = _Token(target, self._replay(history), (*first.lineage[:cut], (frame, branches)), history)
+            ordered = self._ordered_history(heads)
+            self._check_ordered(ordered)
+            joined_lineage = self._joined_lineage(first.lineage[:cut], frame, branches)
+            joined = _Token(target, self._replay_ordered(ordered), joined_lineage, _History(ordered))
             changed = [name for name in self.keys if joined.state.get(name) != first.state.get(name)]
             self._flow_event(node, [target])
             if changed:
@@ -410,16 +448,28 @@ class _Run:
                 return
 
     @staticmethod
+    def _has_open_frame(lineage: Lineage) -> bool:
+        return any(branches is not _DONE for _, branches in lineage)
+
+    def _joined_lineage(self, prefix: Lineage, frame: int, branches: frozenset[int]) -> Lineage:
+        """Collapses a completed fork frame into a single marker so fork-join loops stay O(nesting depth)."""
+        if len(branches) == self.frame_sizes.get(frame):
+            if prefix and prefix[-1][1] is _DONE:
+                return (*prefix[:-1], (frame, _DONE))
+            return (*prefix, (frame, _DONE))
+        return (*prefix, (frame, branches))
+
+    @staticmethod
     def _shared_frame(heads: Sequence[_Token]) -> tuple[int, frozenset[int]] | None:
-        """The frame (searching from the innermost) that every head's lineage has with pairwise disjoint branches, and the
-        union of its branches."""
-        maps = [dict(head.lineage) for head in heads]
-        for frame, _ in reversed(heads[0].lineage):
-            if not all(frame in found for found in maps):
+        """The open frame (searching from the innermost) that every head's lineage has with pairwise disjoint branches,
+        and the union of its branches."""
+        maps = [{frame: branches for frame, branches in head.lineage if branches is not _DONE} for head in heads]
+        for frame, branches in reversed(heads[0].lineage):
+            if branches is _DONE or not all(frame in found for found in maps):
                 continue
             sets = [found[frame] for found in maps]
             total = frozenset().union(*sets)
-            if len(total) == sum(len(branches) for branches in sets):
+            if len(total) == sum(len(part) for part in sets):
                 return frame, total
         return None
 
@@ -436,54 +486,84 @@ class _Run:
                     "Assign it to a new local and write that."
                 )
         for name, value in update.items():
-            self.records.append((len(self.records), token.lineage, name, value, label))
+            record_id = len(self.records)
+            self.records.append(_Record(record_id, token.lineage, name, value, label))
             token.state[name] = keys_mod.apply_write(self.keys.get(name), token.state.get(name), value)
-            token.history = (*token.history, len(self.records) - 1)
+            token.history.append(record_id)
 
-    def _order(self, record: int) -> tuple[list[tuple[int, int, int]], int]:
-        """Where a record sorts: its place in the scope tree, never when it was made."""
-        lineage = self.records[record][1]
-        return [(frame, max(branches), len(branches)) for frame, branches in lineage], record
+    def _order_key(self, record: int) -> OrderKey:
+        """Where a record sorts: its precomputed place in the scope tree, never when it was made."""
+        return self.records[record].order_key
 
-    def _replay(self, history: Iterable[int]) -> dict[str, Any]:
+    def _ordered_history(self, tokens: Iterable[_Token]) -> list[int]:
+        ids: set[int] = set()
+        seen: set[int] = set()
+        for token in tokens:
+            token.history.collect(ids, seen)
+        return sorted(ids, key=self._order_key)
+
+    def _replay_ordered(self, ordered: Sequence[int]) -> dict[str, Any]:
         state = copy.deepcopy(self.input)
-        for record in sorted(set(history), key=self._order):
-            _, _, name, value, _ = self.records[record]
-            state[name] = keys_mod.apply_write(self.keys.get(name), state.get(name), value)
+        records = self.records
+        keys = self.keys
+        for record_id in ordered:
+            record = records[record_id]
+            state[record.key] = keys_mod.apply_write(keys.get(record.key), state.get(record.key), record.value)
         return state
 
-    def _check(self, history: Iterable[int]) -> None:
+    def _check_ordered(self, ordered: Sequence[int]) -> None:
         """Raises ParallelWriteError for the first two records of one "last" key that were written in parallel branches."""
-        ordered = sorted(set(history), key=self._order)
-        by_key: dict[str, list[int]] = {}
-        for record in ordered:
-            name = self.records[record][2]
-            key = self.keys.get(name)
-            if key is None or key.reducer == "last":
-                by_key.setdefault(name, []).append(record)
-        position = {record: index for index, record in enumerate(ordered)}
-        first: tuple[int, int] | None = None
-        for found in by_key.values():
-            pair = next(((a, b) for index, a in enumerate(found) for b in found[index + 1 :] if self._parallel(a, b)), None)
-            if pair is not None and (first is None or (position[pair[0]], position[pair[1]]) < (position[first[0]], position[first[1]])):
-                first = pair
-        if first is not None:
-            a, b = first
+        records = self.records
+        keys = self.keys
+        by_key: dict[str, list[tuple[int, int, Lineage]]] = {}
+        seen_lineage: dict[str, set[Lineage]] = {}
+        for pos, record_id in enumerate(ordered):
+            record = records[record_id]
+            open_frames = record.open_frames
+            if not open_frames:
+                continue
+            name = record.key
+            key = keys.get(name)
+            if key is not None and key.reducer != "last":
+                continue
+            lineages = seen_lineage.setdefault(name, set())
+            if open_frames in lineages:
+                continue  # an earlier write to this key with identical open frames always precedes this one
+            lineages.add(open_frames)
+            by_key.setdefault(name, []).append((pos, record_id, open_frames))
+
+        best: tuple[int, int, int, int] | None = None
+        for entries in by_key.values():
+            if len(entries) < 2:
+                continue
+            by_frame: dict[int, list[tuple[int, int, frozenset[int]]]] = {}
+            for pos_b, rec_b, open_b in entries:
+                for frame, branches_b in open_b:
+                    earlier = by_frame.get(frame)
+                    if earlier is None:
+                        continue
+                    for pos_a, rec_a, branches_a in earlier:
+                        if best is not None and (pos_a, pos_b) >= (best[0], best[1]):
+                            break
+                        if branches_a.isdisjoint(branches_b):
+                            best = (pos_a, pos_b, rec_a, rec_b)
+                            break
+                for frame, branches_b in open_b:
+                    by_frame.setdefault(frame, []).append((pos_b, rec_b, branches_b))
+
+        if best is not None:
+            _, _, a, b = best
             raise ParallelWriteError(
-                f"'{self.records[a][4]}' and '{self.records[b][4]}' both wrote '{self.records[a][2]}' in parallel branches. "
+                f"'{records[a].label}' and '{records[b].label}' both wrote '{records[a].key}' in parallel branches. "
                 "Give the key a reducer (append or merge), or let one step run after the other."
             )
-
-    def _parallel(self, a: int, b: int) -> bool:
-        first, second = dict(self.records[a][1]), dict(self.records[b][1])
-        return any(frame in second and branches.isdisjoint(second[frame]) for frame, branches in first.items())
 
     # the end ----------------------------------------------------------------------------------------------------
 
     def _finish(self) -> dict[str, Any]:
-        history: set[int] = {i for token in self.ended for i in token.history}
+        tokens: list[_Token] = list(self.ended)
         if self.final is not None:
-            history.update(self.final.history)
+            tokens.append(self.final)
             dropped = {self._id(token.node) for token in self.running.values()}
             for join, queues in self.queues.items():
                 if any(queues.values()):
@@ -498,9 +578,10 @@ class _Run:
                     log.warning(message)
                     self.events.emit("log", run_path=self.run.path, level="warning", message=message)
                     for queue in waiting:
-                        history.update(i for token in queue for i in token.history)
-        self._check(history)
-        return self._replay(history)
+                        tokens.extend(queue)
+        ordered = self._ordered_history(tokens)
+        self._check_ordered(ordered)
+        return self._replay_ordered(ordered)
 
     # one step ---------------------------------------------------------------------------------------------------
 
@@ -510,11 +591,10 @@ class _Run:
         return _Outcome(token, node, step.targets, step.clause.region if step.clause is not None else None)
 
     def _error_update(self, node: Node, clause: Catch, error: BaseException, attempts: int) -> dict[str, Any]:
-        update: dict[str, Any] = {}
         if clause.key and clause.key in self.keys:
             value = failures.error_info(error, node.kind, node.label, attempts)
-            update[clause.key] = [value] if self.keys[clause.key].reducer == "append" else value
-        return update
+            return keys_mod.write_entry(self.keys, clause.key, value)
+        return {}
 
     def _finished(self, node: Node, keys: list[str], error: BaseException | None, started: float, after: Sequence[str] = ()) -> None:
         """`node_finished`; `next`: where the token goes on to (the IDE lights the edges taken), "__end__" for its end."""

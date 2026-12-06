@@ -182,11 +182,13 @@ class WarmHost:
                 from mbse_runtime.ir.load import load as ir_load  # the schema check is imported with the first program
 
                 manifest = ir_load(load.package, scripted=dry)
-            except BaseException as error:  # reported as the program's end
+            except Exception as error:  # reported as the program's end (never swallow CancelledError)
                 self.loading -= 1
                 rt = Runtime(self._config(environ, dry, None))
                 remove = rt.events.add_wire(connection)
                 traceback.print_exc()
+                sys.stdout.flush()
+                sys.stderr.flush()
                 self.ending = True
                 rt.events.emit("finished", run_path="", code=1, states=None, message=f"{type(error).__name__}: {error}")
                 remove()
@@ -210,6 +212,8 @@ class WarmHost:
                 if load.stepping or dry:
                     asyncio.get_running_loop().call_soon(rt.debug.expect_stop)  # held at the first step, or idle
                 code, states, message = await outcome(rt, manifest, running, printed=not dry)
+                sys.stdout.flush()
+                sys.stderr.flush()
                 self.ending = True  # from here on the next `load` is taken (and waits for the clearing away below)
                 rt.events.emit("finished", run_path="", code=code, states=states, message=message)
             finally:

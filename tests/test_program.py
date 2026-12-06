@@ -64,17 +64,20 @@ def test_a_webhook_trigger_runs_on_a_post_and_its_server_stops_after(monkeypatch
     monkeypatch.setenv("MBSE_MAX_RUNS", "1")
     rt = current()
 
-    async def post_when_listening() -> None:
-        while rt.webhooks.address is None:
-            await asyncio.sleep(POLL)
-        reader, writer = await asyncio.open_connection(*rt.webhooks.address)
-        body = b'{"text": "hi"}'
-        writer.write(b"POST /in HTTP/1.1\r\nHost: x\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
-        await writer.drain()
-        await reader.read()
-        writer.close()
-
     async def go() -> dict[str, Any]:
+        listening = asyncio.Event()
+        rt.events.add_sink(lambda e: listening.set() if e["type"] == "webhook_listening" else None)
+
+        async def post_when_listening() -> None:
+            await asyncio.wait_for(listening.wait(), 5)
+            assert rt.webhooks.address is not None
+            reader, writer = await asyncio.open_connection(*rt.webhooks.address)
+            body = b'{"text": "hi"}'
+            writer.write(b"POST /in HTTP/1.1\r\nHost: x\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+            await writer.drain()
+            await reader.read()
+            writer.close()
+
         plan = ActivityPlan("Main", counter(), triggers=(Webhook("/in", payload_key="payload"),))
         states, _ = await asyncio.gather(rt.run_program(Manifest("t", (plan,))), post_when_listening())
         return states
@@ -100,19 +103,33 @@ def test_a_signal_from_one_activity_triggers_another(monkeypatch):
 
 
 def test_a_file_trigger_runs_when_a_matching_file_appears(monkeypatch, tmp_path, caplog):
+    import logging
+
     monkeypatch.setenv("MBSE_MAX_RUNS", "1")
     rt = current()
 
-    async def touch() -> None:
-        while not rt.runners:
-            await asyncio.sleep(POLL)
-        await asyncio.sleep(0.1)  # the watcher took its first look
-        (tmp_path / "new.txt").write_text("x", encoding="utf-8")
-
     async def go() -> dict[str, Any]:
-        plan = ActivityPlan("Main", counter(), triggers=(FileChanged(str(tmp_path / "*.txt"), "payload"),))
-        states, _ = await asyncio.gather(rt.run_program(Manifest("t", (plan,))), touch())
-        return states
+        watching = asyncio.Event()
+
+        class WatchReady(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if "[files] watching " in record.getMessage():
+                    watching.set()
+
+        handler = WatchReady()
+        logger = logging.getLogger("mbse_runtime.model")
+        logger.addHandler(handler)
+        try:
+
+            async def touch() -> None:
+                await asyncio.wait_for(watching.wait(), 5)
+                (tmp_path / "new.txt").write_text("x", encoding="utf-8")
+
+            plan = ActivityPlan("Main", counter(), triggers=(FileChanged(str(tmp_path / "*.txt"), "payload"),))
+            states, _ = await asyncio.gather(rt.run_program(Manifest("t", (plan,))), touch())
+            return states
+        finally:
+            logger.removeHandler(handler)
 
     with caplog.at_level("WARNING", logger="mbse_runtime.model"):
         state = asyncio.run(go())["Main"]

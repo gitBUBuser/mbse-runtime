@@ -13,6 +13,8 @@ wire: an event the schema does not describe fails the test. A test of the bus it
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -22,7 +24,7 @@ from mbse_runtime import Runtime, RuntimeConfig
 
 
 @pytest.fixture(autouse=True)
-def rt(request, monkeypatch, tmp_path):
+def rt(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Runtime]:
     for name in list(os.environ):
         if name.startswith("MBSE_") and name != "MBSE_TIME_SCALE":
             monkeypatch.delenv(name)

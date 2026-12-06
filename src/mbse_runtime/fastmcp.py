@@ -40,10 +40,12 @@ def install_subscriptions(mcp: Any, hook: Callable[[], Callable[[str], Any] | No
 
     async def notify_resource_updated(uri: str) -> None:
         """Call when a resource changed: every subscribed client gets notifications/resources/updated."""
+        from anyio import BrokenResourceError, ClosedResourceError
+
         for session in list(subscribers.get(uri, set())):
             try:
                 await session.send_resource_updated(AnyUrl(uri))
-            except Exception:
+            except (OSError, RuntimeError, ValueError, BrokenResourceError, ClosedResourceError):
                 subscribers[uri].discard(session)  # the client went away
 
     return notify_resource_updated

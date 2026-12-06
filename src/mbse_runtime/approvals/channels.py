@@ -8,11 +8,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import http.client
 import json
 import logging
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -61,21 +60,26 @@ class IdeChannel:
         )
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:  # the body carries a token: never follow
-        return None
-
-
 def post_json(url: str, body: bytes, headers: dict[str, str]) -> int:
-    if not url.lower().startswith(("http://", "https://")):
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
         raise ValueError("only http(s) URLs are allowed")
-    opener = urllib.request.build_opener(_NoRedirect)
-    http_request = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json", **headers})
+    target = parts.path or "/"
+    if parts.query:
+        target = f"{target}?{parts.query}"
+    conn: http.client.HTTPConnection = (
+        http.client.HTTPSConnection(parts.hostname, parts.port, timeout=10)
+        if scheme == "https"
+        else http.client.HTTPConnection(parts.hostname, parts.port, timeout=10)
+    )
     try:
-        with opener.open(http_request, timeout=10) as response:
-            return int(response.status)
-    except urllib.error.HTTPError as error:
-        return int(error.code)
+        conn.request("POST", target, body=body, headers={"Content-Type": "application/json", **headers})
+        response = conn.getresponse()
+        response.read()
+        return int(response.status)
+    finally:
+        conn.close()
 
 
 def host_of(url: str) -> str:
@@ -96,22 +100,25 @@ class WebhookChannel:
         url = self._rt.settings.setting("approvals.webhook.url", env="MBSE_APPROVAL_WEBHOOK_URL")
         return str(url) if url else None
 
-    async def _deliver(self, url: str, payload: dict[str, Any]) -> None:
+    async def _deliver(self, url: str, payload: dict[str, Any]) -> bool:
         body = json.dumps(payload, default=str).encode()
         headers: dict[str, str] = {}
         secret_env = self._rt.settings.setting("approvals.webhook.secret_env")
         if secret_env:
             secret = self._rt.config.env(str(secret_env), "") or ""
-            if secret:
-                headers["X-Mbse-Signature"] = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-            else:
-                log.warning("approvals.webhook.secret_env names %s, which is not set: the POST is not signed", secret_env)
+            if not secret:
+                log.warning("approvals.webhook.secret_env names %s, which is not set: refusing unsigned approval webhook", secret_env)
+                return False
+            headers["X-Mbse-Signature"] = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
         try:
             status = await asyncio.to_thread(post_json, url, body, headers)
             if status >= 400:
                 log.warning("approval webhook at %s answered HTTP %s", host_of(url), status)
-        except Exception as error:  # delivery failures never fail the run
+                return False
+            return True
+        except (http.client.HTTPException, OSError, ValueError) as error:  # delivery failures never crash the run; caller sees False
             log.warning("approval webhook at %s failed: %s", host_of(url), type(error).__name__)  # the error text can quote the URL
+            return False
 
     async def send(self, request: ApprovalRequest) -> bool:
         url = self._url()
@@ -119,7 +126,8 @@ class WebhookChannel:
             log.warning("approval channel webhook: approvals.webhook.url is not set")
             return False
         server = self._rt.webhooks
-        await server.ensure_serving()  # the answer link points at our own server
+        if not await server.ensure_serving():  # the answer link points at our own server
+            return False
         base = self._rt.settings.setting("approvals.webhook.answer_base", env="MBSE_APPROVAL_WEBHOOK_ANSWER_BASE") or server.base_url()
         payload = {
             "event": "requested",
@@ -134,8 +142,7 @@ class WebhookChannel:
             "name": request.name,
             "key": list(request.key),
         }
-        await self._deliver(url, payload)
-        return True
+        return await self._deliver(url, payload)
 
     async def settled(self, request: ApprovalRequest, outcome: dict[str, Any]) -> None:
         url = self._url()
@@ -163,8 +170,8 @@ def channel_names(rt: Runtime, explicit: Sequence[str] | None) -> list[str]:
     if not names:
         names = ["ide"] if rt.events.live else ["console"]
     result: list[str] = []
-    for name in names:
-        name = str(name).strip()
+    for raw in names:
+        name = str(raw).strip()
         if name and name not in result:
             result.append(name)
     return result

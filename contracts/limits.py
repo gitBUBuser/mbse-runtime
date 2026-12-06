@@ -9,11 +9,12 @@ caller and the callee counts its own steps against its own limit; a wait for a p
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Sequence
 from itertools import pairwise
 from typing import Any
 
 from contracts.case import Group
-from contracts.support import KEYS, S, act, fork, join, key_table
+from contracts.support import KEYS, Probe, S, act, fork, join, key_table
 from mbse_runtime import approvals, compose, context, scheduler
 from mbse_runtime.errors import StepLimitError
 from mbse_runtime.graph import Activity, Node, Retry
@@ -28,7 +29,7 @@ WAITS = ("none", "approval", "breakpoint")
 TEXT = "«activity» {name} reached its step limit ({n} steps; Max steps per run). Raise the limit, or check for a loop that never ends."
 
 
-def positions(length: int, wait: str) -> list[int | None]:
+def positions(length: int, wait: str) -> Sequence[int | None]:
     """Where the wait is: nowhere, at the first step, in the middle, at the last (one entry when they coincide)."""
     if wait == "none":
         return [None]
@@ -91,7 +92,7 @@ def build(placement: str, length: int, limit: int, wait: str, at: int | None) ->
     return Activity("O", TEAM_KEYS, [Node("lead", lead)], entries=("lead",), max_steps=1), "C", held
 
 
-def _calls(inner: Activity):
+def _calls(inner: Activity) -> Callable[[dict[str, Any]], Any]:
     async def step(state: dict[str, Any]) -> dict[str, Any]:
         update, _ = await compose.call(inner, state)
         return update
@@ -131,15 +132,22 @@ cases = Group("limits")
 RULE = "every step that starts counts 1, so a chain of L steps under a limit of N runs iff L <= N"
 
 
-def _chain(p, length, limit):
+def _chain(p: Probe, length: int, limit: int) -> Activity:
     names = [f"s{i}" for i in range(1, length + 1)]
     return act([S(p, n) for n in names], *pairwise(names), entries=("s1",), max_steps=limit)
+
+
+def _fixed_chain(length: int, limit: int) -> Callable[[Probe], Activity]:
+    def build(p: Probe) -> Activity:
+        return _chain(p, length, limit)
+
+    return build
 
 
 for _length in range(1, 6):
     if _length <= 4:
         cases.case(f"a chain of {_length} under a limit of 4 runs", rule=RULE, ran={f"s{i}": 1 for i in range(1, _length + 1)})(
-            lambda p, n=_length: _chain(p, n, 4)
+            _fixed_chain(_length, 4)
         )
     else:
         cases.case(
@@ -148,7 +156,7 @@ for _length in range(1, 6):
             error=StepLimitError,
             message=TEXT.format(name="A", n=4),
             ran={f"s{i}": 1 for i in range(1, 5)},
-        )(lambda p: _chain(p, 5, 4))
+        )(_fixed_chain(5, 4))
 
 
 @cases.case(
@@ -158,7 +166,7 @@ for _length in range(1, 6):
     final={"log": ["a", "b"]},
     state={},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a", fail=ValueError, times=2, retry=Retry(3, 0.0, 1.0)), S(p, "b")], ("a", "b"), max_steps=2)
 
 
@@ -169,7 +177,7 @@ def _(p):
     final={"log": ["a", "b", "r"]},
     state={},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [fork("f"), S(p, "a"), S(p, "b"), join("j"), S(p, "r")]
     return act(nodes, ("f", "a"), ("f", "b"), ("a", "j"), ("b", "j"), ("j", "r"), entries=("f",), max_steps=3)
 
@@ -181,7 +189,7 @@ def _(p):
     message=TEXT.format(name="A", n=3),
     ran={"a": 1, "b": 1, "r": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     from mbse_runtime.graph import END, Catch
 
     nodes = [fork("f"), S(p, "a"), S(p, "b"), join("j"), S(p, "r"), S(p, "z", catch=(Catch(("any",), END),))]

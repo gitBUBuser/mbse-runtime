@@ -22,18 +22,20 @@ import sys
 from collections.abc import Callable, Iterator, Mapping
 from functools import lru_cache, partial
 from importlib import resources
-from typing import Any
+from typing import Any, cast
 
 from mbse_runtime import context as run_context
 from mbse_runtime import handlers as handler_registry
 from mbse_runtime import mcp
-from mbse_runtime.graph import END, Activity, Catch, Control, Node, Region, RequirementCheck, Retry
+from mbse_runtime.graph import END, Activity, Catch, Control, Node, Region, RequirementCheck, Retry, RouteFn, StepFn
 from mbse_runtime.handlers import LoadContext
 from mbse_runtime.ir.code import code_provider
-from mbse_runtime.ir.values import compile_value
+from mbse_runtime.ir.values import Value, compile_value
 from mbse_runtime.keys import Key, table
-from mbse_runtime.program import ActivityPlan, After, Every, FileChanged, Manifest, OnSignal, ResourceChanged, Webhook
+from mbse_runtime.program import ActivityPlan, After, Every, FileChanged, Manifest, OnSignal, ResourceChanged, Trigger, Webhook
 from mbse_runtime.requirements import holds, verify_requirement
+
+HandlerBuilder = Callable[[Mapping[str, Any], LoadContext], StepFn]
 
 IR_VERSION = 1
 MODEL_FILE = "model.json"
@@ -59,7 +61,7 @@ def schema() -> dict[str, Any]:
 
 def check(model: Any, where: str = MODEL_FILE) -> None:
     """Raises IrError naming every problem (its JSON path) when `model` is not IR v1."""
-    version = model.get("ir_version") if isinstance(model, Mapping) else None
+    version: Any = cast(Mapping[str, Any], model).get("ir_version") if isinstance(model, Mapping) else None
     if version != IR_VERSION:
         from mbse_runtime import __version__
 
@@ -69,8 +71,8 @@ def check(model: Any, where: str = MODEL_FILE) -> None:
         )
     import jsonschema
 
-    validator = jsonschema.Draft202012Validator(schema())
-    errors = sorted(validator.iter_errors(model), key=lambda e: list(e.absolute_path))
+    validator: Any = jsonschema.Draft202012Validator(schema())
+    errors: list[Any] = sorted(validator.iter_errors(model), key=lambda e: list(e.absolute_path))
     if errors:
         lines = [f"  {e.json_path}: {_short(e)}" for e in errors[:20]]
         more = f"\n  ... and {len(errors) - 20} more" if len(errors) > 20 else ""
@@ -79,12 +81,12 @@ def check(model: Any, where: str = MODEL_FILE) -> None:
 
 def _short(error: Any) -> str:
     # a oneOf over node kinds reports every alternative; the closest one says more
-    best = error
+    best: Any = error
     if error.context:
-        import jsonschema.exceptions
-
-        best = jsonschema.exceptions.best_match(error.context) or error
-    return best.message if len(best.message) <= 300 else best.message[:300] + "…"
+        exceptions_mod: Any = importlib.import_module("jsonschema.exceptions")
+        best = exceptions_mod.best_match(error.context) or error
+    message = str(best.message)
+    return message if len(message) <= 300 else message[:300] + "…"
 
 
 def package_root(package: str) -> str:
@@ -95,9 +97,13 @@ def package_root(package: str) -> str:
     return next(iter(spec.submodule_search_locations))
 
 
-def load(package: str, *, scripted: bool = False, handlers: Mapping[str, Any] | None = None) -> Manifest:
+def load(package: str, *, scripted: bool = False, handlers: Mapping[str, HandlerBuilder] | None = None) -> Manifest:
     """The program of an exported package: `<package>/model.json` validated and compiled. `scripted`: user code answers
-    from the dry-run answers (MBSE_CODE=scripted) and is never imported."""
+    from the dry-run answers (MBSE_CODE=scripted) and user modules (`steps/`, `capabilities/`, `hooks.py`) are never
+    imported.
+
+    Trust boundary: compiler-generated `<package>/expressions.py` IS imported even when `scripted=True` so guards and
+    value bindings can evaluate; do not load untrusted packages without auditing `expressions.py` first."""
     folder = package_root(package)
     path = os.path.join(folder, MODEL_FILE)
     try:
@@ -126,14 +132,14 @@ def build(
     folder: str,
     expressions: Any = None,
     scripted: bool = False,
-    handlers: Mapping[str, Any] | None = None,
+    handlers: Mapping[str, HandlerBuilder] | None = None,
 ) -> Manifest:
     """Compiles a checked model into a Manifest. `handlers`: kind -> builder (default: the registry)."""
     registry = handlers if handlers is not None else handler_registry.HANDLERS
     root = os.path.dirname(os.path.abspath(folder))  # the folder holding pyproject.toml, mbse.toml and servers/
     code = code_provider(package, scripted)
     built: dict[str, Activity] = {}
-    plans = []
+    plans: list[ActivityPlan] = []
     for activity in model["activities"]:
         context = LoadContext(
             package=package,
@@ -190,14 +196,25 @@ def _keys(activity: Mapping[str, Any]) -> dict[str, Key]:
 
 
 def _prompt_reader(folder: str) -> Callable[[str], str]:
+    base = os.path.realpath(folder)
+
     def read(path: str) -> str:
-        with open(os.path.join(folder, path), encoding="utf-8", newline="") as f:
+        if os.path.isabs(path):
+            raise IrError(f"prompt path {path!r} must be relative to the package folder")
+        target = os.path.realpath(os.path.join(base, path))
+        try:
+            inside = os.path.commonpath([base, target]) == base and target != base
+        except ValueError:
+            inside = False
+        if not inside:
+            raise IrError(f"prompt path {path!r} escapes the package folder")
+        with open(target, encoding="utf-8", newline="") as f:
             return f.read()
 
     return read
 
 
-def _activity(activity: Mapping[str, Any], context: LoadContext, registry: Mapping[str, Any]) -> Activity:
+def _activity(activity: Mapping[str, Any], context: LoadContext, registry: Mapping[str, HandlerBuilder]) -> Activity:
     names = {node["id"]: node["name"] for node in activity["nodes"]}
     regions = {region["id"]: region["name"] for region in activity["regions"]}
     where = activity["name"]
@@ -280,7 +297,7 @@ def _block_checks(model: Mapping[str, Any], expressions: Any) -> tuple[Callable[
     for activity in model["activities"]:
         for key in activity["keys"]:
             defaults.setdefault(key["name"], key["default"])
-    compiled = []
+    compiled: list[tuple[Mapping[str, Any], Value, Mapping[str, Any]]] = []
     for check in checks:
         block = blocks.get(check["block"])
         if block is None:
@@ -289,7 +306,7 @@ def _block_checks(model: Mapping[str, Any], expressions: Any) -> tuple[Callable[
 
     def verify_block_requirements() -> None:
         for check, rule, fields in compiled:
-            scope = {**copy.deepcopy(defaults), **fields, "output": None}
+            scope: dict[str, Any] = {**copy.deepcopy(defaults), **fields, "output": None}
             verify_requirement(check["id"], check["text"], holds(partial(rule, scope)))
 
     return (verify_block_requirements,)
@@ -301,13 +318,19 @@ def _check_keys(activity: Mapping[str, Any], keys: Mapping[str, Key]) -> None:
 
     def visit(value: Any, where: str) -> None:
         if isinstance(value, Mapping):
-            if value.get("kind") == "key" and isinstance(value.get("key"), str) and "value" not in value and value["key"] not in keys:
-                missing.append(f"{where}: {value['key']}")
-            for k, v in value.items():
+            mapping = cast(Mapping[str, Any], value)
+            if (
+                mapping.get("kind") == "key"
+                and isinstance(mapping.get("key"), str)
+                and "value" not in mapping
+                and mapping["key"] not in keys
+            ):
+                missing.append(f"{where}: {mapping['key']}")
+            for k, v in mapping.items():
                 if k != "schema":  # an output schema is data, not bindings
                     visit(v, where)
         elif isinstance(value, list):
-            for item in value:
+            for item in cast(list[Any], value):
                 visit(item, where)
 
     for node in activity["nodes"]:
@@ -318,10 +341,10 @@ def _check_keys(activity: Mapping[str, Any], keys: Mapping[str, Key]) -> None:
         raise IrError(f"{activity['name']}: reads keys the activity does not have: " + "; ".join(missing))
 
 
-def _routes(activity: Mapping[str, Any], name_of: Callable[[str, str], str], context: LoadContext) -> dict[str, Callable[..., Any]]:
+def _routes(activity: Mapping[str, Any], name_of: Callable[[str, str], str], context: LoadContext) -> dict[str, RouteFn]:
     """A route per node with a guarded outgoing edge: the first edge (in drawing order) whose guard holds, else its
     first unguarded edge, else the end."""
-    routes: dict[str, Callable[..., Any]] = {}
+    routes: dict[str, RouteFn] = {}
     by_source: dict[str, list[Mapping[str, Any]]] = {}
     for edge in activity["edges"]:
         by_source.setdefault(edge["from"], []).append(edge)
@@ -351,11 +374,11 @@ def _start(activity: Mapping[str, Any]) -> bool | tuple[str, ...]:
     start = activity["start"]
     if isinstance(start, list):
         names = {node["id"]: node["name"] for node in activity["nodes"]}
-        return tuple(names[n] for n in start)
+        return tuple(names[n] for n in cast(list[str], start))
     return bool(start)
 
 
-def _trigger(trigger: Mapping[str, Any], activity: Mapping[str, Any], context: LoadContext) -> Any:
+def _trigger(trigger: Mapping[str, Any], activity: Mapping[str, Any], context: LoadContext) -> Trigger:
     names = {node["id"]: node["name"] for node in activity["nodes"]}
     entry = tuple(names[n] for n in trigger["entry"]) if trigger["entry"] is not None else None
     payload_key: str | None = trigger["payload_key"]
@@ -397,7 +420,9 @@ def _resource_reader(capability_id: str, context: LoadContext) -> Callable[[Mapp
     if capability is None:
         raise IrError(f"a resource trigger names capability {capability_id!r}, which the model does not have")
     function = context.code.resource(capability)
-    params = list((capability.get("parameters") or {}).get("properties", {}))
+    schema_params: Mapping[str, Any] = capability.get("parameters") or {}
+    properties: Mapping[str, Any] = schema_params.get("properties") or {}
+    params: list[str] = list(properties)
 
     def read(state: Mapping[str, Any]) -> Any:
         return function(**{p: str(state.get(p, "")) for p in params})
@@ -434,8 +459,8 @@ def _steps(model: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
 def _askers(model: Mapping[str, Any]) -> tuple[str, ...]:
     """Node ids whose questions ⚡ Fire answers: approval steps, and agents with a tool or server that asks."""
     asking_tools = {c["id"] for c in model["capabilities"] if c.get("approval")}
-    asking_servers = {key for key, s in model["mcp"].items() if s.get("approval")}
-    found = []
+    asking_servers = {key for key, s in model["mcp"].items() if s.get("approval") or s.get("tool_approvals")}
+    found: list[str] = []
     for node in _steps(model):
         if node["kind"] == "approval":
             found.append(node["id"])
@@ -469,7 +494,7 @@ def llm_tables(model: Mapping[str, Any]) -> dict[str, Any] | None:
         return None
     titles: dict[str, str] = {}
     agent_models: dict[str, str] = {}
-    fallbacks: dict[str, Any] = {}
+    fallbacks: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
     for node_id, title, config in _agent_configs(model):
         titles[node_id] = title
         if config.get("model"):
@@ -484,12 +509,23 @@ def llm_tables(model: Mapping[str, Any]) -> dict[str, Any] | None:
     if fallbacks:
         tables["fallbacks"] = fallbacks
     tool_approvals = {c["id"]: _rule(c["approval"]) for c in model["capabilities"] if c.get("approval")}
+    for server in model["mcp"].values():
+        per_tool: Mapping[str, Mapping[str, Any]] = server.get("tool_approvals") or {}
+        for tool_name, rule in per_tool.items():
+            tool_approvals.setdefault(tool_name, _rule(rule))
     server_approvals = {key: _rule(s["approval"]) for key, s in model["mcp"].items() if s.get("approval")}
     if tool_approvals:
         tables["tool_approvals"] = tool_approvals
     if server_approvals:
         tables["server_approvals"] = server_approvals
-    failing = tuple(c["id"] for c in model["capabilities"] if c.get("fails_step"))
+    failing = tuple(
+        dict.fromkeys(
+            [
+                *(c["id"] for c in model["capabilities"] if c.get("fails_step")),
+                *(tool_name for server in model["mcp"].values() for tool_name in (server.get("failing_tools") or ())),
+            ]
+        )
+    )
     if failing:
         tables["failing_tools"] = failing
     reducers = {k["name"]: k["reducer"] for activity in model["activities"] for k in activity["keys"]}

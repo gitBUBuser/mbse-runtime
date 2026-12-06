@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from mbse_runtime import Runtime, RuntimeConfig, ide, scheduler
-from mbse_runtime.clock import POLL, sleep
+from mbse_runtime.clock import sleep
 from mbse_runtime.graph import Activity, Node
 from mbse_runtime.keys import Key, table
 from mbse_runtime.program import ActivityPlan, After, Every, Manifest
@@ -87,18 +87,31 @@ def test_stepping_stops_time_until_a_step_lets_the_next_timer_fire():
     rt = virtual(MBSE_MAX_RUNS="2")
     rt.debug.stepping = True
     seen: list[dict[str, Any]] = []
-    rt.events.add_sink(lambda e: seen.append(e) if e["type"] in ("paused", "run_finished") else None)
     act = Activity("Main", KEYS, [logging_step("tick", [rt])], entries=("tick",))
 
     async def go() -> dict[str, Any]:
+        changed = asyncio.Event()
+
+        def on_event(e: dict[str, Any]) -> None:
+            if e["type"] in ("paused", "run_finished"):
+                seen.append(e)
+                changed.set()
+
+        rt.events.add_sink(on_event)
         task = asyncio.ensure_future(rt.run_program(program(act, Every(3600, id="every"))))
         for expected in (1, 2):  # held at the first step of each run
             while sum(e["type"] == "paused" for e in seen) < expected:
-                await asyncio.sleep(POLL)
+                changed.clear()
+                if sum(e["type"] == "paused" for e in seen) >= expected:
+                    break
+                await asyncio.wait_for(changed.wait(), 5)
             with rt.activate():
                 ide.command(rt, "step", {})
             while sum(e["type"] == "run_finished" for e in seen) < expected:
-                await asyncio.sleep(POLL)
+                changed.clear()
+                if sum(e["type"] == "run_finished" for e in seen) >= expected:
+                    break
+                await asyncio.wait_for(changed.wait(), 5)
             await asyncio.sleep(0.1)
             assert rt.clock.now() == 3600 * (expected - 1)  # nothing jumped by itself
             if expected == 1:
@@ -117,8 +130,6 @@ def test_while_stepping_a_running_steps_retry_pause_needs_no_step_of_its_own():
     rt = virtual()
     rt.debug.stepping = True
     tries: list[float] = []
-    seen: list[dict[str, Any]] = []
-    rt.events.add_sink(lambda e: seen.append(e) if e["type"] == "paused" else None)
 
     async def flaky(state: dict[str, Any]) -> dict[str, Any]:
         tries.append(rt.clock.now())
@@ -129,9 +140,10 @@ def test_while_stepping_a_running_steps_retry_pause_needs_no_step_of_its_own():
     act = Activity("Main", KEYS, [Node("flaky", flaky, id="flaky", retry=Retry(3, 60, 2, ("timeout",)))], entries=("flaky",))
 
     async def go() -> dict[str, Any]:
+        paused = asyncio.Event()
+        rt.events.add_sink(lambda e: paused.set() if e["type"] == "paused" else None)
         task = asyncio.ensure_future(rt.run_program(program(act, start=True)))
-        while not seen:
-            await asyncio.sleep(POLL)
+        await asyncio.wait_for(paused.wait(), 5)
         with rt.activate():
             ide.command(rt, "step", {})
         return await asyncio.wait_for(task, 5)
@@ -152,10 +164,11 @@ def test_a_question_waits_whatever_its_timeout_until_a_step_lets_it_pass(stepped
     act = Activity("Main", KEYS, [Node("ask", asks, id="q1")], entries=("ask",))
 
     async def go() -> dict[str, Any]:
+        asked = asyncio.Event()
+        rt.events.add_sink(lambda e: asked.set() if e["type"] == "approval_requested" else None)
         with rt.activate():  # no channel is opened: the IDE (MBSE_IDE) is the one that may answer
             task = asyncio.ensure_future(scheduler.run_activity(rt, act, {}))
-        while not rt.approvals.waiting():
-            await asyncio.sleep(POLL)
+        await asyncio.wait_for(asked.wait(), 5)
         await asyncio.sleep(0.1)
         assert rt.clock.now() == 0 and not task.done()  # Play: it waits for its answer
         with rt.activate():
@@ -176,7 +189,6 @@ def test_play_while_a_question_waits_says_it_is_idle():
 
     rt = virtual(MBSE_IDE="127.0.0.1:9")
     seen: list[str] = []
-    rt.events.add_sink(lambda e: seen.append(e["type"]))
 
     async def asks(state: dict[str, Any]) -> dict[str, Any]:
         return {"log": [await ask("q1", "Approve", "Go?", default="no", timeout=300)]}
@@ -184,16 +196,23 @@ def test_play_while_a_question_waits_says_it_is_idle():
     act = Activity("Main", KEYS, [Node("ask", asks, id="q1")], entries=("ask",))
 
     async def go() -> None:
+        asked = asyncio.Event()
+        idled = asyncio.Event()
+
+        def on_event(e: dict[str, Any]) -> None:
+            seen.append(e["type"])
+            if e["type"] == "approval_requested":
+                asked.set()
+            elif e["type"] == "idle":
+                idled.set()
+
+        rt.events.add_sink(on_event)
         with rt.activate():
             task = asyncio.ensure_future(scheduler.run_activity(rt, act, {}))
-        while not rt.approvals.waiting():
-            await asyncio.sleep(POLL)
+        await asyncio.wait_for(asked.wait(), 5)
         with rt.activate():
             ide.command(rt, "resume", {})
-        for _ in range(200):
-            if "idle" in seen:
-                break
-            await asyncio.sleep(POLL)
+        await asyncio.wait_for(idled.wait(), 5)
         task.cancel()
 
     asyncio.run(go())
@@ -203,10 +222,20 @@ def test_play_while_a_question_waits_says_it_is_idle():
 def test_a_stepped_program_that_waits_for_an_event_says_it_is_idle():
     rt = virtual(MBSE_IDE="127.0.0.1:9")
     seen: list[str] = []
-    rt.events.add_sink(lambda e: seen.append(e["type"]))
     act = Activity("Main", KEYS, [logging_step("tick", [rt])], entries=("tick",))
 
     async def go() -> None:
+        idled = asyncio.Event()
+        paused = asyncio.Event()
+
+        def on_event(e: dict[str, Any]) -> None:
+            seen.append(e["type"])
+            if e["type"] == "idle":
+                idled.set()
+            elif e["type"] == "paused":
+                paused.set()
+
+        rt.events.add_sink(on_event)
         queue: asyncio.Queue = asyncio.Queue()
         with rt.activate():
             from mbse_runtime import runner as runner_mod
@@ -215,11 +244,9 @@ def test_a_stepped_program_that_waits_for_an_event_says_it_is_idle():
             task = asyncio.ensure_future(runner_mod.on_event(main, queue, None, None, False))
             rt.debug.stepping = True
             assert ide.command(rt, "step", {})["node"] is None  # nothing is held, nothing will be
-            while "idle" not in seen:
-                await asyncio.sleep(POLL)
+            await asyncio.wait_for(idled.wait(), 5)
             queue.put_nowait("go")  # an event arrives: its run's first step is held
-            while "paused" not in seen:
-                await asyncio.sleep(POLL)
+            await asyncio.wait_for(paused.wait(), 5)
             task.cancel()
 
     asyncio.run(go())

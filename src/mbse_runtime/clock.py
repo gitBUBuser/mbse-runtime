@@ -17,6 +17,7 @@ Events carry the virtual time (`clock`, model seconds).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import heapq
 import time
 from typing import TYPE_CHECKING, Any
@@ -179,6 +180,24 @@ class Clock:
         """Adds the virtual time to an event (on the virtual clock only)."""
         if self.virtual:
             event["clock"] = self._now
+
+    def close(self) -> None:
+        """Cancels the virtual clock jumper and any pending waiters synchronously."""
+        for _, _, future, _ in self._waiters:
+            if not future.done():
+                future.cancel()
+        self._waiters.clear()
+        if self._jumper is not None and not self._jumper.done():
+            self._jumper.cancel()
+        self._jumper = None
+
+    async def aclose(self) -> None:
+        """Cancels and awaits the virtual clock jumper task so no background task leaks."""
+        jumper = self._jumper
+        self.close()
+        if jumper is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await jumper
 
 
 def scaled(seconds: float) -> float:

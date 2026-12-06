@@ -14,8 +14,23 @@ import re
 from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
-PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")  # WorkflowTopology.PlaceholderRegex
-BLOCK_TOKEN = re.compile(r"\{\{\s*([^{}.]+?)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")  # PromptTokens.BlockTokenRegex
+from mbse_runtime.text import URI_PARAMETER, bound_text, fill_uri, uri_filler, uri_pattern
+
+__all__ = [
+    "BLOCK_TOKEN",
+    "PLACEHOLDER",
+    "URI_PARAMETER",
+    "block_references",
+    "bound_text",
+    "fill_uri",
+    "filler",
+    "placeholders",
+    "uri_filler",
+    "uri_pattern",
+]
+
+PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+BLOCK_TOKEN = re.compile(r"\{\{\s*([^{}.]+?)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 
 
 def placeholders(text: str, keys: Collection[str]) -> list[tuple[str, str]]:

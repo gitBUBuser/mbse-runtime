@@ -53,7 +53,7 @@ def test_live_event(capsys):
 
 def test_holds_treats_errors_as_not_holding():
     assert requirements.holds(lambda: 1 == 1) is True
-    assert requirements.holds(lambda: len(None)) is False  # type: ignore[arg-type]
+    assert requirements.holds(lambda: len(None)) is False
     assert requirements.holds(lambda: []) is False
 
 

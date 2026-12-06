@@ -14,6 +14,7 @@ import os
 import pathlib
 import sys
 import threading
+from typing import Any
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / "src"), str(HERE)]
@@ -61,15 +62,15 @@ class ImportWatch:
 def live() -> None:
     os.environ.update(MBSE_LLM="live", MBSE_MCP="live", LITELLM_LOCAL_MODEL_COST_MAP="True")
     watch = ImportWatch()
-    sys.meta_path.insert(0, watch)  # type: ignore[arg-type]
+    sys.meta_path.insert(0, watch)
 
-    from mbse_runtime import Runtime, RuntimeConfig, cli, llm, mcp
+    from mbse_runtime import Runtime, RuntimeConfig, cli, ide, llm, mcp
     from mbse_runtime.program import Manifest
 
     report: dict[str, object] = {}
     rt = Runtime(RuntimeConfig(environ=dict(os.environ)))
 
-    async def run_runtime() -> dict[str, dict[str, object]]:
+    async def run_runtime(manifest: Manifest, *, connection: ide.IdeConnection | None = None) -> dict[str, dict[str, Any]]:
         report["llm_before_loop"] = "litellm" in sys.modules
         report["frozen"] = gc.get_freeze_count() > 0
         rt.mcp.configure({"gone": {"transport": "stdio", "command": "mbse-no-such-program", "args": []}})
@@ -80,7 +81,7 @@ def live() -> None:
                 report["mcp_failed_to_start"] = True
         return {"Main": {"helpers": bool(llm.call_llm)}}
 
-    rt.run_program = lambda manifest: run_runtime()  # type: ignore[method-assign]
+    rt.run_program = run_runtime
     cli.run(rt, Manifest("probe", (), llm={}))  # a program with agents: LiteLLM is preloaded and the heap frozen
     print(json.dumps({**report, "imported_on_loop": watch.on_loop}))
 

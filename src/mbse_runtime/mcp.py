@@ -28,12 +28,10 @@ keeps its in-memory state for the rest of the run (and a server that crashes mid
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
-import inspect
 import logging
 import os
-import socket
-import subprocess
 import sys
 import time
 from collections.abc import Mapping
@@ -42,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from mbse_runtime import context, offline
-from mbse_runtime.toolspec import ToolSpec
+from mbse_runtime.toolspec import ToolSpec, check_arguments
 
 if TYPE_CHECKING:
     from mbse_runtime.clock import Clock
@@ -67,6 +65,30 @@ class McpManager:
     def __init__(self, rt: Runtime) -> None:
         self._rt = rt
         self.connections: dict[str, dict[str, Any]] = {}
+        self._local_processes: list[asyncio.subprocess.Process] = []
+
+    def track_local_process(self, process: asyncio.subprocess.Process) -> None:
+        self._local_processes.append(process)
+
+    def untrack_local_process(self, process: asyncio.subprocess.Process) -> None:
+        if process in self._local_processes:
+            self._local_processes.remove(process)
+
+    async def stop_local_servers(self) -> None:
+        """Stops any local SSE MCP server processes started by `start_local_servers`."""
+        processes, self._local_processes = list(self._local_processes), []
+        for process in processes:
+            if process.returncode is not None:
+                continue
+            with contextlib.suppress(ProcessLookupError):
+                process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), 5.0)
+            except asyncio.TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                with contextlib.suppress(OSError, asyncio.TimeoutError):
+                    await asyncio.wait_for(process.wait(), 2.0)
 
     def configure(self, connections: Mapping[str, Mapping[str, Any]]) -> None:
         """Registers the description's MCP servers (`{key: {"transport": "stdio"|"sse"|"streamable_http", ...}}`;
@@ -93,7 +115,13 @@ class McpManager:
 
     def server(self, key: str, message_handler: Any = None) -> _Server:
         """A new, private session holder for `key` (the caller closes it)."""
-        return _Server(key, self.connection(key), self._rt.config.mcp_start_timeout, message_handler)
+        return _Server(
+            key,
+            self.connection(key),
+            self._rt.config.mcp_start_timeout,
+            message_handler,
+            call_timeout=self._rt.config.mcp_call_timeout,
+        )
 
     def use(self, key: str) -> _Use:
         """`async with manager.use(key) as server`: the run's shared session, or a private one outside a run."""
@@ -119,10 +147,19 @@ def _import_sdk() -> None:
 class _Server:
     """One server's session, owned by one task for its whole life."""
 
-    def __init__(self, key: str, connection: dict[str, Any], start_timeout: float, message_handler: Any = None) -> None:
+    def __init__(
+        self,
+        key: str,
+        connection: dict[str, Any],
+        start_timeout: float,
+        message_handler: Any = None,
+        *,
+        call_timeout: float = 60.0,
+    ) -> None:
         self.key = key
         self.connection = connection
         self.start_timeout = start_timeout
+        self.call_timeout = call_timeout
         self.message_handler = message_handler
         self.session: Any = None
         self.error: BaseException | None = None
@@ -208,8 +245,8 @@ class _Server:
             await asyncio.wait_for(asyncio.shield(task), 10)
         except asyncio.TimeoutError:
             task.cancel()
-        except Exception:  # the owner logged its own end
-            pass
+        except (McpError, OSError, RuntimeError) as error:  # the owner logged its own end
+            log.debug("MCP server %s closed after error: %s", self.key, error)
 
 
 class _RunServers:
@@ -287,20 +324,30 @@ def _result_text(result: Any) -> str:
     return text
 
 
+async def _rpc(server: str, timeout: float, call: Any) -> Any:
+    try:
+        return await asyncio.wait_for(call, timeout)
+    except asyncio.TimeoutError:
+        raise McpError(f"MCP server {server!r} timed out after {timeout:g} s") from None
+
+
 async def _call(manager: McpManager, server: str, tool: str, arguments: dict[str, Any]) -> str:
     async with manager.use(server) as srv:
-        return _result_text(await srv.session.call_tool(tool, arguments))
+        return _result_text(await _rpc(server, srv.call_timeout, srv.session.call_tool(tool, arguments)))
 
 
 def _spec(manager: McpManager, server: str, tool: Any) -> ToolSpec:
+    parameters = dict(tool.inputSchema or {"type": "object", "properties": {}})
+
     async def run(args: dict[str, Any]) -> str:
-        return await _call(manager, server, tool.name, args)
+        checked = check_arguments(args, parameters)
+        return await _call(manager, server, tool.name, checked)
 
     annotations = tool.annotations.model_dump() if getattr(tool, "annotations", None) is not None else {}
     return ToolSpec(
         name=tool.name,
         description=tool.description or "",
-        parameters=dict(tool.inputSchema or {"type": "object", "properties": {}}),
+        parameters=parameters,
         run=run,
         metadata={**annotations, "mbse_server": server},
     )
@@ -321,7 +368,7 @@ async def load_mcp_tools(server_names: list[str]) -> list[ToolSpec]:
     for name in server_names:
         async with manager.use(name) as srv:
             if srv.tools is None:  # cached per run
-                srv.tools = list((await srv.session.list_tools()).tools)
+                srv.tools = list((await _rpc(name, srv.call_timeout, srv.session.list_tools())).tools)
             specs.extend(_spec(manager, name, tool) for tool in srv.tools)
     return specs
 
@@ -333,7 +380,7 @@ async def mcp_read_resource(server: str, uri: str) -> str:
     if not manager.live:  # the resource's dry-run answer, else the stub (identical to the IDE's dry run)
         return rt.offline.answer(rt.offline.server_resource(server, uri), offline.stub_read(uri), text=True)
     async with manager.use(server) as srv:
-        result = await srv.session.read_resource(uri)
+        result = await _rpc(server, srv.call_timeout, srv.session.read_resource(uri))
     return "\n".join(getattr(c, "text", None) or "" for c in result.contents)
 
 
@@ -354,7 +401,7 @@ async def mcp_get_prompt(server: str, name: str, arguments: dict[str, str]) -> s
     if not manager.live:  # the prompt's dry-run answer, else the stub (identical to the IDE's dry run)
         return rt.offline.answer(rt.offline.server_prompt(server, name), offline.stub_prompt(name, arguments), text=True)
     async with manager.use(server) as srv:
-        result = await srv.session.get_prompt(name, arguments)
+        result = await _rpc(server, srv.call_timeout, srv.session.get_prompt(name, arguments))
     messages = [(str(m.role), getattr(m.content, "text", None) or "") for m in result.messages]
     if all(role == "user" for role, _ in messages):
         return "\n\n".join(text for _, text in messages)
@@ -365,22 +412,28 @@ def _join_text(contents: Any) -> str:
     return "\n".join(getattr(c, "text", None) or "" for c in contents)
 
 
+def _enqueue(events: asyncio.Queue[Any], item: Any, where: str) -> None:
+    try:
+        events.put_nowait(item)
+    except asyncio.QueueFull:
+        log.warning("trigger queue full for %s; dropping update", where)
+
+
 async def watch_resource(clock: Clock, name: str, read: Any, events: asyncio.Queue[Any], poll_seconds: float = 1.0) -> None:
-    """Resource trigger without a server push: polls `read()` (sync or async) and queues its new contents whenever
-    they change. Runs until cancelled."""
+    """Resource trigger without a server push: polls `read()` (sync or async) off the event loop and queues its new
+    contents whenever they change. Runs until cancelled."""
 
     async def current() -> str:
-        value = read()
-        return str(await value if inspect.isawaitable(value) else value)
+        return str(await context.call_fn(read))
 
     last = await current()
-    print(f"[resource] watching {name}", file=sys.stderr)
+    sys.stderr.write(f"[resource] watching {name}\n")
     while True:
         await asyncio.sleep(max(clock.scaled(poll_seconds), 0.05))
         now = await current()
         if now != last:
             last = now
-            events.put_nowait(now)
+            _enqueue(events, now, name)
 
 
 async def subscribe_resource(rt: Runtime, server: str, uri: str, read: Any, events: asyncio.Queue[Any], poll_seconds: float = 1.0) -> None:
@@ -406,14 +459,16 @@ async def subscribe_resource(rt: Runtime, server: str, uri: str, read: Any, even
     srv = rt.mcp.server(server, on_message)
     try:
         session = await srv.ensure()
+        from mcp.shared.exceptions import McpError as SdkMcpError
+
         try:
-            await session.subscribe_resource(AnyUrl(uri))
-        except Exception as error:  # any refusal means: poll
-            print(f"[resource] {uri}: {server} does not support subscriptions ({error}); polling", file=sys.stderr)
+            await _rpc(server, srv.call_timeout, session.subscribe_resource(AnyUrl(uri)))
+        except (McpError, SdkMcpError, OSError, RuntimeError, ValueError, asyncio.TimeoutError) as error:  # any refusal means: poll
+            sys.stderr.write(f"[resource] {uri}: {server} does not support subscriptions ({error}); polling\n")
             fallback = True
         else:
             fallback = False
-            print(f"[resource] subscribed to {uri} on {server}", file=sys.stderr)
+            sys.stderr.write(f"[resource] subscribed to {uri} on {server}\n")
         if fallback:
             await srv.close()
             await watch_resource(rt.clock, uri, read, events, poll_seconds)
@@ -421,8 +476,8 @@ async def subscribe_resource(rt: Runtime, server: str, uri: str, read: Any, even
         while True:
             await updated.wait()
             updated.clear()
-            result = await session.read_resource(AnyUrl(uri))
-            events.put_nowait(_join_text(result.contents))
+            result = await _rpc(server, srv.call_timeout, session.read_resource(AnyUrl(uri)))
+            _enqueue(events, _join_text(result.contents), uri)
     finally:
         await asyncio.shield(srv.close())
 
@@ -437,34 +492,51 @@ def server_environment() -> dict[str, str]:
     return {"PYTHONPATH": os.pathsep.join(p for p in (source, os.environ.get("PYTHONPATH")) if p)}
 
 
-def _listening(host: str, port: int) -> bool:
+async def _listening(host: str, port: int) -> bool:
     try:
-        socket.create_connection((host, port), timeout=0.5).close()
-        return True
-    except OSError:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=0.5)
+    except (OSError, asyncio.TimeoutError):
         return False
+    writer.close()
+    with contextlib.suppress(OSError, asyncio.TimeoutError):
+        await asyncio.wait_for(writer.wait_closed(), 0.5)
+    return True
 
 
 async def start_local_servers(rt: Runtime, scripts: Mapping[str, str], start_timeout: float = 30.0) -> None:
     """With MBSE_MCP=live, starts the package's custom SSE servers (`{key: script path}`) that are not running yet
     and waits until they listen on the URL of their connection (mbse.toml's override included). A server that is
-    already listening (started by hand) is left alone; the ones started here end with the process."""
+    already listening (started by hand) is left alone; the ones started here are stopped on runtime teardown."""
     if not rt.config.mcp_live:
         return
-    import atexit
 
     for key, script in scripts.items():
         url = urlparse(rt.mcp.connection(key)["url"])
         host, port = url.hostname or "127.0.0.1", url.port or 80
-        if _listening(host, port):
+        if await _listening(host, port):
             continue
-        process = subprocess.Popen(
-            [sys.executable, script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, **server_environment()}
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            script,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env={**os.environ, **server_environment()},
         )
-        atexit.register(process.terminate)
+        rt.mcp.track_local_process(process)
         deadline = time.monotonic() + start_timeout
-        while not _listening(host, port):
-            if process.poll() is not None or time.monotonic() > deadline:
+        while not await _listening(host, port):
+            if process.returncode is not None or time.monotonic() > deadline:
+                if process.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        process.terminate()
+                    try:
+                        await asyncio.wait_for(process.wait(), 2.0)
+                    except asyncio.TimeoutError:
+                        with contextlib.suppress(ProcessLookupError):
+                            process.kill()
+                        with contextlib.suppress(OSError, asyncio.TimeoutError):
+                            await asyncio.wait_for(process.wait(), 1.0)
+                rt.mcp.untrack_local_process(process)
                 raise RuntimeError(f"MCP server {script} did not start listening on {url.netloc}")
             await asyncio.sleep(0.1)
-        print(f"[mcp] started {script} at {url.geturl()}", file=sys.stderr)
+        sys.stderr.write(f"[mcp] started {script} at {url.geturl()}\n")

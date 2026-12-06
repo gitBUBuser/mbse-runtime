@@ -7,7 +7,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Generator
 from importlib import resources
 from itertools import pairwise
 from typing import Any
@@ -118,7 +118,7 @@ IDE = "127.0.0.1:9"  # MBSE_IDE for an IDE run whose channel a test does not ope
 
 
 @contextlib.contextmanager
-def logging_restored() -> Iterator[None]:
+def logging_restored() -> Generator[None]:
     """For tests that set up the process's logging (`cli.run`, `logs.setup`): the "mbse_runtime" logger as it was."""
     logger = logging.getLogger("mbse_runtime")
     handlers, level, propagate = list(logger.handlers), logger.level, logger.propagate

@@ -8,10 +8,10 @@ Neither calls a network, and neither reports tokens or cost (0), but both are co
 
 from __future__ import annotations
 
-import builtins
 import json
 from typing import TYPE_CHECKING, Any
 
+from mbse_runtime.failures import make_error
 from mbse_runtime.llm import schema as answers
 from mbse_runtime.llm.protocol import DRAFT_MARKER, Reply, ToolCall
 from mbse_runtime.toolspec import ToolSpec
@@ -19,8 +19,7 @@ from mbse_runtime.toolspec import ToolSpec
 if TYPE_CHECKING:
     from mbse_runtime.offline import Offline
 
-# Characters of the prompt an offline reply repeats, so state that feeds back into prompts stays small. The dry run
-# has the same limit (ISimulationRunner.EchoLimit): change both.
+# Characters of the prompt an offline reply repeats, so state that feeds back into prompts stays small.
 ECHO_LIMIT = 300
 
 
@@ -118,10 +117,7 @@ class FakeClient(EchoClient):
         if "error" in line:  # a scripted failure of this turn (an !error dry-run answer)
             self._runs[node] = self._runs.get(node, 0) + 1
             name = line["error"].get("class") or "Exception"
-            cls = getattr(builtins, name, None)
-            if not (isinstance(cls, type) and issubclass(cls, Exception)):
-                cls = type(name, (Exception,), {})
-            raise cls(line["error"].get("message", ""))
+            raise make_error(name, line["error"].get("message", ""))
         calls = line.get("tool_calls") or []
         if not calls:
             self._runs[node] = self._runs.get(node, 0) + 1

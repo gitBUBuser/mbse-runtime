@@ -32,17 +32,16 @@ Who uses them:
 
 from __future__ import annotations
 
-import builtins
 import json
 import os
-import re
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from mbse_runtime import context
-from mbse_runtime.failures import CATEGORIES
+from mbse_runtime import text as text_helpers
+from mbse_runtime.failures import CATEGORIES, make_error
 from mbse_runtime.toolspec import ToolSpec
 
 if TYPE_CHECKING:
@@ -85,15 +84,16 @@ def failure_of(line: str | None) -> Exception | None:
     if not kind:
         return ScriptedFailure(message or "failed (dry-run answer)")
     if kind in CATEGORIES and kind != "any":
-        cls = type("ScriptedFailure", (ScriptedFailure,), {"mbse_category": kind})
-        if kind == "timeout":
-            cls = type("ScriptedTimeout", (ScriptedFailure, TimeoutError), {"mbse_category": kind})
-        return cls(message or f"{kind} error (dry-run answer)")
-    name = kind.rsplit(".", 1)[-1]
-    found = getattr(builtins, name, None)
-    if isinstance(found, type) and issubclass(found, Exception):
-        return found(message or kind)
-    return type(name, (ScriptedFailure,), {})(message or kind)
+        bases: tuple[type[Exception], ...] = (ScriptedFailure, TimeoutError) if kind == "timeout" else (ScriptedFailure,)
+        cls_name = "ScriptedTimeout" if kind == "timeout" else "ScriptedFailure"
+        return make_error(
+            cls_name,
+            message or f"{kind} error (dry-run answer)",
+            bases=bases,
+            use_builtins=False,
+            attrs={"mbse_category": kind},
+        )
+    return make_error(kind, message or kind, bases=(ScriptedFailure,), use_builtins=True)
 
 
 @dataclass(frozen=True)
@@ -218,7 +218,7 @@ class Offline:
 
     def server_resource(self, server: str, uri: str) -> str | None:
         for template, node in (self.data.servers.get(server) or {}).get("resources") or ():
-            if _template(template).fullmatch(uri):
+            if text_helpers.uri_pattern(template).fullmatch(uri):
                 return node
         return None
 
@@ -237,14 +237,7 @@ class Offline:
         return line if text else parse_payload(line)
 
 
-def _template(uri: str) -> re.Pattern[str]:
-    parts = re.split(r"\{[A-Za-z_][A-Za-z0-9_]*\}", uri)
-    return re.compile(".+?".join(re.escape(part) for part in parts), re.DOTALL)
-
-
-def fill(template: str, values: Mapping[str, Any]) -> str:
-    """A URI template with its `{name}` parts filled from `values` (a part without a value stays as it is)."""
-    return re.sub(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: str(values[m.group(1)]) if m.group(1) in values else m.group(0), template)
+fill = text_helpers.fill_uri
 
 
 def stub_call(tool: str) -> str:

@@ -445,3 +445,116 @@ def test_an_append_key_of_a_replay_keeps_its_window():
     act = fork_join(writes("a", last2=[1, 2]), writes("b", last2=[3]), tail="z")
     act = Activity(act.name, table, act.nodes, act.edges, entries=act.entries)
     assert run(act)["last2"] == [2, 3]
+
+
+def test_fork_join_loop_collapses_completed_lineage_and_keeps_deterministic_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mbse_runtime import pipeline
+
+    iterations = 120
+    lineage_lengths: list[int] = []
+    seen_after_join: list[int] = []
+
+    async def branch_a(state: dict[str, Any]) -> dict[str, Any]:
+        # Branch A finishes after Branch B, yet replay must still place A before B in every iteration.
+        await asyncio.sleep(0)
+        return {"log": [f"a{state['x']}"]}
+
+    def branch_b(state: dict[str, Any]) -> dict[str, Any]:
+        return {"log": [f"b{state['x']}"]}
+
+    def step_after(state: dict[str, Any]) -> dict[str, Any]:
+        nxt = state["x"] + 1
+        seen_after_join.append(nxt)
+        return {"x": nxt, "log": [f"j{state['x']}"]}
+
+    async def record_lineage(run_obj: Any, step: pipeline.Step, inner: pipeline.Inner) -> None:
+        if step.node.name == "after":
+            lineage_lengths.append(len(step.token.lineage))
+        await inner()
+
+    monkeypatch.setattr(pipeline, "LAYERS", [record_lineage, *pipeline.LAYERS])
+
+    nodes = [
+        control("m", "merge"),
+        control("f", "fork"),
+        Node("a", branch_a),
+        Node("b", branch_b),
+        control("j", "join"),
+        Node("after", step_after),
+    ]
+    edges = [("m", "f"), ("f", "a"), ("f", "b"), ("a", "j"), ("b", "j"), ("j", "after"), ("after", "m")]
+    act = Activity(
+        "Main",
+        keys(),
+        nodes,
+        edges=edges,
+        routes={"after": lambda s: END if s["x"] >= iterations else "m"},
+        entries=("m",),
+        max_steps=iterations * 4,
+    )
+    out = run(act)
+
+    expected = [entry for i in range(iterations) for entry in (f"a{i}", f"b{i}", f"j{i}")]
+    assert out["x"] == iterations
+    assert out["log"] == expected
+    assert len(seen_after_join) == iterations
+    assert max(lineage_lengths) == 1  # completed fork-join frames stay collapsed instead of growing O(iterations)
+
+
+def test_partial_join_nested_loop_and_single_input_join_preserve_order_and_conflicts():
+    # Three-branch fork: branches 0 and 1 join partially, run a 2-round inner fork-join loop, then join branch 2,
+    # followed by a 1-input join after all forks are complete.
+    nodes = [
+        control("f_outer", "fork"),
+        writes("b0"),
+        writes("b1"),
+        writes("b2"),
+        control("j_partial", "join"),
+        control("m_inner", "merge"),
+        control("f_inner", "fork"),
+        writes("i0"),
+        writes("i1"),
+        control("j_inner", "join"),
+        Node("tick", lambda s: {"x": s["x"] + 1, "log": [f"t{s['x']}"]}),
+        control("j_outer", "join"),
+        control("j_pass", "join"),
+        writes("done"),
+    ]
+    edges = [
+        ("f_outer", "b0"),
+        ("f_outer", "b1"),
+        ("f_outer", "b2"),
+        ("b0", "j_partial"),
+        ("b1", "j_partial"),
+        ("j_partial", "m_inner"),
+        ("m_inner", "f_inner"),
+        ("f_inner", "i0"),
+        ("f_inner", "i1"),
+        ("i0", "j_inner"),
+        ("i1", "j_inner"),
+        ("j_inner", "tick"),
+        ("tick", "m_inner"),
+        ("tick", "j_outer"),
+        ("b2", "j_outer"),
+        ("j_outer", "j_pass"),
+        ("j_pass", "done"),
+    ]
+    act = Activity(
+        "Main", keys(), nodes, edges=edges, routes={"tick": lambda s: "j_outer" if s["x"] >= 2 else "m_inner"}, entries=("f_outer",)
+    )
+    out = run(act)
+    assert out["log"] == ["b0", "b1", "i0", "i1", "t0", "i0", "i1", "t1", "b2", "done"]
+    assert out["x"] == 2
+
+    # Same topology, but branch 2 also writes the plain "last" key `x` in parallel with `tick`: must raise ParallelWriteError.
+    conflict_nodes = [Node("b2", lambda s: {"x": 99}) if n.name == "b2" else n for n in nodes]
+    conflict_act = Activity(
+        "Main",
+        keys(),
+        conflict_nodes,
+        edges=edges,
+        routes={"tick": lambda s: "j_outer" if s["x"] >= 2 else "m_inner"},
+        entries=("f_outer",),
+    )
+    with pytest.raises(ParallelWriteError, match="'tick' and 'b2' both wrote 'x'"):
+        run(conflict_act)

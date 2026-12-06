@@ -189,6 +189,16 @@ class RuntimeConfig:
         """MBSE_MCP_START_TIMEOUT: seconds an MCP server may take to start (default 60)."""
         return float(self._number("MBSE_MCP_START_TIMEOUT", 60.0))
 
+    @property
+    def mcp_call_timeout(self) -> float:
+        """MBSE_MCP_TIMEOUT: seconds a single MCP RPC call may take (default 60)."""
+        return float(self._number("MBSE_MCP_TIMEOUT", 60.0))
+
+    @property
+    def llm_timeout(self) -> float:
+        """MBSE_LLM_TIMEOUT: default timeout in seconds for a live LLM call (default 120)."""
+        return float(self._number("MBSE_LLM_TIMEOUT", 120.0))
+
     def webhook_port_in_force(self) -> int:
         """The webhook server's port: the explicit one, else MBSE_WEBHOOK_PORT, else the default (0 = any free port)."""
         if self.webhook_port is not None:

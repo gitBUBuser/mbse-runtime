@@ -73,8 +73,30 @@ line-length = 140
 target-version = "py310"
 
 [tool.ruff.lint]
-select = ["E", "W", "F", "I", "UP", "B", "SIM", "RUF"]
+select = ["E", "W", "F", "I", "UP", "B", "SIM", "RUF", "PGH", "DTZ", "PLE", "ASYNC", "PLW", "S", "C90", "BLE", "T20"]
 ignore = ["E501"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.per-file-ignores]
+"src/mbse_runtime/__main__.py" = ["T20"]  # CLI entry point prints usage diagnostics
+"src/mbse_runtime/cli.py" = ["T20"]  # CLI entry point prints JSON end state and status lines
+"src/mbse_runtime/ide.py" = ["BLE001"]  # JSON-RPC dispatch boundary converts arbitrary handler Exceptions into error replies
+"src/mbse_runtime/mcp.py" = ["BLE001"]  # background anyio task-group owner forwards any SDK/BaseExceptionGroup failure to caller future
+"src/mbse_runtime/requirements.py" = ["BLE001"]  # holds() evaluates arbitrary user validation rules; any Exception means not satisfied
+"src/mbse_runtime/usercode.py" = ["S603"]  # runs [sys.executable, "-I", "-c", _ISOLATED] with fixed args and shell=False
+"src/mbse_runtime/warm.py" = ["BLE001", "T20"]  # top-level daemon runner boundary and CLI JSON/status output
+"benchmarks/**/*.py" = ["T20"]  # standalone benchmark runner CLI output
+"examples/**/*.py" = ["T20"]  # standalone example trace CLI output
+"live/**/*.py" = ["T20"]  # standalone live stub MCP server stderr log
+"contracts/case.py" = ["BLE001"]  # contract test harness records arbitrary run exceptions into Result.error
+"contracts/limits.py" = ["BLE001"]  # contract limit harness reports unexpected run exceptions
+"contracts/generate.py" = ["S311"]  # deterministic seeded RNG for property-test model generation
+"tests/quality_probe.py" = ["T20"]  # standalone subprocess probe writes JSON report to stdout
+"tests/**/*.py" = ["S101", "S105", "S106", "S603"]  # pytest asserts, dummy test tokens/secrets, sys.executable test subprocesses
+"tests/test_contract_properties.py" = ["S311"]  # deterministic seeded RNG for property-test step delays
+"tests/fixtures/ir/**/*.py" = ["S607"]  # exported fixture example calling git on PATH
 
 [tool.ruff.format]
 quote-style = "double"
@@ -102,6 +124,7 @@ reportIgnoreCommentWithoutRule = "error"
 reportImplicitRelativeImport = "error"
 enableTypeIgnoreComments = false
 executionEnvironments = [
+    { root = "src/mbse_runtime/ir", extraPaths = ["src"], reportUnknownMemberType = "error", reportUnknownArgumentType = "error", reportUnknownVariableType = "error", reportUnknownLambdaType = "error" },
     { root = "tests", extraPaths = ["src", ".", "tests"] },
     { root = ".", extraPaths = ["src", "."] },
 ]

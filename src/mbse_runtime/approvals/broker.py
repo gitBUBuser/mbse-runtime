@@ -129,10 +129,40 @@ class ApprovalBroker:
         Raises ApprovalTimeout (see above); cancelling the ask withdraws the request.
         """
         rt = self._rt
-        path = context.run_path()
-        number = self._next_number(path, node)
-        option_list = tuple(str(option) for option in options)
+        seconds, expires_at = self._resolve_timeout(timeout)
+        fail = self._resolve_fail_on_timeout(name, fail_on_timeout)
+        names = channel_names(rt, channels)
+        request = self._build_request(
+            node,
+            name,
+            question,
+            tuple(str(option) for option in options),
+            strict=strict,
+            default=default,
+            expires_at=expires_at,
+            names=names,
+        )
 
+        preset = rt.config.approval_preset
+        if preset is not None:
+            return self._answer_from_environment(request, parse_answer(preset), echo_answer)
+
+        sys.stderr.write(f"[approval] {name}: {question}\n")
+        item = self._register_pending(request, names, fail)
+        try:
+            outcome = await self._await_outcome(item, seconds)
+        except BaseException:
+            self._withdraw_pending(item)
+            raise
+        if outcome["state"] == "expired":
+            if fail:
+                timeout_label = f"{seconds:g} s" if seconds is not None else "timeout"
+                raise errors.ApprovalTimeout(f"{name}: no answer within {timeout_label}")
+            return default
+        return outcome["answer"]
+
+    def _resolve_timeout(self, timeout: float | None) -> tuple[float | None, float | None]:
+        rt = self._rt
         seconds = timeout if timeout and timeout > 0 else None
         if seconds is None:
             try:
@@ -143,17 +173,32 @@ class ApprovalBroker:
                 seconds = None
         # on the virtual clock (the dry run) the timeout is model time only: nothing expires by the wall clock
         expires_at = time.time() + rt.clock.scaled(seconds) if seconds is not None and not rt.clock.virtual else None
+        return seconds, expires_at
 
-        mode = rt.settings.setting("approvals.on_timeout", env="MBSE_APPROVAL_ON_TIMEOUT")
-        fail = fail_on_timeout
+    def _resolve_fail_on_timeout(self, name: str, fail_on_timeout: bool) -> bool:
+        mode = self._rt.settings.setting("approvals.on_timeout", env="MBSE_APPROVAL_ON_TIMEOUT")
         if mode in ("default", "fail") and (mode == "fail") != fail_on_timeout:
-            fail = mode == "fail"
             log.info("approvals.on_timeout = %s overrides the step's own rule for %s", mode, name)
+            return mode == "fail"
+        return fail_on_timeout
 
+    def _build_request(
+        self,
+        node: str,
+        name: str,
+        question: str,
+        option_list: tuple[str, ...],
+        *,
+        strict: bool,
+        default: Any,
+        expires_at: float | None,
+        names: list[str],
+    ) -> ApprovalRequest:
+        path = context.run_path()
+        number = self._next_number(path, node)
         request_id = secrets.token_urlsafe(16)
-        names = channel_names(rt, channels)
         run = context.current_run()
-        request = ApprovalRequest(
+        return ApprovalRequest(
             id=request_id,
             key=(path, node, number),
             node=node,
@@ -169,57 +214,55 @@ class ApprovalBroker:
             calls=run.calls if run is not None else (),
         )
 
-        preset = rt.config.approval_preset
-        if preset is not None:
-            value = self._answer_from_environment(request, parse_answer(preset), echo_answer)
-            return value
-
-        print(f"[approval] {name}: {question}", file=sys.stderr)
+    def _register_pending(self, request: ApprovalRequest, names: list[str], fail: bool) -> _Pending:
         item = _Pending(request, self._resolve(names), fail)
-        self._pending[request_id] = item
-        self._by_key[request.key] = request_id
-        rt.store.put_request(request_id, _record(request))
+        self._pending[request.id] = item
+        self._by_key[request.key] = request.id
+        self._rt.store.put_request(request.id, _record(request))
         self._audit.record(
             "approval_requested",
             request,
-            question=question,
-            options=list(option_list),
+            question=request.question,
+            options=list(request.options),
             channels=list(names),
-            expires=iso(expires_at),
-            default=default,
+            expires=iso(request.expires_at),
+            default=request.default,
         )
-        try:
-            await self._send_all(item)
-            self._answer_by_default_if_unreachable(item)
-            if not item.future.done():
-                with rt.debug.waiting():
-                    if seconds is not None and rt.clock.virtual:
-                        if not await rt.clock.wait(item.future, seconds):
-                            self._expire(item)
-                    elif expires_at is None:
-                        await item.future
-                    else:
-                        await asyncio.wait({item.future}, timeout=max(0.0, expires_at - time.time()))
-                        if not item.future.done():
-                            self._expire(item)
-            outcome = item.future.result()
-            if item.notifiers:
-                await asyncio.gather(*item.notifiers, return_exceptions=True)
-        except BaseException:
-            if not item.settled:  # cancelled while waiting: the request is withdrawn
-                item.settled = True
-                self._pending.pop(request_id, None)
-                self._by_key.pop(request.key, None)
-                self._rt.store.remove_request(request_id)
-                self._remember(request, "settled")
-                for task in item.tasks:
-                    task.cancel()
-            raise
-        if outcome["state"] == "expired":
-            if fail:
-                raise errors.ApprovalTimeout(f"{name}: no answer within {seconds:g} s")
-            return default
-        return outcome["answer"]
+        return item
+
+    async def _await_outcome(self, item: _Pending, seconds: float | None) -> dict[str, Any]:
+        rt = self._rt
+        expires_at = item.request.expires_at
+        await self._send_all(item)
+        self._answer_by_default_if_unreachable(item)
+        if not item.future.done():
+            with rt.debug.waiting():
+                if seconds is not None and rt.clock.virtual:
+                    if not await rt.clock.wait(item.future, seconds):
+                        self._expire(item)
+                elif expires_at is None:
+                    await item.future
+                else:
+                    await asyncio.wait({item.future}, timeout=max(0.0, expires_at - time.time()))
+                    if not item.future.done():
+                        self._expire(item)
+        outcome = item.future.result()
+        if item.notifiers:
+            await asyncio.gather(*item.notifiers, return_exceptions=True)
+        await self._audit.flush()
+        return outcome
+
+    def _withdraw_pending(self, item: _Pending) -> None:
+        if item.settled:
+            return
+        # cancelled while waiting: the request is withdrawn
+        item.settled = True
+        self._pending.pop(item.request.id, None)
+        self._by_key.pop(item.request.key, None)
+        self._rt.store.remove_request(item.request.id)
+        self._remember(item.request, "settled")
+        for task in item.tasks:
+            task.cancel()
 
     def _answer_from_environment(self, request: ApprovalRequest, value: Any, echo_answer: bool) -> Any:
         """MBSE_APPROVAL answers every request at once, printing the same line the console prompt would."""
@@ -236,13 +279,13 @@ class ApprovalBroker:
         if not ok:
             self._audit.record("approval_rejected", request, reason="not-an-option", channel="env", by="MBSE_APPROVAL")
             value = request.default
-            print(f"[approval] {request.name}: {request.question}", file=sys.stderr)
+            sys.stderr.write(f"[approval] {request.name}: {request.question}\n")
             options = ", ".join(request.options)
-            print(f"[approval] MBSE_APPROVAL is not one of the options ({options}) - answered the default", file=sys.stderr)
+            sys.stderr.write(f"[approval] MBSE_APPROVAL is not one of the options ({options}) - answered the default\n")
         elif echo_answer:
-            print(f"[approval] {request.question} -> {value}", file=sys.stderr)
+            sys.stderr.write(f"[approval] {request.question} -> {value}\n")
         else:
-            print(f"[approval] {request.name}: {request.question}", file=sys.stderr)
+            sys.stderr.write(f"[approval] {request.name}: {request.question}\n")
         self._audit.record("approval_answered", request, answer=value, by="MBSE_APPROVAL", channel="env", waited=0.0)
         return value
 
@@ -301,6 +344,10 @@ class ApprovalBroker:
             for task in item.tasks:
                 task.cancel()
 
+    async def flush_audit(self) -> None:
+        """Waits for queued off-loop audit file writes to finish."""
+        await self._audit.flush()
+
     def read_settings(self) -> None:
         """The approval settings, read when a run starts so that their overrides are listed then."""
         settings = self._rt.settings
@@ -338,9 +385,9 @@ class ApprovalBroker:
         if item.active or request.expires_at is not None or item.settled:
             return
         if request.default is None:
-            print("[approval] no console to ask on - answered None (set MBSE_APPROVAL)", file=sys.stderr)
+            sys.stderr.write("[approval] no console to ask on - answered None (set MBSE_APPROVAL)\n")
         else:
-            print(f"[approval] no console to ask on - answered {request.default!r}, the default (set MBSE_APPROVAL)", file=sys.stderr)
+            sys.stderr.write(f"[approval] no console to ask on - answered {request.default!r}, the default (set MBSE_APPROVAL)\n")
         self._settle(item, {"state": "answered", "answer": request.default, "by": "", "channel": "default"})
 
     def _expire(self, item: _Pending) -> None:

@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 from contracts.case import Group
-from contracts.support import S, act, activity_final, flow_final, fork, join, merge
+from contracts.support import Probe, S, act, activity_final, flow_final, fork, join, merge
 from mbse_runtime.errors import ParallelWriteError
+from mbse_runtime.graph import Activity
 
 cases = Group("flow")
 IN = "in"
@@ -17,7 +18,7 @@ IN = "in"
     final={"log": [IN, "a", "b", "c"]},
     ran={"a": 1, "b": 1, "c": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a"), S(p, "b"), S(p, "c")], ("a", "b"), ("b", "c"))
 
 
@@ -27,7 +28,7 @@ def _(p):
     final={"log": [IN, "a"], "x": 3},
     ran={"a": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a", write={"x": 3})])
 
 
@@ -37,7 +38,7 @@ def _(p):
     final={"log": [IN, "zeta", "mid", "alpha"]},
     ran={"zeta": 1, "mid": 1, "alpha": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "zeta", delay=0.03), S(p, "mid", delay=0.01), S(p, "alpha")], entries=("zeta", "mid", "alpha"))
 
 
@@ -48,7 +49,7 @@ def _(p):
     final={"log": [IN, "b"]},
     ran={"b": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a"), S(p, "b")], ("a", "b"))
 
 
@@ -58,7 +59,7 @@ def _(p):
     final={"log": [IN, "a", "c", "b", "b2", "c"]},
     ran={"a": 1, "b": 1, "b2": 1, "c": 2},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [S(p, "a"), S(p, "b"), S(p, "b2", delay=0.03), merge("m"), S(p, "c")]
     return act(nodes, ("a", "m"), ("b", "b2"), ("b2", "m"), ("m", "c"), entries=("a", "b"))
 
@@ -70,7 +71,7 @@ def _(p):
     ran={"a": 1, "b": 1, "b2": 1, "c": 1, "d": 1},
     events=[{"type": "node_finished", "node": "b2"}, {"type": "flow", "node": "j", "kind": "join"}, {"type": "node_started", "node": "c"}],
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [S(p, "a"), S(p, "b"), S(p, "b2", delay=0.03), join("j"), S(p, "c"), S(p, "d")]
     return act(nodes, ("a", "j"), ("b", "b2"), ("b2", "j"), ("j", "c"), ("c", "d"), entries=("a", "b"))
 
@@ -81,7 +82,7 @@ def _(p):
     final={"n": 3, "log": [IN] + ["a", "b", "b2", "c"] * 3},
     ran={"a": 3, "b": 3, "b2": 3, "c": 3},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [
         merge("again"),
         fork("f"),
@@ -102,7 +103,7 @@ def _(p):
     final={"log": [IN, "a", "b", "z"], "visits": {"k": "b", "a": 1, "b": 2}, "x": 1, "y": 2},
     ran={"a": 1, "b": 1, "z": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     a = S(p, "a", delay=0.03, write={"visits": {"a": 1, "k": "a"}, "x": 1})
     b = S(p, "b", write={"visits": {"b": 2, "k": "b"}, "y": 2})
     return act([fork("f"), a, b, join("j"), S(p, "z")], ("f", "a"), ("f", "b"), ("a", "j"), ("b", "j"), ("j", "z"), entries=("f",))
@@ -114,7 +115,7 @@ def _(p):
     final={"log": [IN, "a", "b", "c"]},
     ran={"a": 1, "b": 1, "c": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [fork("f"), S(p, "a", delay=0.04), S(p, "b", delay=0.02), S(p, "c")]
     return act(nodes, ("f", "a"), ("f", "b"), ("f", "c"), entries=("f",))
 
@@ -125,7 +126,7 @@ def _(p):
     final={"log": [IN, "p", "q", "r", "s", "t"]},
     ran={"p": 1, "q": 1, "r": 1, "s": 1, "t": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [fork("f1"), fork("f2"), S(p, "p", delay=0.03), S(p, "q"), join("j2"), S(p, "r"), S(p, "s"), join("j1"), S(p, "t")]
     edges = [
         ("f1", "f2"),
@@ -142,7 +143,7 @@ def _(p):
     return act(nodes, *edges, entries=("f1",))
 
 
-def _diamond(p):
+def _diamond(p: Probe) -> Activity:
     nodes = [S(p, "r"), S(p, "p"), S(p, "q"), merge("m"), S(p, "z")]
     return act(
         nodes,
@@ -163,7 +164,7 @@ def _diamond(p):
     final={"log": ["r", "p", "z"]},
     ran={"r": 1, "p": 1, "z": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return _diamond(p)
 
 
@@ -174,7 +175,7 @@ def _(p):
     final={"log": ["r", "q", "z"]},
     ran={"r": 1, "q": 1, "z": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return _diamond(p)
 
 
@@ -185,7 +186,7 @@ def _(p):
     message="'a' and 'b2' both wrote 'x' in parallel branches. "
     "Give the key a reducer (append or merge), or let one step run after the other.",
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [fork("f"), S(p, "a", write={"x": 1}), flow_final("end"), S(p, "b1", delay=0.02), S(p, "b2", write={"x": 2})]
     return act(nodes, ("f", "a"), ("f", "b1"), ("a", "end"), ("b1", "b2"), entries=("f",))
 
@@ -196,7 +197,7 @@ def _(p):
     final={"x": 1, "y": 10, "log": [IN, "a", "b1", "b2"]},
     ran={"a": 1, "b1": 1, "b2": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [
         fork("f"),
         S(p, "a", write={"x": 1}),
@@ -215,7 +216,7 @@ def _(p):
     ran={"fast": 1},
     events=[{"type": "flow", "node": "stop", "kind": "activity_final"}, {"type": "run_finished", "error": None, "cancelled": ["slow"]}],
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [fork("f"), S(p, "slow", delay=30, write={"x": 9}), S(p, "fast", write={"y": 1}), activity_final("stop")]
     return act(nodes, ("f", "slow"), ("f", "fast"), ("fast", "stop"), entries=("f",))
 
@@ -226,7 +227,7 @@ def _(p):
     final={"log": [IN, "early", "wait", "late"]},
     ran={"early": 1, "wait": 1, "late": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [
         fork("f"),
         S(p, "early"),
@@ -247,7 +248,7 @@ def _(p):
     ran={"a": 1, "b": 1},
     events=[{"type": "log", "level": "warning", "message": "join 'Gather' never fired: 1 of 2 flows arrived"}],
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [fork("f"), S(p, "a"), S(p, "b"), S(p, "c"), flow_final("stop"), join("j", title="Gather"), S(p, "z")]
     edges = [("f", "a"), ("f", "b"), ("a", "j"), ("b", "stop"), ("c", "j"), ("j", "z")]
     return act(nodes, *edges, entries=("f",), routes={"b": lambda state: "stop"})

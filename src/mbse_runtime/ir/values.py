@@ -19,6 +19,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 Value = Callable[[Mapping[str, Any]], Any]
+PathStep = str | int
 
 _MISSING = object()
 
@@ -38,8 +39,10 @@ def compile_value(ref: Mapping[str, Any], expressions: Any = None, *, where: str
         return _literal(ref.get("value"))
     if kind == "expr":
         name = str(ref["id"])
+        if name.startswith("_") or not name.isidentifier():
+            raise ValueRefError(f"{where or 'a value'}: invalid expression identifier {name!r}")
         function = getattr(expressions, name, None) if expressions is not None else None
-        if function is None:
+        if function is None or not callable(function):
             raise ValueRefError(f"{where or 'a value'}: expressions.py has no function {name}")
         return function
     raise ValueRefError(f"{where or 'a value'}: unknown value kind {kind!r}")
@@ -57,7 +60,7 @@ def compile_values(
     return values
 
 
-def _key(key: str, path: tuple[Any, ...], optional: bool, where: str) -> Value:
+def _key(key: str, path: tuple[PathStep, ...], optional: bool, where: str) -> Value:
     if not path:
         if optional:
             return lambda state: state.get(key)
@@ -91,7 +94,8 @@ def _key(key: str, path: tuple[Any, ...], optional: bool, where: str) -> Value:
 
 
 def _literal(value: Any) -> Value:
-    if isinstance(value, (dict, list)):
+    is_mutable = isinstance(value, (dict, list))
+    if is_mutable:
         # copied on every read: a run (or a warm process reusing the model) must never mutate the loaded model
         return lambda _state: copy.deepcopy(value)
     return lambda _state: value

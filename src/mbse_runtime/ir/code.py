@@ -108,7 +108,7 @@ class ScriptedCode:
 
 def _answers(capability: Mapping[str, Any]) -> str:
     """The node whose dry-run answers the capability gives (one with none gives the stub)."""
-    return capability.get("answers") or capability["id"]
+    return str(capability.get("answers") or capability["id"])
 
 
 def code_provider(package: str, scripted: bool) -> CodeProvider:

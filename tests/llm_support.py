@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import types
-from collections.abc import Iterator
+from collections.abc import Generator
 from typing import Any
 
 from mbse_runtime import context
@@ -36,15 +36,18 @@ def real_settings() -> None:
     """Undoes `with_settings`: the test's runtime reads its real settings again (the stand-in's slot keeps the real
     method, so monkeypatch can still remove it at teardown)."""
     settings = context.runtime().settings
-    settings.setting = Settings.setting.__get__(settings)  # type: ignore[method-assign]
+    settings.setting = Settings.setting.__get__(settings)
 
 
 def with_hooks(monkeypatch: Any, **functions: Any) -> None:
-    context.runtime().hooks.use(types.SimpleNamespace(**functions))
+    module = types.ModuleType("test_hooks")
+    for name, fn in functions.items():
+        setattr(module, name, fn)
+    context.runtime().hooks.use(module)
 
 
 @contextlib.contextmanager
-def in_run(state: dict[str, Any] | None = None, node_id: str = "n1", title: str = "Agent") -> Iterator[context.NodeInfo]:
+def in_run(state: dict[str, Any] | None = None, node_id: str = "n1", title: str = "Agent") -> Generator[context.NodeInfo]:
     """A top-level run with one node running, as the scheduler sets them."""
     run = context.RunInfo("Act#1", "Act")
     node = context.NodeInfo(title, title, node_id, state or {})

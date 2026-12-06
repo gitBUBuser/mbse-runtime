@@ -4,11 +4,12 @@ step; teams count their own turns."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from itertools import pairwise
 from typing import Any
 
 from contracts.case import Group
-from contracts.support import S, SlowTimeout, act, key_table
+from contracts.support import Probe, S, SlowTimeout, act, key_table
 from mbse_runtime import compose
 from mbse_runtime.errors import ParallelWriteError, StepLimitError
 from mbse_runtime.graph import Activity, Catch, Node
@@ -27,7 +28,7 @@ def callee(nodes: list[Node], *edges: tuple[str, str], entries: tuple[str, ...] 
 
 
 def calling(
-    p, name: str, target: Any, *, args: dict[str, Any] | None = None, result: tuple[str, str] | None = None, **options: Any
+    p: Probe, name: str, target: Any, *, args: dict[str, Any] | None = None, result: tuple[str, str] | None = None, **options: Any
 ) -> Node:
     """A step that calls `target` (an activity, or a function returning one); `result` = (caller key, callee key)."""
 
@@ -52,7 +53,7 @@ def caller(nodes: list[Node], *edges: tuple[str, str], **options: Any) -> Activi
     final={"got": "done", "x": 5, "p": "mine", "visits": {"j": 1}, "log": [IN, "i", "b"]},
     ran={"a": 1, "i": 1, "j": 1, "b": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     inner = callee([S(p, "i", write={"out": "done", "x": 5}), S(p, "j", write={"visits": {"j": 1}}, log=False)], ("i", "j"))
     return caller([calling(p, "a", inner, args={"p": "given"}, result=("got", "out")), S(p, "b")], ("a", "b"))
 
@@ -63,7 +64,7 @@ def _(p):
     final={"log": [IN, "h"], "error": {"type": "timeout", "message": "i failed", "step": "Inner", "attempts": 1}},
     ran={"h": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     inner = callee([S(p, "i", title="Inner", fail=SlowTimeout)])
     return caller([calling(p, "a", inner, title="Call", catch=ANY), S(p, "h")])
 
@@ -74,7 +75,7 @@ def _(p):
     final={"error": {"type": "tool", "message": "i failed", "step": "Call", "attempts": 1}},
     ran={"h": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     inner = callee([S(p, "i", title="Inner", kind="llm", guard=False, fail=ValueError)])
     return caller([calling(p, "a", inner, title="Call", kind="tool", catch=ANY), S(p, "h")])
 
@@ -86,7 +87,7 @@ def _(p):
     message="'i' and 'j' both wrote 'x' in parallel branches. "
     "Give the key a reducer (append or merge), or let one step run after the other.",
 )
-def _(p):
+def _(p: Probe) -> Activity:
     inner = callee([S(p, "i", write={"x": 1}), S(p, "j", write={"x": 2})], entries=("i", "j"))
     return caller([calling(p, "a", inner)], entries=("a",))
 
@@ -97,7 +98,7 @@ def _(p):
     final={"log": [IN] + [f"s{i}" for i in range(1, 8)] + ["b"]},
     ran={"a": 1, "b": 1, **{f"s{i}": 1 for i in range(1, 8)}},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     names = [f"s{i}" for i in range(1, 8)]
     inner = callee([S(p, name) for name in names], *pairwise(names), entries=("s1",), max_steps=7)
     return caller([calling(p, "a", inner), S(p, "b")], ("a", "b"), max_steps=2)
@@ -110,7 +111,7 @@ def _(p):
     message=LIMIT.format(name="A", n=1),
     ran={"a": 1, "s1": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     inner = callee([S(p, "s1")], entries=("s1",))
     return caller([calling(p, "a", inner), S(p, "b")], ("a", "b"), max_steps=1)
 
@@ -121,7 +122,7 @@ def _(p):
     final={"log": [IN, "h"], "error": {"type": "python", "message": LIMIT.format(name="B", n=3), "step": "Call", "attempts": 1}},
     ran={"s1": 1, "s2": 1, "s3": 1, "h": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     names = [f"s{i}" for i in range(1, 6)]
     inner = callee([S(p, name) for name in names], *pairwise(names), entries=("s1",), max_steps=3)
     return caller([calling(p, "a", inner, title="Call", catch=(Catch(("RecursionError",), "h"),)), S(p, "h")])
@@ -140,14 +141,14 @@ def _(p):
     },
     ran={"h": 1},
 )
-def _(p):
-    async def recurse(state):
+def _(p: Probe) -> Activity:
+    async def recurse(state: dict[str, Any]) -> dict[str, Any]:
         update, _ = await compose.call(lambda: rec, state, max_depth=3, recursive=True)
         return update
 
     rec = callee([Node("i", recurse, title="Recurse")], name="R")
 
-    async def first(state):
+    async def first(state: dict[str, Any]) -> dict[str, Any]:
         update, _ = await compose.call(rec, state, max_depth=3)
         return update
 
@@ -160,7 +161,7 @@ TEAM_KEYS = key_table(Key("items", []), Key("item", ""), Key("summary", ""))
 
 
 def member(
-    p,
+    p: Probe,
     name: str,
     label: str,
     process: str,
@@ -192,7 +193,7 @@ def member(
     return Node(name, run, title=label)
 
 
-def team_activity(p, team: compose.Team, **step_options: Any) -> Activity:
+def team_activity(p: Probe, team: compose.Team, **step_options: Any) -> Activity:
     async def lead(state: dict[str, Any]) -> dict[str, Any]:
         final = await compose.run_team(team, state)
         return compose.merge_updates(final.get("team_updates", []))
@@ -200,7 +201,7 @@ def team_activity(p, team: compose.Team, **step_options: Any) -> Activity:
     return act([Node("a", lead, title="Lead", kind="llm", **step_options), S(p, "h")], keys=TEAM_KEYS)
 
 
-def aggregate(pins: bool = False):
+def aggregate(pins: bool = False) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def run(state: dict[str, Any]) -> dict[str, Any]:
         update = {"summary": compose.team_lines(state.get("team_results", []))}
         if not pins:
@@ -211,7 +212,7 @@ def aggregate(pins: bool = False):
     return run
 
 
-def worker_set(p, process: str, pins: bool = False) -> list[Node]:
+def worker_set(p: Probe, process: str, pins: bool = False) -> list[Node]:
     inner = callee([S(p, "i", write={"out": "done"}, log=False)])
     return [
         member(p, "w1", "First", process, inner=inner, pins=pins),
@@ -219,17 +220,24 @@ def worker_set(p, process: str, pins: bool = False) -> list[Node]:
     ]
 
 
-def map_team(p, pins: bool, workers: list[Node] | None = None) -> compose.Team:
+def map_team(p: Probe, pins: bool, workers: list[Node] | None = None) -> compose.Team:
     return compose.Team(
         "crew", "map", workers=workers or worker_set(p, "map", pins), aggregate=aggregate(pins), over="items", item_key="item", pins=pins
     )
+
+
+def _map_case(pins: bool) -> Callable[[Probe], Activity]:
+    def build(p: Probe) -> Activity:
+        return team_activity(p, map_team(p, pins))
+
+    return build
 
 
 MAP_LINES = "- First: done\n- Second: w2"
 for items, count in ((["i1", "i2", "i3"], 3), ([], 0), ("", 0), ("single", 1)):
     for pins in (False, True):
         summary = "\n".join([MAP_LINES] * count) or "(none)"
-        final = {"summary": summary}
+        final: dict[str, Any] = {"summary": summary}
         if pins and count:
             final.update(x=["done", "w2"] * count, log=[IN] + ["w2"] * count)
         else:
@@ -241,10 +249,10 @@ for items, count in ((["i1", "i2", "i3"], 3), ([], 0), ("", 0), ("single", 1)):
             state={"log": [IN], "items": items},
             final=final,
             ran={"w1": count, "w2": count, "i": count},
-        )(lambda p, pins=pins: team_activity(p, map_team(p, pins)))
+        )(_map_case(pins))
 
 
-def sequential_team(p, process: str, rounds: int = 3, picks: list[str] | None = None) -> compose.Team:
+def sequential_team(p: Probe, process: str, rounds: int = 3, picks: list[str] | None = None) -> compose.Team:
     workers = [
         member(p, "w1", "First", process, write={"x": "w1", "visits": {"w": 1}}),
         member(p, "w2", "Second", process, write={"x": "w2", "log": ["w2"]}),
@@ -297,11 +305,11 @@ cases.case(
     final={"log": [IN, "h"], "error": {"type": "llm", "message": "w failed", "step": "Lead", "attempts": 1}},
     ran={"h": 1},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return team_activity(p, map_team(p, False, [member(p, "w", "W", "map", fail=ValueError)]), catch=ANY)
 
 
-def _stepping_team(p, max_steps: int | None = None, workers: int = 1) -> compose.Team:
+def _stepping_team(p: Probe, max_steps: int | None = None, workers: int = 1) -> compose.Team:
     names = [f"w{i}" for i in range(workers)]
     return compose.Team(
         "crew",
@@ -321,7 +329,7 @@ def _stepping_team(p, max_steps: int | None = None, workers: int = 1) -> compose
     ran={f"w{i}": 2 for i in range(4)},
     final={"summary": "\n".join(f"- W{i}: i{n}" for n in (1, 2) for i in range(4))},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return team_activity(p, _stepping_team(p, workers=4))
 
 
@@ -333,7 +341,7 @@ def _(p):
     message="team crew reached its step limit (10 steps). Raise the team's max steps, or check its rounds.",
     ran={},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return team_activity(p, _stepping_team(p, workers=4))
 
 
@@ -343,7 +351,7 @@ def _(p):
     error=StepLimitError,
     message="team crew reached its step limit (7 steps). Raise the team's max steps, or check its rounds.",
 )
-def _(p):
+def _(p: Probe) -> Activity:
     workers = [member(p, "a", "A", "hierarchical", write={"x": "a"})]
     team = compose.Team(
         "crew", "hierarchical", workers=workers, aggregate=aggregate(), max_steps=7, supervisor=lambda state: {"team_next": "a"}

@@ -10,13 +10,13 @@ import hmac
 import http.server
 import json
 import threading
-import urllib.request
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from mbse_runtime import approvals, context, errors, events
+from mbse_runtime.approvals import channels
 from mbse_runtime.clock import POLL
 from mbse_runtime.context import runtime as current
 
@@ -129,11 +129,11 @@ def test_call_numbers_count_per_path_and_node():
         at("Main#1")
         for _ in range(2):
             task = asyncio.create_task(approvals.ask("n1", "x", "q", channels=["t"]))
-            await until(lambda: approvals.pending())
+            await until(approvals.pending)
             approvals.answer(approvals.pending()[0].id, "ok", channel="t")
             await task
         task = asyncio.create_task(approvals.ask("n2", "y", "q", channels=["t"]))
-        await until(lambda: approvals.pending())
+        await until(approvals.pending)
         assert approvals.find(("Main#1", "n2", 1)) is approvals.pending()[0]
         approvals.answer_node("n2", "ok")
         await task
@@ -286,7 +286,7 @@ def test_ide_channel_events_and_answer_node(monkeypatch):
 
     async def scenario():
         task = asyncio.create_task(asker("Main#1", channels=None, options=["a", "b"]))
-        await until(lambda: approvals.pending())
+        await until(approvals.pending)
         assert approvals.answer_node("n1", "b") is True
         assert approvals.answer_node("n1", "b") is False
         return await task
@@ -398,9 +398,7 @@ def test_outbound_webhook_is_signed_and_the_answer_comes_back_by_post(monkeypatc
     current().settings.reload()
 
     def post_answer(url: str, payload: dict[str, Any]) -> int:
-        request = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST")
-        with urllib.request.urlopen(request, timeout=10) as response:
-            return response.status
+        return channels.post_json(url, json.dumps(payload).encode(), {})
 
     async def scenario():
         task = asyncio.create_task(asker("Main#1", channels=["webhook"], options=["yes", "no"], default="no", timeout=600))
@@ -464,9 +462,9 @@ def test_piped_stdin_answers_an_approval_in_a_subprocess():
     env = {**os.environ, "PYTHONPATH": str(src)}
     env.pop("MBSE_APPROVAL", None)
     env.pop("MBSE_IDE", None)
-    done = subprocess.run([sys.executable, "-c", code], input="yes\n", capture_output=True, text=True, env=env, timeout=60)
+    done = subprocess.run([sys.executable, "-c", code], input="yes\n", capture_output=True, text=True, env=env, timeout=60, check=False)
     assert done.stdout.strip().endswith('"yes"'), done.stderr  # input()'s prompt precedes it, as today
-    eof = subprocess.run([sys.executable, "-c", code], input="", capture_output=True, text=True, env=env, timeout=60)
+    eof = subprocess.run([sys.executable, "-c", code], input="", capture_output=True, text=True, env=env, timeout=60, check=False)
     assert eof.stdout.strip().endswith("null")
     assert "[approval] no console to ask on - answered None (set MBSE_APPROVAL)" in eof.stderr
 

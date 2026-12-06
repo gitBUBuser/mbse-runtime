@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 from contracts.case import Group
-from contracts.support import S, act, fork, join
+from contracts.support import Probe, S, act, fork, join
 from mbse_runtime.errors import StepLimitError
+from mbse_runtime.graph import Activity
 
 cases = Group("debug")
 IN = "in"
@@ -20,7 +21,7 @@ LIMIT = "«activity» A reached its step limit ({n} steps; Max steps per run). R
     ran={"a": 1, "b": 1, "c": 1},
     paused=[("b", "breakpoint")],
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a"), S(p, "b"), S(p, "c")], ("a", "b"), ("b", "c"))
 
 
@@ -31,7 +32,7 @@ def _(p):
     final={"log": [IN, "a", "b"]},
     paused=[("a", "breakpoint")],
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return act([S(p, "a"), S(p, "b")], ("a", "b"))
 
 
@@ -43,12 +44,12 @@ def _(p):
     ran={"zz": 1, "bb": 1, "c": 1, "z": 1},
     events=[{"type": "paused", "node": "bb"}, {"type": "paused", "node": "c"}],
 )
-def _(p):
+def _(p: Probe) -> Activity:
     nodes = [fork("f"), S(p, "zz"), S(p, "bb"), S(p, "c"), join("j"), S(p, "z")]
     return act(nodes, ("f", "zz"), ("f", "bb"), ("bb", "c"), ("zz", "j"), ("c", "j"), ("j", "z"), entries=("f",))
 
 
-def _loop(p, limit):
+def _loop(p: Probe, limit: int) -> Activity:
     nodes = [S(p, "a"), S(p, "b", write=lambda state: {"n": state["n"] + 1})]
     return act(nodes, ("a", "b"), ("b", "a"), routes={"b": lambda state: "a" if state["n"] < 3 else "__end__"}, max_steps=limit)
 
@@ -61,7 +62,7 @@ def _loop(p, limit):
     ran={"a": 3, "b": 3},
     paused=[("b", "breakpoint")] * 3,
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return _loop(p, 6)
 
 
@@ -73,5 +74,5 @@ def _(p):
     message=LIMIT.format(n=5),
     ran={"a": 3, "b": 2},
 )
-def _(p):
+def _(p: Probe) -> Activity:
     return _loop(p, 5)

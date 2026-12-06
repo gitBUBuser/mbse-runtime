@@ -27,7 +27,7 @@ OPTIONS = ("allow once", "allow always", "deny")
 
 
 def call_text(tool: str, args: dict[str, Any]) -> str:
-    """A call as text, `name key=value ...` - what allowlists and memory keys hold (Core's ToolApprovals.CallText)."""
+    """A call as text, `name key=value ...` - what allowlists and memory keys hold."""
     parts = [f"{key}={value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)}" for key, value in args.items()]
     return " ".join([tool, *parts])
 

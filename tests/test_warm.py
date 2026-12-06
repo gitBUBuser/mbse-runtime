@@ -97,7 +97,7 @@ def test_the_next_load_is_taken_once_finished_is_out_and_a_late_stop_keeps_the_p
         wired = True
 
     host = warm.WarmHost("127.0.0.1:9", {}, reuse=True)
-    host.rt = Finished()  # type: ignore[assignment]
+    host.rt = Finished()
     with pytest.raises(ide.RpcError):
         host.command("load", {"package": "next_one", "path": str(tmp_path)})  # still running: refused
     host.ending = True
@@ -133,6 +133,7 @@ def test_the_command_line_of_the_warm_process(args):
         text=True,
         timeout=60,
         env={**os.environ, "PYTHONPATH": str(SRC)},
+        check=False,
     )
     assert run.returncode == 2 and "--ide HOST:PORT" in run.stderr
 

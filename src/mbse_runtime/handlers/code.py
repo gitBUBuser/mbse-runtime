@@ -20,6 +20,7 @@ from typing import Any
 
 from mbse_runtime import usercode
 from mbse_runtime.handlers import LoadContext, StepFunction
+from mbse_runtime.ir.text import bound_text
 from mbse_runtime.ir.values import compile_value
 
 
@@ -65,7 +66,7 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
                 function,
                 arguments,
                 source,
-                patch=usercode.bound_text(patch_value(state)),
+                patch=bound_text(patch_value(state)),
                 signature=signature,
                 pins=patch_pins,
                 examples=examples,

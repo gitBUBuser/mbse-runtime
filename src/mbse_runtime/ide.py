@@ -32,6 +32,7 @@ import threading
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import ExitStack, asynccontextmanager, suppress
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from mbse_runtime._version import __version__
@@ -48,6 +49,7 @@ HELLO_TIMEOUT = 30.0  # seconds the IDE has to answer hello
 PREVIEW = 200  # characters of a cut-down value that are kept
 MAX_QUEUED_LINES = 10_000
 MAX_QUEUED_BYTES = 64 * 1024 * 1024
+MAX_PENDING_COMMANDS = 128
 
 # Events a slow IDE still gets: what it needs to show where the run is and what it waits for.
 ESSENTIAL = frozenset({"run_started", "run_finished", "waiting", "approval_settled", "paused", "overrides", "error", "stopped", "finished"})
@@ -178,7 +180,14 @@ class LineWriter:
             self._idle.clear()
             self._wake.set()
         else:
-            self._loop.call_soon_threadsafe(self._woken)
+            try:
+                self._loop.call_soon_threadsafe(self._woken)
+            except RuntimeError:
+                with self._lock:
+                    self._closed = True
+                    self._lines.clear()
+                    self._bytes = 0
+                return False
         return True
 
     def _woken(self) -> None:
@@ -205,21 +214,37 @@ class LineWriter:
                         self._idle.set()
         except asyncio.CancelledError:
             raise
-        except BaseException as error:  # the other side is gone: nothing more can be written
+        except (OSError, RuntimeError, ValueError) as error:  # the other side is gone: nothing more can be written
             with self._lock:
                 self._closed = True
                 self._lines.clear()
+                self._bytes = 0
             self._idle.set()
             if self._on_error is not None:
                 self._on_error(error)
 
     async def flush(self, timeout: float) -> bool:
-        """Waits until everything queued is written; False on timeout."""
-        try:
-            await asyncio.wait_for(self._idle.wait(), timeout)
-            return True
-        except asyncio.TimeoutError:
-            return False
+        """Waits until everything queued (including cross-thread puts) is written; False on timeout."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout)
+        while True:
+            with self._lock:
+                has_pending = bool(self._lines)
+                closed = self._closed
+            if closed and not has_pending:
+                return True
+            if not has_pending and self._idle.is_set():
+                return True
+            if has_pending:
+                self._idle.clear()
+                self._wake.set()
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            try:
+                await asyncio.wait_for(self._idle.wait(), remaining)
+            except asyncio.TimeoutError:
+                return False
 
     async def close(self, timeout: float = 2.0) -> None:
         """Writes what is queued (for at most `timeout` seconds), then stops the writer task."""
@@ -253,6 +278,56 @@ def _check_debug(method: str, params: Mapping[str, Any]) -> None:
         raise RpcError(INVALID_PARAMS, "run_path: a string is required")
 
 
+def _cmd_fire(rt: Runtime, params: dict[str, Any]) -> dict[str, Any]:
+    node = _text(params, "node")
+    handler = rt.fire.get(node)
+    if handler is None:
+        raise RpcError(CANNOT_FIRE, f"{node} cannot be fired")
+    try:
+        handler(params.get("payload"))
+    except AnswerRejected as error:  # approval_rejected said why
+        raise RpcError(ANSWER_REJECTED, str(error), {"outcome": error.outcome}) from None
+    except LookupError as error:  # an asker with no question pending
+        raise RpcError(CANNOT_FIRE, str(error.args[0]) if error.args else str(error)) from None
+    return {}
+
+
+def _cmd_answer(rt: Runtime, params: dict[str, Any]) -> dict[str, Any]:
+    request = _text(params, "request")
+    if "answer" not in params:
+        raise RpcError(INVALID_PARAMS, "answer: required (null is an answer too)")
+    outcome = rt.approvals.answer(request, params["answer"], channel="ide")
+    if outcome != "answered":  # the approval_rejected event says why too
+        raise RpcError(ANSWER_REJECTED, f"approval {request}: {outcome}", {"outcome": outcome})
+    return {"outcome": outcome}
+
+
+def _cmd_resume(rt: Runtime, params: dict[str, Any], seq: int) -> dict[str, Any]:
+    pace = params.get("pace")
+    if pace is not None and (isinstance(pace, bool) or not isinstance(pace, (int, float)) or pace < 0):
+        raise RpcError(INVALID_PARAMS, "pace: seconds (0 or more) are required")
+    rt.debug.resume(pace)
+    return {"seq": seq}
+
+
+def _cmd_debug(rt: Runtime, method: str, params: dict[str, Any], seq: int) -> dict[str, Any]:
+    _check_debug(method, params)
+    if not CAPABILITIES["debug"]:
+        raise RpcError(NOT_IMPLEMENTED, f"{method} is not implemented yet (capabilities.debug is false)")
+    if method == "set_breakpoints":
+        rt.debug.set_breakpoints(params["nodes"])
+        return {}
+    if method == "pause":
+        rt.debug.pause()
+        return {"seq": seq}
+    if method == "focus":  # the IDE's run switcher: step this held run next
+        try:
+            return {"node": rt.debug.focus_on(params["run_path"]), "seq": seq}
+        except LookupError as error:
+            raise RpcError(INVALID_PARAMS, str(error)) from None
+    return {"node": rt.debug.step(into=method == "step_into"), "seq": seq}
+
+
 def command(rt: Runtime, method: str, params: Any = None) -> Any:
     """Runs one command of the IDE on the event loop thread (the reader task calls it) and returns its result; raises
     `RpcError` for the error reply. Tests call it directly, as the IDE would."""
@@ -261,50 +336,16 @@ def command(rt: Runtime, method: str, params: Any = None) -> Any:
     if not isinstance(params, dict):
         raise RpcError(INVALID_PARAMS, "params: an object is required")
     if method == "fire":
-        node = _text(params, "node")
-        handler = rt.fire.get(node)
-        if handler is None:
-            raise RpcError(CANNOT_FIRE, f"{node} cannot be fired")
-        try:
-            handler(params.get("payload"))
-        except AnswerRejected as error:  # approval_rejected said why
-            raise RpcError(ANSWER_REJECTED, str(error), {"outcome": error.outcome}) from None
-        except LookupError as error:  # an asker with no question pending
-            raise RpcError(CANNOT_FIRE, str(error.args[0]) if error.args else str(error)) from None
-        return {}
+        return _cmd_fire(rt, params)
     if method == "answer":
-        request = _text(params, "request")
-        if "answer" not in params:
-            raise RpcError(INVALID_PARAMS, "answer: required (null is an answer too)")
-        outcome = rt.approvals.answer(request, params["answer"], channel="ide")
-        if outcome != "answered":  # the approval_rejected event says why too
-            raise RpcError(ANSWER_REJECTED, f"approval {request}: {outcome}", {"outcome": outcome})
-        return {"outcome": outcome}
+        return _cmd_answer(rt, params)
     # `seq` in a resume / pause / step / step_into / focus result: the last event sent before the command took effect.
     # A stop it leads to (`paused`, `waiting`, `idle`, ...) comes later; one with seq <= it was there already.
     seq = rt.events.seq
     if method == "resume":
-        pace = params.get("pace")
-        if pace is not None and (isinstance(pace, bool) or not isinstance(pace, (int, float)) or pace < 0):
-            raise RpcError(INVALID_PARAMS, "pace: seconds (0 or more) are required")
-        rt.debug.resume(pace)
-        return {"seq": seq}
+        return _cmd_resume(rt, params, seq)
     if method in DEBUG_COMMANDS:
-        _check_debug(method, params)
-        if not CAPABILITIES["debug"]:
-            raise RpcError(NOT_IMPLEMENTED, f"{method} is not implemented yet (capabilities.debug is false)")
-        if method == "set_breakpoints":
-            rt.debug.set_breakpoints(params["nodes"])
-            return {}
-        if method == "pause":
-            rt.debug.pause()
-            return {"seq": seq}
-        if method == "focus":  # the IDE's run switcher: step this held run next
-            try:
-                return {"node": rt.debug.focus_on(params["run_path"]), "seq": seq}
-            except LookupError as error:
-                raise RpcError(INVALID_PARAMS, str(error)) from None
-        return {"node": rt.debug.step(into=method == "step_into"), "seq": seq}
+        return _cmd_debug(rt, method, params, seq)
     if method == "stop":
         rt.stop("stop")
         return {}
@@ -437,7 +478,10 @@ class IdeConnection:
             while True:
                 try:
                     line = await self._reader.readline()
-                except ValueError:  # longer than MAX_MESSAGE: the reader skipped it
+                except ValueError as error:
+                    if "not found" in str(error):
+                        log.warning("newline-free input from the IDE exceeded %d bytes; closing the channel", MAX_MESSAGE)
+                        break
                     log.warning("a message from the IDE was over %d bytes and was dropped", MAX_MESSAGE)
                     continue
                 except OSError:
@@ -469,10 +513,15 @@ class IdeConnection:
                 result = command(self.rt, method, message.get("params"))
             else:
                 raise RpcError(NOT_LOADED, "no program is loaded")
-        except BaseException as error:
+        except Exception as error:
             self._reply(method, message, error=error)
             return
         if inspect.isawaitable(result):  # answered once it is done (the warm process: a command while a program loads)
+            if len(self._pending) >= MAX_PENDING_COMMANDS:
+                if inspect.iscoroutine(result):
+                    result.close()
+                self._reply(method, message, error=RpcError(INTERNAL_ERROR, "too many pending commands"))
+                return
             task = asyncio.create_task(self._reply_later(method, message, result))
             self._pending.add(task)
             task.add_done_callback(self._pending.discard)
@@ -484,7 +533,7 @@ class IdeConnection:
             result = await pending
         except asyncio.CancelledError:  # the channel is closing
             return
-        except BaseException as error:  # every outcome is a reply
+        except Exception as error:  # every outcome is a reply
             self._reply(method, message, error=error)
             return
         self._reply(method, message, result=result)
@@ -563,7 +612,7 @@ async def attached(rt: Runtime, given: IdeConnection | None = None) -> AsyncGene
             path = rt.config.events_path
             if path:
                 try:
-                    stream = stack.enter_context(open(path, "wb"))
+                    stream = stack.enter_context(await asyncio.to_thread(Path(path).open, "wb"))
                 except OSError as error:
                     raise IdeError(f"--events {path}: {error}") from None
                 events_file = EventsFile(path, stream)

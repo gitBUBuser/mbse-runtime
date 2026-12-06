@@ -39,6 +39,7 @@ quiet with nothing held, nothing running and no wait due (it waits for an event:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
@@ -362,6 +363,26 @@ class DebugController:
         self.focus = run_path
         self._announce(again=True)
         return self._announced.node if self._announced is not None else ""
+
+    def close(self) -> None:
+        """Cancels the idle-watch task and any held futures synchronously."""
+        watch = self._watch
+        self._watch = None
+        if watch is not None and not watch.done():
+            watch.cancel()
+        held, self.held = list(self.held), []
+        self._announced = None
+        for item in held:
+            if not item.released.done():
+                item.released.cancel()
+
+    async def aclose(self) -> None:
+        """Cancels and awaits the idle-watch task so no background task leaks."""
+        watch = self._watch
+        self.close()
+        if watch is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await watch
 
 
 __all__ = ["DebugController", "Flight", "Held"]

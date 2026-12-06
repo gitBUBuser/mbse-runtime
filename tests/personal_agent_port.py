@@ -18,6 +18,7 @@ from mbse_runtime.llm import call_llm, call_llm_structured, call_llm_with_tools
 from mbse_runtime.llm import schema as structured
 from mbse_runtime.llm.offline import EchoClient
 from mbse_runtime.llm.protocol import Reply
+from mbse_runtime.toolspec import ToolSpec
 
 SHARED_KEYS = [
     Key("inbound", {}),
@@ -71,12 +72,12 @@ def message(channel: str, to: str, text: str) -> str:
     return f"queued for {to} on {channel} ({len(text)} characters)"
 
 
-async def load_session(state):
+async def load_session(state: dict[str, Any]) -> dict[str, Any]:
     value = await mcp.mcp_read_resource("sessions", "sessions://transcripts/" + str(state.get("session", "")))
     return {"history": value}
 
 
-def context_near_the_limit(state):
+def context_near_the_limit(state: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
@@ -84,7 +85,7 @@ MEMORY_FLUSH_PROMPT = """Session nearing compaction. Store durable memories now:
 Transcript: {{history}}"""
 
 
-async def memory_flush(state):
+async def memory_flush(state: dict[str, Any]) -> dict[str, Any]:
     prompt = MEMORY_FLUSH_PROMPT.replace("{{history}}", str(state.get("history", "")))
     prompt = "Role: Pre-compaction memory flush\n\n" + prompt
     found = await mcp.load_mcp_tools(["memory", "workspace"])
@@ -95,14 +96,14 @@ COMPACT_THE_HISTORY_PROMPT = """Summarise the older turns of this session in at 
 Transcript: {{history}}"""
 
 
-async def compact_the_history(state):
+async def compact_the_history(state: dict[str, Any]) -> dict[str, Any]:
     prompt = COMPACT_THE_HISTORY_PROMPT.replace("{{history}}", str(state.get("history", "")))
     prompt = "Role: Compactor\n\n" + prompt
     return {"history": await call_llm("Compact the history", prompt, state)}
 
 
-def keep_the_history(state):
-    return {"compaction": "skipped: " + state.get("error")["message"]}
+def keep_the_history(state: dict[str, Any]) -> dict[str, Any]:
+    return {"compaction": "skipped: " + state["error"]["message"]}
 
 
 def runtime_context_step(session: str, channel: str, depth: int) -> str:
@@ -111,15 +112,15 @@ def runtime_context_step(session: str, channel: str, depth: int) -> str:
     return f"Runtime: channel {channel} · session {session} · prompt mode {mode} (spawn depth {depth})"
 
 
-def runtime_context(state):
-    return {"runtime": runtime_context_step(state.get("session"), state.get("channel"), state.get("depth"))}
+def runtime_context(state: dict[str, Any]) -> dict[str, Any]:
+    return {"runtime": runtime_context_step(state["session"], state["channel"], state["depth"])}
 
 
-def count_the_turn(state):
-    return {"rounds": state.get("rounds") + 1, "elevated": "", "spawn": []}
+def count_the_turn(state: dict[str, Any]) -> dict[str, Any]:
+    return {"rounds": state["rounds"] + 1, "elevated": "", "spawn": []}
 
 
-def main_or_sub_agent_session(state):
+def main_or_sub_agent_session(state: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
@@ -140,7 +141,7 @@ FALLBACK_MODEL_PROMPT = """The primary model is unavailable; you are the fallbac
 SUB_AGENT_PROMPT = """You are a sub-agent spawned for one task (minimal prompt). Do it with your tools and put the result in reply - a real result, never NO_REPLY. You cannot message anyone: your parent receives your announcement."""
 
 
-async def _main_session_agent(name, prompt, state):
+async def _main_session_agent(name: str, prompt: str, state: dict[str, Any]) -> dict[str, Any]:
     parts = [f"# Resource workspace://{f}\n" + await mcp.mcp_read_resource("workspace", f"workspace://{f}") for f in WORKSPACE_FILES]
     parts.append("# Resource skills://index\n" + await mcp.mcp_read_resource("workspace", "skills://index"))
     system = "\n\n".join([*parts, prompt])
@@ -151,15 +152,15 @@ async def _main_session_agent(name, prompt, state):
     return {"reply": fields["reply"], "spawn": fields["spawn"], "elevated": fields["elevated"]}
 
 
-async def main_agent(state):
+async def main_agent(state: dict[str, Any]) -> dict[str, Any]:
     return await _main_session_agent("Main agent", MAIN_AGENT_PROMPT, state)
 
 
-async def fallback_model(state):
+async def fallback_model(state: dict[str, Any]) -> dict[str, Any]:
     return await _main_session_agent("Fallback model", FALLBACK_MODEL_PROMPT, state)
 
 
-async def sub_agent(state):
+async def sub_agent(state: dict[str, Any]) -> dict[str, Any]:
     agents = "# Resource workspace://AGENTS.md\n" + await mcp.mcp_read_resource("workspace", "workspace://AGENTS.md")
     system = agents + "\n\n" + SUB_AGENT_PROMPT
     data = {key: state.get(key) for key in ("runtime", "message")}
@@ -175,38 +176,38 @@ async def sub_agent(state):
     return update
 
 
-def what_next(state):
+def what_next(state: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-async def exec_approval(state):
+async def exec_approval(state: dict[str, Any]) -> dict[str, Any]:
     question = "The agent wants to run `{{elevated}}`, which is not on the exec allowlist. allow-once / deny?"
     question = question.replace("{{elevated}}", str(state.get("elevated", "")))
     answer = await approvals.ask(EXEC_APPROVAL, "Exec approval", question)  # was: interrupt({...}) and a replay
     return {"approval": answer}
 
 
-def allowed(state):
+def allowed(state: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-async def run_the_approved_command(state):
+async def run_the_approved_command(state: dict[str, Any]) -> dict[str, Any]:
     return {"announcements": await mcp.mcp_call_tool("approved_exec", "run_approved", {"command": state.get("elevated")})}
 
 
-def denied(state):
-    return {"announcements": "The owner denied: " + state.get("elevated")}
+def denied(state: dict[str, Any]) -> dict[str, Any]:
+    return {"announcements": "The owner denied: " + state["elevated"]}
 
 
-def command_failed(state):
-    return {"announcements": state.get("elevated") + " failed: " + state.get("error")["message"]}
+def command_failed(state: dict[str, Any]) -> dict[str, Any]:
+    return {"announcements": state["elevated"] + " failed: " + state["error"]["message"]}
 
 
-async def sub_agent_session(state):
+async def sub_agent_session(state: dict[str, Any]) -> dict[str, Any]:
     update, final = await call(
         AGENT_LOOP,
         state,
-        args={"message": state.get("subtask"), "session": state.get("session") + ":subagent"},
+        args={"message": state.get("subtask"), "session": state["session"] + ":subagent"},
         max_depth=5,
         recursive=True,
     )
@@ -214,7 +215,7 @@ async def sub_agent_session(state):
     return update
 
 
-async def sessions_spawn__sub_agent_session(state):
+async def sessions_spawn__sub_agent_session(state: dict[str, Any]) -> dict[str, Any]:
     update = await sub_agent_session(state)
     output = update.get("part", state.get("part"))
     result = {"node": "sub_agent_session", "worker": "Sub-agent session", "output": "" if output is None else str(output)}
@@ -225,7 +226,7 @@ SESSIONS_SPAWN_PROMPT = """Each sub-task runs in a sub-agent session one level d
 SESSIONS_SPAWN_PERSONA = "Role: Announce\nGoal: Pass on what the sub-agents announced\n\n"
 
 
-async def sessions_spawn_aggregate(state):
+async def sessions_spawn_aggregate(state: dict[str, Any]) -> dict[str, Any]:
     results = sorted(state.get("team_results", []), key=lambda r: r.get("item", 0))
     prompt = SESSIONS_SPAWN_PERSONA + SESSIONS_SPAWN_PROMPT + "\n\nTeam results:\n" + team_lines(results)
     update = {"announcements": await call_llm("sessions_spawn", prompt, state)}
@@ -243,41 +244,41 @@ SESSIONS_SPAWN_TEAM = Team(
 )
 
 
-async def sessions_spawn(state):
+async def sessions_spawn(state: dict[str, Any]) -> dict[str, Any]:
     final = await run_team(SESSIONS_SPAWN_TEAM, state)
     return merge_updates(final.get("team_updates", []))
 
 
-def a_sub_agent_failed(state):
-    return {"announcements": "Sub-agent " + state.get("error")["step"] + " failed: " + state.get("error")["message"]}
+def a_sub_agent_failed(state: dict[str, Any]) -> dict[str, Any]:
+    return {"announcements": "Sub-agent " + state["error"]["step"] + " failed: " + state["error"]["message"]}
 
 
-async def persist_the_turn(state):
+async def persist_the_turn(state: dict[str, Any]) -> dict[str, Any]:
     arguments = {"session": state.get("session"), "user": state.get("message"), "assistant": state.get("reply")}
     return {"persisted": await mcp.mcp_call_tool("sessions", "append_transcript", arguments)}
 
 
-def return_the_reply(state):
+def return_the_reply(state: dict[str, Any]) -> dict[str, Any]:
     return {"result": state.get("reply")}
 
 
-def route_after_context_near_the_limit(state):
-    return "memory_flush" if len(state.get("history")) > 60000 else "before_runtime_context"
+def route_after_context_near_the_limit(state: dict[str, Any]) -> str:
+    return "memory_flush" if len(state["history"]) > 60000 else "before_runtime_context"
 
 
-def route_after_main_or_sub_agent_session(state):
+def route_after_main_or_sub_agent_session(state: dict[str, Any]) -> str:
     return "main_agent" if state.get("depth") == 0 else "sub_agent"
 
 
-def route_after_what_next(state):
-    if state.get("elevated") != "" and state.get("rounds") < 8:
+def route_after_what_next(state: dict[str, Any]) -> str:
+    if state.get("elevated") != "" and state["rounds"] < 8:
         return "exec_approval"
-    if 0 < len(state.get("spawn")) <= 5 and state.get("depth") < 5 and state.get("rounds") < 8:
+    if 0 < len(state["spawn"]) <= 5 and state["depth"] < 5 and state["rounds"] < 8:
         return "sessions_spawn"
     return "persist_the_turn"
 
 
-def route_after_allowed(state):
+def route_after_allowed(state: dict[str, Any]) -> str:
     return "run_the_approved_command" if state.get("approval") == "allow-once" else "denied"
 
 
@@ -434,12 +435,32 @@ class AnsweringClient(EchoClient):
     def __init__(self, answers: Answers) -> None:
         self.answers = answers
 
-    async def complete(self, node, model, system, messages, tools=None, *, prompt=None, node_id=""):
+    async def complete(
+        self,
+        node: str,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[ToolSpec] | None = None,
+        *,
+        prompt: str | None = None,
+        node_id: str = "",
+    ) -> Reply:
         if node not in STRUCTURED and self.answers.has(node):
             return Reply(text=self.answers.use(node))
         return await super().complete(node, model, system, messages, tools, prompt=prompt)
 
-    async def complete_structured(self, node, model, system, messages, schema, *, prompt=None, node_id=""):
+    async def complete_structured(
+        self,
+        node: str,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        schema: dict[str, Any],
+        *,
+        prompt: str | None = None,
+        node_id: str = "",
+    ) -> dict[str, Any]:
         if self.answers.has(node):
             return structured.answer(schema, self.answers.use(node))  # the schema is a dict
         return await super().complete_structured(node, model, system, messages, schema, prompt=prompt)

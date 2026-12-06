@@ -753,7 +753,7 @@
               },
               "source": {
                 "type": "string",
-                "description": "Where the part came from (an agent of model.json): persona, instructions, «prompt» name(args), «resource» uri, in: <keys>, draft. Absent: a whole message."
+                "description": "Where the part came from (an agent of model.json): persona, instructions, «prompt» name(args), «resource» uri, Input data: <keys>, draft. Absent: a whole message."
               }
             },
             "additionalProperties": false

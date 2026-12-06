@@ -26,15 +26,15 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from mbse_runtime import compose, context, mcp, pipeline
+from mbse_runtime import keys as keys_mod
 from mbse_runtime.handlers import LoadContext, StepFunction
 from mbse_runtime.handlers.capability import capability_tool
-from mbse_runtime.ir.text import PLACEHOLDER, block_references, filler
+from mbse_runtime.ir.text import PLACEHOLDER, URI_PARAMETER, block_references, bound_text, filler, uri_filler
 from mbse_runtime.ir.values import compile_value
 from mbse_runtime.llm import agent as llm
 from mbse_runtime.llm.config import bind_model
@@ -42,7 +42,6 @@ from mbse_runtime.toolspec import ToolSpec, check_arguments
 
 State = Mapping[str, Any]
 Text = Callable[[State], str]
-URI_PARAMETER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
@@ -53,7 +52,7 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
 
 
 def persona_text(persona: Mapping[str, str] | None) -> str:
-    """`Role: ...`, `Goal: ...`, `Backstory: ...` lines (blank ones left out), "" when none (Teams.Persona, trimmed)."""
+    """`Role: ...`, `Goal: ...`, `Backstory: ...` lines (blank ones left out), "" when none (trimmed)."""
     persona = persona or {}
     lines = [
         f"{label}: {str(persona.get(field, '')).strip()}"
@@ -92,14 +91,6 @@ def _instructions(config: Mapping[str, Any], load: LoadContext, *, title: str) -
         return prompt
 
     return text
-
-
-def bound_text(value: Any) -> str | None:
-    """A definition from data: its text, or None (the step's own) for nothing or a blank text (`_bound_text`)."""
-    if value is None:
-        return None
-    text = value if isinstance(value, str) else str(value)
-    return text if text.strip() else None
 
 
 def _block_fills(text: str, blocks: Sequence[Mapping[str, Any]]) -> list[tuple[str, str]]:
@@ -187,7 +178,7 @@ def _data(entries: list[Mapping[str, Any]]) -> tuple[Callable[[State], Any], str
     if not entries:
         return (lambda state: None), ""
     if any("keys" not in e for e in entries):
-        return (lambda state: dict(state)), "Input data: all data"
+        return dict, "Input data: all data"
     keys = tuple(dict.fromkeys(k for e in entries for k in e["keys"]))
     label = "Input data: " + ", ".join(keys) if keys else "Input data: (no data)"
     return (lambda state: {key: state.get(key) for key in keys}), label
@@ -222,7 +213,7 @@ def _part(
 
             return _Part(f"«prompt» {name}({shown}){via}", get_prompt, remote=True)
         uri = entry.get("uri", "").strip()
-        fill = _uri_filler(uri, args)
+        fill = uri_filler(uri, args, normalize=_snake)
 
         async def read_resource(state: State) -> str:
             return await mcp.mcp_read_resource(server, fill(state))
@@ -266,11 +257,11 @@ def _local(
     parameters: list[str],
     args: Mapping[str, Callable[[State], Any]],
 ) -> Callable[[State], Awaitable[str]]:
-    """The user's resource / prompt function, in a worker thread, each parameter as text ("" when unbound)."""
+    """The user's resource / prompt function (sync on the step executor, or async awaited), each parameter as text."""
 
     async def run(state: State) -> str:
         values = {p: _text(args[p], state) if p in args else "" for p in parameters}
-        return str(await asyncio.to_thread(function, **values))
+        return str(await context.call_fn(function, **values))
 
     return run
 
@@ -283,23 +274,8 @@ def _header(uri: str) -> Callable[[str], str]:
     return lambda text: f"# Resource {uri}\n" + text
 
 
-def _uri_filler(uri: str, args: Mapping[str, Callable[[State], Any]]) -> Text:
-    """A resource URI with each `{p}` that names an argument (or its snake_case does) filled with its text; any other
-    `{x}` stays as it is (AgentContext.UriSegments)."""
-
-    def fill(state: State) -> str:
-        def one(match: re.Match[str]) -> str:
-            raw = match.group(1)
-            name = raw if raw in args else _snake(raw)
-            return _text(args[name], state) if name in args else match.group(0)
-
-        return URI_PARAMETER.sub(one, uri)
-
-    return fill
-
-
 def _snake(name: str) -> str:
-    """`ContextItem.ToSnakeCase`: camelCase and separators to snake_case."""
+    """Convert camelCase and separator-delimited names to snake_case."""
     out: list[str] = []
     separated = True
     for i, c in enumerate(name):
@@ -391,11 +367,9 @@ def turn(config: Mapping[str, Any], load: LoadContext, *, title: str, node_id: s
     structured = output["mode"] == "structured"
     schema: Mapping[str, Any] = (output.get("schema") or {}) if structured else {}
     first = next(iter(schema.get("properties") or {}), None)
-    writes = (
-        [(w["pin"], w["key"], _appends(load, w["key"])) for w in output.get("pins") or () if w["key"] in load.keys] if structured else []
-    )
+    writes = [(w["pin"], w["key"]) for w in output.get("pins") or () if w["key"] in load.keys] if structured else []
     plain_key = None if structured else output.get("key") or None
-    plain_append = plain_key is not None and _appends(load, plain_key)
+    keys = load.keys
 
     async def agent(state: State) -> dict[str, Any]:
         if model is not None:
@@ -413,17 +387,10 @@ def turn(config: Mapping[str, Any], load: LoadContext, *, title: str, node_id: s
             if response is None and first is not None:
                 response = fields[first]  # what the requirements check
             pipeline.set_output(response)
-            return {key: [fields[pin]] if append else fields[pin] for pin, key, append in writes}
+            return {key: keys_mod.wrap_write(keys, key, fields[pin]) for pin, key in writes}
         if response is None:
             response = await llm.call_llm(title, system, data, request=request, after=after, node_id=node_id, parts=parts)
         pipeline.set_output(response)
-        if plain_key is None:
-            return {}
-        return {plain_key: [response] if plain_append else response}
+        return keys_mod.write_entry(keys, plain_key, response)
 
     return agent
-
-
-def _appends(load: LoadContext, key: str) -> bool:
-    found = load.keys.get(key)
-    return found is not None and found.reducer == "append"

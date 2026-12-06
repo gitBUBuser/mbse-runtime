@@ -80,7 +80,7 @@ class Generator:
         writes_seen = self.rng.random() < 0.5
         value = self.rng.randint(1, 9)
 
-        def update(state: dict[str, Any], name=name, plain=plain) -> dict[str, Any]:
+        def update(state: dict[str, Any], name: str = name, plain: str = plain) -> dict[str, Any]:
             out: dict[str, Any] = {"log": [name]}
             if writes_plain:
                 out[plain] = value
@@ -247,7 +247,8 @@ def reference(built: Built, start: dict[str, Any]) -> tuple[dict[str, Any], int]
                 name = route(copy.deepcopy(state)) if route else (targets[0] if targets else END)
             elif node.kind == "fork":
                 joins = {go(target) for target in act.out[name]}
-                assert len(joins) == 1, joins
+                if len(joins) != 1:
+                    raise ValueError(f"expected one join, got {joins!r}")
                 name = joins.pop()
                 if name == END:
                     return END

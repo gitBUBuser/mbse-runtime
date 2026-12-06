@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from mbse_runtime import context
+from mbse_runtime import keys as keys_mod
 from mbse_runtime.handlers import LoadContext, StepFunction
 from mbse_runtime.ir.values import compile_value
 
@@ -33,15 +34,13 @@ def build_wait(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     event = node["event"]
     if event == "signal":
         signal, node_id, key = node["signal"], node["id"], node.get("key")
-        append = key is not None and key in load.keys and load.keys[key].reducer == "append"
+        keys = load.keys
 
         async def wait_for_signal(state: Mapping[str, Any]) -> dict[str, Any]:
             rt = context.runtime()
             rt.events.emit("waiting", node=node_id, signal=signal)
             payload = await rt.signals.next(signal)
-            if key is None:
-                return {}
-            return {key: [payload] if append else payload}
+            return keys_mod.write_entry(keys, key, payload)
 
         return wait_for_signal
     if event == "time":
