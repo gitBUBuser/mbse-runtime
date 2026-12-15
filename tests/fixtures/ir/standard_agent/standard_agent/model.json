@@ -1,0 +1,1090 @@
+{
+  "generated_by": "Written by hand: one agent turn as an activity that acts as one step (a body of steps), called from an ordinary step",
+  "ir_version": 1,
+  "name": "standard_agent",
+  "project": "Standard agent",
+  "plain": false,
+  "single": null,
+  "requirement_line": null,
+  "default_model": "openai/gpt-4o-mini",
+  "mcp": {},
+  "capabilities": [
+    {
+      "id": "cap_lookup",
+      "kind": "tool",
+      "name": "lookup",
+      "code": {
+        "module": "capabilities.lookup",
+        "function": "lookup"
+      },
+      "description": "Look something up.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "q": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "q"
+        ]
+      }
+    }
+  ],
+  "data_types": {},
+  "blocks": [
+    {
+      "id": "b_style",
+      "name": "Style",
+      "fields": {
+        "tone": "calm"
+      }
+    }
+  ],
+  "block_checks": [],
+  "activities": [
+    {
+      "id": "act_main",
+      "name": "Main",
+      "module": "main",
+      "description": "",
+      "start": true,
+      "max_steps": 50,
+      "keys": [
+        {
+          "name": "topic",
+          "default": "bees and {{notes}}",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "notes",
+          "default": [
+            "hives",
+            "{{topic}}"
+          ],
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "summary",
+          "default": "",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "title",
+          "default": "",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "points",
+          "default": [],
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "allowed",
+          "default": [],
+          "reducer": "append",
+          "window": 0,
+          "per_run": true,
+          "shared": true
+        },
+        {
+          "name": "error",
+          "default": null,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        }
+      ],
+      "entries": [
+        "n_agent"
+      ],
+      "nodes": [
+        {
+          "kind": "call",
+          "id": "n_agent",
+          "name": "writer",
+          "title": "Writer",
+          "category": "llm",
+          "guard": true,
+          "requirements": [
+            {
+              "id": "REQ-1",
+              "text": "The answer names bees.",
+              "rule": {
+                "kind": "expr",
+                "id": "e_6",
+                "reads": [
+                  "output"
+                ],
+                "source": "isinstance(output, str) and output.startswith(\"Bees\")"
+              },
+              "strict": false
+            }
+          ],
+          "activity": "act_standard_agent",
+          "args": [
+            {
+              "param": "instructions",
+              "value": {
+                "kind": "prompt_file",
+                "path": "prompts/main/writer.md"
+              }
+            },
+            {
+              "param": "values",
+              "value": {
+                "kind": "record_from_keys",
+                "named_in": {
+                  "kind": "prompt_file",
+                  "path": "prompts/main/writer.md"
+                }
+              }
+            },
+            {
+              "param": "blocks",
+              "value": {
+                "kind": "lit",
+                "value": {
+                  "Style": {
+                    "tone": "calm"
+                  }
+                }
+              }
+            },
+            {
+              "param": "persona",
+              "value": {
+                "kind": "lit",
+                "value": "Role: Writer\nGoal: Explain"
+              }
+            },
+            {
+              "param": "data",
+              "value": {
+                "kind": "record_from_keys",
+                "keys": [
+                  {
+                    "kind": "key",
+                    "key": "topic"
+                  },
+                  {
+                    "kind": "key",
+                    "key": "notes"
+                  }
+                ]
+              }
+            },
+            {
+              "param": "model",
+              "value": {
+                "kind": "lit",
+                "value": "openai/gpt-4o-mini"
+              }
+            },
+            {
+              "param": "max_rounds",
+              "value": {
+                "kind": "lit",
+                "value": 10
+              }
+            },
+            {
+              "param": "max_output_tokens",
+              "value": {
+                "kind": "lit",
+                "value": 16000
+              }
+            },
+            {
+              "param": "strict_schema",
+              "value": {
+                "kind": "lit",
+                "value": false
+              }
+            },
+            {
+              "param": "provider_options",
+              "value": {
+                "kind": "lit",
+                "value": {
+                  "seed": 7
+                }
+              }
+            },
+            {
+              "param": "when_rounds_run_out",
+              "value": {
+                "kind": "lit",
+                "value": "return_last"
+              }
+            },
+            {
+              "param": "use_tools",
+              "value": {
+                "kind": "lit",
+                "value": false
+              }
+            },
+            {
+              "param": "structured_output",
+              "value": {
+                "kind": "lit",
+                "value": false
+              }
+            }
+          ],
+          "results": [
+            {
+              "key": "summary",
+              "param": "answer"
+            }
+          ],
+          "max_depth": 0,
+          "recursive": false
+        },
+        {
+          "kind": "assign",
+          "id": "n_failed",
+          "name": "failed",
+          "title": "Failed",
+          "category": "python",
+          "guard": true,
+          "lines": [
+            {
+              "key": "summary",
+              "value": {
+                "kind": "lit",
+                "value": "failed"
+              },
+              "text": "summary = \"failed\""
+            }
+          ]
+        },
+        {
+          "kind": "flow_final",
+          "id": "n_end",
+          "name": "n_end",
+          "title": "End"
+        }
+      ],
+      "edges": [
+        {
+          "from": "n_agent",
+          "to": "n_end"
+        },
+        {
+          "from": "n_failed",
+          "to": "n_end"
+        }
+      ],
+      "regions": [],
+      "triggers": []
+    },
+    {
+      "id": "act_standard_agent",
+      "name": "StandardAgent",
+      "module": "standard_agent",
+      "description": "One agent turn as steps: the model call, the tool loop, the structuring call.",
+      "start": false,
+      "max_steps": 50,
+      "keys": [
+        {
+          "name": "instructions",
+          "default": "",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "values",
+          "default": {},
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "blocks",
+          "default": {},
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "persona",
+          "default": "",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "data",
+          "default": null,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "history",
+          "default": [],
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "model",
+          "default": "",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "max_rounds",
+          "default": 10,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "max_output_tokens",
+          "default": 16000,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "timeout_s",
+          "default": null,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "strict_schema",
+          "default": false,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "provider_options",
+          "default": null,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "when_rounds_run_out",
+          "default": "fail",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "use_tools",
+          "default": false,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "structured_output",
+          "default": false,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "messages",
+          "default": null,
+          "reducer": "append",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "initial": {
+            "kind": "calc",
+            "name": "compose_messages",
+            "inputs": {
+              "entries": [
+                {
+                  "kind": "text",
+                  "role": "system",
+                  "source": "persona",
+                  "text": {
+                    "kind": "key",
+                    "key": "persona"
+                  }
+                },
+                {
+                  "kind": "text",
+                  "role": "system",
+                  "source": "instructions",
+                  "text": {
+                    "kind": "calc",
+                    "name": "template",
+                    "inputs": {
+                      "text": {
+                        "kind": "key",
+                        "key": "instructions"
+                      },
+                      "values": {
+                        "kind": "key",
+                        "key": "values"
+                      },
+                      "blocks": {
+                        "kind": "key",
+                        "key": "blocks"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "data",
+                  "source": "Input data: topic, notes",
+                  "data": {
+                    "kind": "key",
+                    "key": "data"
+                  }
+                }
+              ],
+              "history": {
+                "kind": "key",
+                "key": "history"
+              }
+            }
+          }
+        },
+        {
+          "name": "tools",
+          "default": [],
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "calls",
+          "default": [],
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "call",
+          "default": null,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "round",
+          "default": 0,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "structured",
+          "default": null,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "answer",
+          "default": "",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        }
+      ],
+      "entries": [
+        "has_tools"
+      ],
+      "nodes": [
+        {
+          "kind": "router",
+          "id": "has_tools",
+          "name": "has_tools",
+          "title": "Has tools",
+          "category": "python",
+          "guard": true
+        },
+        {
+          "kind": "router",
+          "id": "no_tools_structured",
+          "name": "no_tools_structured",
+          "title": "Structured",
+          "category": "python",
+          "guard": true
+        },
+        {
+          "kind": "llm_call",
+          "id": "llm_text",
+          "name": "llm_text",
+          "title": "Model call",
+          "category": "llm",
+          "guard": true,
+          "messages": {
+            "kind": "key",
+            "key": "messages"
+          },
+          "model": {
+            "kind": "key",
+            "key": "model"
+          },
+          "max_tokens": {
+            "kind": "key",
+            "key": "max_output_tokens"
+          },
+          "timeout": {
+            "kind": "key",
+            "key": "timeout_s"
+          },
+          "provider_options": {
+            "kind": "key",
+            "key": "provider_options"
+          },
+          "results": [
+            {
+              "key": "answer",
+              "param": "text"
+            }
+          ]
+        },
+        {
+          "kind": "llm_call",
+          "id": "llm_schema",
+          "name": "llm_schema",
+          "title": "Structured model call",
+          "category": "llm",
+          "guard": true,
+          "messages": {
+            "kind": "key",
+            "key": "messages"
+          },
+          "model": {
+            "kind": "key",
+            "key": "model"
+          },
+          "max_tokens": {
+            "kind": "key",
+            "key": "max_output_tokens"
+          },
+          "timeout": {
+            "kind": "key",
+            "key": "timeout_s"
+          },
+          "provider_options": {
+            "kind": "key",
+            "key": "provider_options"
+          },
+          "strict": {
+            "kind": "key",
+            "key": "strict_schema"
+          },
+          "response_format": {
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "Writer",
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string"
+                },
+                "points": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "title",
+                "points"
+              ]
+            }
+          },
+          "results": [
+            {
+              "key": "structured",
+              "param": "structured"
+            },
+            {
+              "key": "answer",
+              "param": "structured",
+              "path": [
+                "title"
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "list_tools",
+          "id": "list_tools",
+          "name": "list_tools",
+          "title": "List tools",
+          "category": "tool",
+          "guard": true,
+          "tools": [
+            {
+              "kind": "capability",
+              "id": "cap_lookup"
+            }
+          ],
+          "mcp_servers": [],
+          "results": [
+            {
+              "key": "tools",
+              "param": "tools"
+            }
+          ]
+        },
+        {
+          "kind": "merge",
+          "id": "merge_loop",
+          "name": "merge_loop",
+          "title": "Tool loop head"
+        },
+        {
+          "kind": "llm_call",
+          "id": "llm_tools",
+          "name": "llm_tools",
+          "title": "Model call with tools",
+          "category": "llm",
+          "guard": true,
+          "messages": {
+            "kind": "key",
+            "key": "messages"
+          },
+          "tools": {
+            "kind": "key",
+            "key": "tools"
+          },
+          "model": {
+            "kind": "key",
+            "key": "model"
+          },
+          "max_tokens": {
+            "kind": "key",
+            "key": "max_output_tokens"
+          },
+          "timeout": {
+            "kind": "key",
+            "key": "timeout_s"
+          },
+          "provider_options": {
+            "kind": "key",
+            "key": "provider_options"
+          },
+          "results": [
+            {
+              "key": "messages",
+              "param": "reply"
+            },
+            {
+              "key": "calls",
+              "param": "tool_calls"
+            },
+            {
+              "key": "answer",
+              "param": "text"
+            }
+          ]
+        },
+        {
+          "kind": "router",
+          "id": "has_tool_calls",
+          "name": "has_tool_calls",
+          "title": "Has tool calls",
+          "category": "python",
+          "guard": true
+        },
+        {
+          "kind": "call_tool",
+          "id": "call_tool",
+          "name": "call_tool",
+          "title": "Call tool",
+          "category": "tool",
+          "guard": true,
+          "source": null,
+          "tool": "",
+          "arguments": [],
+          "key": null,
+          "call": {
+            "kind": "key",
+            "key": "call"
+          },
+          "tools": {
+            "kind": "key",
+            "key": "tools"
+          },
+          "results": [
+            {
+              "key": "messages",
+              "param": "message"
+            }
+          ]
+        },
+        {
+          "kind": "merge",
+          "id": "merge_loop_exit",
+          "name": "merge_loop_exit",
+          "title": "Tool loop exit"
+        },
+        {
+          "kind": "router",
+          "id": "tools_structured",
+          "name": "tools_structured",
+          "title": "Then structured",
+          "category": "python",
+          "guard": true
+        },
+        {
+          "kind": "llm_call",
+          "id": "llm_schema_draft",
+          "name": "llm_schema_draft",
+          "title": "Structure the draft",
+          "category": "llm",
+          "guard": true,
+          "messages": {
+            "kind": "calc",
+            "name": "compose_messages",
+            "inputs": {
+              "entries": [
+                {
+                  "kind": "text",
+                  "role": "system",
+                  "source": "persona",
+                  "text": {
+                    "kind": "key",
+                    "key": "persona"
+                  }
+                },
+                {
+                  "kind": "text",
+                  "role": "system",
+                  "source": "instructions",
+                  "text": {
+                    "kind": "calc",
+                    "name": "template",
+                    "inputs": {
+                      "text": {
+                        "kind": "key",
+                        "key": "instructions"
+                      },
+                      "values": {
+                        "kind": "key",
+                        "key": "values"
+                      },
+                      "blocks": {
+                        "kind": "key",
+                        "key": "blocks"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "data",
+                  "source": "Input data: topic, notes",
+                  "data": {
+                    "kind": "key",
+                    "key": "data"
+                  }
+                }
+              ],
+              "history": {
+                "kind": "key",
+                "key": "history"
+              },
+              "draft": {
+                "kind": "key",
+                "key": "answer"
+              }
+            }
+          },
+          "model": {
+            "kind": "key",
+            "key": "model"
+          },
+          "max_tokens": {
+            "kind": "key",
+            "key": "max_output_tokens"
+          },
+          "timeout": {
+            "kind": "key",
+            "key": "timeout_s"
+          },
+          "provider_options": {
+            "kind": "key",
+            "key": "provider_options"
+          },
+          "strict": {
+            "kind": "key",
+            "key": "strict_schema"
+          },
+          "response_format": {
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "Writer",
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string"
+                },
+                "points": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "title",
+                "points"
+              ]
+            }
+          },
+          "results": [
+            {
+              "key": "structured",
+              "param": "structured"
+            }
+          ]
+        },
+        {
+          "kind": "merge",
+          "id": "merge_end",
+          "name": "merge_end",
+          "title": "Answer"
+        },
+        {
+          "kind": "activity_final",
+          "id": "final",
+          "name": "final",
+          "title": "Final"
+        }
+      ],
+      "edges": [
+        {
+          "from": "has_tools",
+          "to": "list_tools",
+          "guard": {
+            "kind": "expr",
+            "id": "e_1",
+            "reads": [
+              "use_tools"
+            ],
+            "source": "use_tools"
+          }
+        },
+        {
+          "from": "has_tools",
+          "to": "no_tools_structured"
+        },
+        {
+          "from": "no_tools_structured",
+          "to": "llm_schema",
+          "guard": {
+            "kind": "expr",
+            "id": "e_2",
+            "reads": [
+              "structured_output"
+            ],
+            "source": "structured_output"
+          }
+        },
+        {
+          "from": "no_tools_structured",
+          "to": "llm_text"
+        },
+        {
+          "from": "llm_text",
+          "to": "merge_end"
+        },
+        {
+          "from": "llm_schema",
+          "to": "merge_end"
+        },
+        {
+          "from": "list_tools",
+          "to": "merge_loop"
+        },
+        {
+          "from": "merge_loop",
+          "to": "llm_tools"
+        },
+        {
+          "from": "llm_tools",
+          "to": "has_tool_calls"
+        },
+        {
+          "from": "has_tool_calls",
+          "to": "merge_loop_exit",
+          "guard": {
+            "kind": "expr",
+            "id": "e_3",
+            "reads": [
+              "calls"
+            ],
+            "source": "not calls"
+          }
+        },
+        {
+          "from": "has_tool_calls",
+          "to": "call_tool",
+          "guard": {
+            "kind": "expr",
+            "id": "e_4",
+            "reads": [
+              "calls",
+              "round",
+              "max_rounds"
+            ],
+            "source": "calls and round < max_rounds"
+          }
+        },
+        {
+          "from": "has_tool_calls",
+          "to": "merge_loop",
+          "guard": {
+            "kind": "expr",
+            "id": "e_5",
+            "reads": [
+              "calls",
+              "round",
+              "max_rounds"
+            ],
+            "source": "calls and round >= max_rounds"
+          }
+        },
+        {
+          "from": "call_tool",
+          "to": "merge_loop"
+        },
+        {
+          "from": "merge_loop_exit",
+          "to": "tools_structured"
+        },
+        {
+          "from": "tools_structured",
+          "to": "llm_schema_draft",
+          "guard": {
+            "kind": "expr",
+            "id": "e_2",
+            "reads": [
+              "structured_output"
+            ],
+            "source": "structured_output"
+          }
+        },
+        {
+          "from": "tools_structured",
+          "to": "merge_end"
+        },
+        {
+          "from": "llm_schema_draft",
+          "to": "merge_end"
+        },
+        {
+          "from": "merge_end",
+          "to": "final"
+        }
+      ],
+      "regions": [
+        {
+          "id": "r_loop",
+          "name": "loop",
+          "title": "Tool loop",
+          "nodes": [
+            "merge_loop",
+            "llm_tools",
+            "has_tool_calls",
+            "call_tool"
+          ],
+          "loop": {
+            "head": "merge_loop",
+            "max_rounds": {
+              "kind": "key",
+              "key": "max_rounds"
+            },
+            "when_rounds_run_out": {
+              "kind": "key",
+              "key": "when_rounds_run_out"
+            },
+            "round_key": "round"
+          }
+        },
+        {
+          "id": "r_tool_calls",
+          "name": "tool_calls",
+          "title": "Tool calls",
+          "nodes": [
+            "call_tool"
+          ],
+          "for_each": {
+            "items": {
+              "kind": "key",
+              "key": "calls"
+            },
+            "parallel": false,
+            "item_key": "call"
+          }
+        }
+      ],
+      "triggers": [],
+      "acts_as_one_step": true,
+      "answer": "answer"
+    }
+  ]
+}

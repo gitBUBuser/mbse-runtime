@@ -162,8 +162,8 @@ the output above stays true.
 
 | Setting | Effect |
 |---|---|
-| `MBSE_LLM` | Unset: the offline echo client. `fake`: scripted replies from the JSON file in `MBSE_FAKE_LLM`. `live`: real calls through LiteLLM. |
-| `MBSE_MCP=live` | MCP steps reach the real servers. Otherwise they get offline stubs. |
+| `MBSE_LLM` | Unset: the offline client (a step with replies in `offline.json` takes them, any other echoes its prompt). `fake`: scripted replies from the JSON file in `MBSE_FAKE_LLM`. `live`: real model calls through LiteLLM (models only: MCP tools are decided by `MBSE_MCP`). |
+| `MBSE_MCP=live` | All MCP I/O reaches the real servers: Read Resource, Call Tool, Get Prompt and the tools a model is offered. Otherwise they get offline stubs (a live model then logs one warning that its MCP tools are stubs). |
 | `MBSE_CODE=scripted` (or `--code scripted`) | User code is never imported. Code steps answer from the package's `offline.json`. This is the dry run. |
 | `MBSE_TIME_SCALE`, `MBSE_MAX_RUNS` | Timer speed (1 is real time, 0 is no waiting), and the number of runs per activity before it is done. |
 | `--model PROVIDER/MODEL`, `--max-llm-calls N` | The default model, and a cap on model calls for the whole process (exit 3 when reached). |

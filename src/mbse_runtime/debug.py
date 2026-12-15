@@ -14,10 +14,13 @@ A held step waits until a command releases it:
 - `step_into` releases it too, but the runs it starts are stepped: their first step is held.
 - `step` or `step_into` with nothing held keeps stepping: the next step to reach a gate is held.
 
+A step inside a loop or for_each region is held at its place: `paused` and each entry of `held` add its `path`
+("Main#1/loop#2/tool_calls[0]"), and the runs it starts begin at that place.
+
 `paused {node, reason, held}` announces a held step, once nothing that was released is still running (a released
 step that waits for a person or a signal does not count, nor a stepped-into one whose run is held inside). So a
 `step` is answered by the next `paused` (or a `waiting`, or the end of the program), never while it still runs.
-`held` lists every held step, of every run: the IDE's run switcher.
+`held` lists every held step, of every run (use `focus` to switch stepping focus among held runs).
 
 Stepping follows one run, the focus: the run of the step released last,
 or the one the IDE picked (`focus {run_path}`). The step announced is the focus's own held step, else one of a run it
@@ -28,12 +31,17 @@ counts as running until each signal it sent has started its run or was dropped. 
 
 Holding a step, at a breakpoint or while stepping, never resets its run's step count.
 
+An activity that acts as one step (a frame, `context.ActingFrame`) is one step to the debugger: its inner steps have no
+gate, so a breakpoint on one is ignored, Step over it runs the whole frame (and the runs its steps start), Step into it
+does not enter the body, `held` never lists an inner step, and `pace` waits once, at the acting step. A Pause takes
+effect at the next outer step after a running frame. Stop ends a frame as it ends any run (the task is cancelled).
+
 `pace` (`resume {pace}`, `load {pace}`): real seconds every step waits at its gate before it starts while the program
-plays, so the IDE's Play can be followed (the dry run's play speed). Model time does not pass meanwhile.
+runs in paced playback. Model time does not pass meanwhile.
 
 On the virtual clock (the dry run) a `step`, `step_into` or `resume` - and a program loaded stepping - is answered by a
-stop the IDE can wait for: `paused`, a `waiting`, the end of a run or of the program, or else `idle` once the program is
-quiet with nothing held, nothing running and no wait due (it waits for an event: ⚡ Fire, an answer, a webhook).
+stop a client can wait for: `paused`, a `waiting`, the end of a run or of the program, or else `idle` once the program is
+quiet with nothing held, nothing running and no wait due (it waits for an event: a `fire` command, an answer, a webhook).
 """
 
 from __future__ import annotations
@@ -65,6 +73,7 @@ class Held:
     name: str  # the step's name in the code (nested run paths use it)
     reason: str  # "breakpoint" or "step"
     released: asyncio.Future[Flight | None] = field(repr=False)
+    path: str = ""  # its place inside loop and for_each regions ("Main#1/loop#2"); "" outside them
 
 
 @dataclass(eq=False)
@@ -79,11 +88,13 @@ class Flight:
     deliveries: list[Any] = field(default_factory=list)  # stepped into: the signals it sent (`runner.Delivery`) still on the way
     ended: bool = False  # the step ended; a stepped-into one waits for its deliveries
     followed: bool = False  # stepped into a Send Signal: the focus went to the first listener run
+    path: str = ""  # its place inside loop and for_each regions; "" outside them
 
     def holds(self, run_path: str) -> bool:
-        """Whether a run with this path was started by this step (a call, a team worker's run)."""
-        prefix = f"{self.run_path}/{self.name}"
-        return run_path == prefix or run_path.startswith(prefix + "/") or run_path.startswith(prefix + "[")
+        """Whether a run with this path was started by this step (a call, a team worker's run), from its place."""
+        prefix = f"{self.path or self.run_path}/{self.name}"
+        # "/" a call, "[" a team's map item, "#" a frame the step opened (the runs its steps start are below it)
+        return run_path == prefix or run_path.startswith((prefix + "/", prefix + "[", prefix + "#"))
 
 
 class DebugController:
@@ -134,7 +145,7 @@ class DebugController:
                     self.running -= 1
             return None
         loop = asyncio.get_running_loop()
-        held = Held(run_path, activity, node, name, reason, loop.create_future())
+        held = Held(run_path, activity, node, name, reason, loop.create_future(), context.placed().get("path", ""))
         self.held.append(held)
         if delivery is not None:
             self.settle(delivery)  # announces
@@ -216,8 +227,7 @@ class DebugController:
         """Around a wait for a person or a signal inside a step: while it waits, a step it was released by does not
         keep the next held step from being announced."""
         flight = self._flight_here()
-        run = context.current_run()
-        path = run.path if run is not None else ""
+        path = context.run_path()  # inside a frame: the acting step's run
         self.waits += 1
         self._blocked[path] = self._blocked.get(path, 0) + 1
         if flight is not None:
@@ -235,11 +245,11 @@ class DebugController:
                 flight.waits -= 1
 
     def _flight_here(self) -> Flight | None:
-        run = context.current_run()
-        node = context.current_node()
-        if run is None or node is None:
+        acting = context.acting()  # inside a frame: the step the frame acts as, the one that was released
+        if acting is None or not acting.run_path:
             return None
-        return next((f for f in self.flights if f.run_path == run.path and f.node == node.id), None)
+        path = acting.placed().get("path", "")
+        return next((f for f in self.flights if f.run_path == acting.run_path and f.node == acting.node.id and f.path == path), None)
 
     def _running(self, flight: Flight) -> bool:
         if flight.deliveries:
@@ -285,7 +295,8 @@ class DebugController:
             activity=head.activity,
             node=head.node,
             reason=head.reason,
-            held=[{"run_path": h.run_path, "activity": h.activity, "node": h.node} for h in self.held],
+            held=[{"run_path": h.run_path, "activity": h.activity, "node": h.node, **_placed(h)} for h in self.held],
+            **_placed(head),
         )
 
     # --- idle -------------------------------------------------------------------------------------------------------
@@ -349,14 +360,14 @@ class DebugController:
         self.held.remove(head)
         self._announced = None
         self.focus = head.run_path
-        flight = Flight(head.run_path, head.node, head.name, into=into)
+        flight = Flight(head.run_path, head.node, head.name, into=into, path=head.path)
         self.flights.append(flight)  # at once: nothing is announced while it has not run yet
         if not head.released.done():
             head.released.set_result(flight)
         return head.node
 
     def focus_on(self, run_path: str) -> str:
-        """The IDE picked a held run (its run switcher): stepping follows it, and its held step is announced. Returns the
+        """Switches stepping focus to a held run and announces its held step. Returns the
         node; raises LookupError when nothing of that run is held."""
         if not any(h.run_path == run_path or h.run_path.startswith(run_path + "/") for h in self.held):
             raise LookupError(f"nothing of {run_path} is held")
@@ -383,6 +394,10 @@ class DebugController:
         if watch is not None:
             with contextlib.suppress(asyncio.CancelledError):
                 await watch
+
+
+def _placed(held: Held) -> dict[str, str]:
+    return {"path": held.path} if held.path else {}
 
 
 __all__ = ["DebugController", "Flight", "Held"]

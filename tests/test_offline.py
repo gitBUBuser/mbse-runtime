@@ -163,6 +163,101 @@ def test_an_agent_with_tools_and_pins_structures_its_turns_own_answer(rt):
     assert rt.offline.uses == {"id_Main": 2}
 
 
+# --- replies per model call (`llm_calls`) ---------------------------------------------------------------------------
+
+
+def _scripts(rt: Runtime, data: dict[str, Any]) -> None:
+    rt.offline.configure(OfflineData.of(data))
+    rt.llm.configure(default_model="m")
+
+
+def _search(seen: list[str]) -> Any:
+    @tool
+    def search(q: str) -> str:
+        """Searches."""
+        seen.append(q)
+        return "3 hits"
+
+    return search
+
+
+def test_a_line_compiles_to_the_replies_of_its_turn():
+    assert offline.compile_line("plain ") == (offline.Entry(text="plain "),)
+    assert offline.compile_line("!error: tool: x") == (offline.Entry(error="!error: tool: x"),)
+    assert offline.compile_line('!calls [{"name": "s", "args": {"q": 1}}] => done') == (
+        offline.Entry(calls=(("s", {"q": 1}),)),
+        offline.Entry(text="done"),
+    )
+    assert offline.compile_line("!calls [] => just") == (offline.Entry(text="just"),)
+    assert offline.compile_line("!calls nope") == (offline.Entry(text="!calls nope"),)
+    turns = offline.compile_entries(["a", {"tool_calls": [{"name": "s"}]}, {"text": "b"}, {"error": {"kind": "tool", "message": "m"}}])
+    assert [len(t) for t in turns] == [1, 2, 1]
+    assert turns[2][0].failure() is not None
+
+
+def test_llm_calls_and_the_equal_lines_script_the_same_events_and_state(rt: Runtime) -> None:
+    """A step with replies and no `agents` entry takes them; entries and the `!calls` line give the same turns."""
+    line = '!calls [{"name": "search", "args": {"q": "bees"}}] => bees found'
+    entries = [{"tool_calls": [{"name": "search", "args": {"q": "bees"}}]}, "bees found"]
+    runs = []
+    for data in ({"answers": {"n_ask": [line, "done"]}}, {"llm_calls": {"n_ask": [*entries, "done"]}}):
+        seen: list[str] = []
+        events: list[dict[str, Any]] = []
+        rt.events.add_sink(events.append)
+        _scripts(rt, data)
+        assert isinstance(rt.llm.client(), ScriptedClient)
+
+        async def go(seen: list[str] = seen) -> list[str]:
+            return [await call_llm_with_tools("Ask", "Find.", None, [_search(seen)], node_id="n_ask") for _ in range(3)]
+
+        got = asyncio.run(go())
+        runs.append((got, seen, [(e["type"], e.get("node"), e.get("line"), e.get("uses")) for e in events if e["type"] == "answered"]))
+    assert runs[0] == runs[1]
+    assert runs[0][0] == ["bees found", "done", "done"] and runs[0][1] == ["bees"]
+
+
+def test_replies_run_tool_rounds_fail_and_the_last_turn_repeats(rt: Runtime) -> None:
+    seen: list[str] = []
+    _scripts(
+        rt,
+        {
+            "llm_calls": {
+                "n_ask": [
+                    {"tool_calls": [{"name": "search", "args": {"q": "a"}}]},
+                    {"text": "thinking", "tool_calls": [{"name": "search", "args": {"q": "b"}}]},
+                    "two rounds",
+                    {"error": {"kind": "RateLimitError", "message": "busy"}},
+                    "last",
+                ]
+            }
+        },
+    )
+
+    async def go() -> list[Any]:
+        out: list[Any] = [await call_llm_with_tools("Ask", "Find.", None, [_search(seen)], node_id="n_ask")]
+        with pytest.raises(Exception) as failed:
+            await call_llm_with_tools("Ask", "Find.", None, [_search(seen)], node_id="n_ask")
+        out.append(type(failed.value).__name__)
+        out += [await call_llm("Ask", "Find.", None, node_id="n_ask") for _ in range(2)]
+        return out
+
+    assert asyncio.run(go()) == ["two rounds", "RateLimitError", "last", "last"]
+    assert seen == ["a", "b"]
+    assert rt.offline.uses == {"n_ask": 4}
+
+
+def test_a_step_without_replies_echoes_as_before_and_other_answers_change_nothing(rt: Runtime) -> None:
+    """A model with code-step or tool answers but none for a model call: the same echo, and the client still works."""
+    _scripts(rt, {"answers": {"code_1": ["x"], "t1": ["y"]}, "steps": {"code_1": None}})
+    assert isinstance(rt.llm.client(), ScriptedClient)
+
+    async def go() -> list[str]:
+        return [await call_llm("Writer", "Write.", None, node_id="n_w"), await call_llm("Writer", "Write.", None)]
+
+    assert asyncio.run(go()) == ["[Writer] Write.", "[Writer] Write."]
+    assert rt.offline.uses == {}
+
+
 # --- MCP offline --------------------------------------------------------------------------------------------------
 
 

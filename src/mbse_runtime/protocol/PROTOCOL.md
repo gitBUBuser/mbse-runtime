@@ -48,7 +48,7 @@ Requests (`->>`) get a result (`-->>`); events (`-)`) are notifications and get 
 - **Size.** One message is at most 16 MiB (`ide.MAX_MESSAGE`), both ways. The IDE skips a longer line and reports it.
   The runtime never sends one (see 3.3).
 - **One runtime per channel.** The IDE accepts one connection and stops listening.
-- stdout and stderr are plain text for the Run Log. Nothing on them is protocol, and stdin is not read.
+- stdout and stderr are plain human-readable log text. Nothing on them is protocol, and stdin is not read.
 
 ## 2. Hello
 
@@ -98,9 +98,41 @@ Every event has these three fields; the rest depends on `type` (3.4):
 - A call step's run adds the step's name: `Gateway#7/agent_loop`. Calls nest: `Gateway#7/agent_loop/plan`.
 - A team worker's turn for map item *i* adds `<team step>[<i>]/<worker step>`: `Main#1/lead[0]/worker`. The worker's
   own `node_started` / `node_finished` and the run it calls (if it is a call) share that path.
-- The first segment is the top-level run. A path with a `/` is nested.
+- An agent's turn is a frame (3.5): its inner steps are reported under `<the acting step's run path>/<its name>#<n>`,
+  n counting that step's turns at that run path from 1 (a retry or another pass is a new turn): `Main#1/main_agent#1`.
+  A round of its tool loop adds `loop#<k>` (from 1), a tool call of that round `tool_calls[<i>]` (from 0, in the
+  reply's order): `Main#1/main_agent#1/loop#2/tool_calls[0]`.
+- A step inside a loop or for_each region of its activity runs at a place: the run path plus one segment per pass it
+  is in, outermost first. Round *k* of the loop `loop` adds `loop#<k>` (from 1), item *i* of the for_each `tool_calls`
+  adds `tool_calls[<i>]` (from 0): `Main#1/loop#2/tool_calls[0]`. A call, an agent turn or a team step started there
+  begins at that place: `Main#1/loop#2/check` (a call), `Main#1/loop#2/main_agent#1` (a turn; turns are counted per
+  place).
+- The first segment is the top-level run. A path with a `/` is nested. `#<n>` counts runs, turns or rounds from 1;
+  `[<i>]` numbers items from 0.
 
-Path segments are the steps' names in the exported code (Python identifiers). The `node` fields are the model's node ids.
+Path segments are the steps' names in the exported code (Python identifiers). The `node` fields are the model's node ids,
+but an inner step's (3.5).
+
+A call to an activity that "acts as one step" (`acts_as_one_step` in the IR) opens a frame too, with the same path
+shape: `<place>/<calling step's name>#<n>`, n counting that step's turns at that place from 1 (a retry is a new turn).
+The callee's steps are reported as inner steps (3.5), not as a nested run. A run may still begin below a frame's place
+(an activity a step in the frame calls as a tool or an ordinary call): it is an ordinary run with `run_started` and
+`run_finished`, and an activity a legacy agent turn calls as a tool runs below that turn's inner `call_tool` step
+(`Main#1/assistant#1/loop#1/tool_calls[0]/call_tool`). The step limit of a frame is the frame's own activity's
+(`max_steps`), counted over its inner steps; the calling step counts 1 for its caller.
+
+A frame's path and the paths below it name places inside a step, not runs: no `run_started` or `run_finished` opens or
+closes them, and only events with `frame` carry them. A reader that keeps runs by path must not open one for them;
+clients group inner steps by their `frame` object rather than parsing path strings.
+
+Rounds and items of a region are places too, not runs. The events of a step at such a place keep the run's own
+`run_path` and add `path` (the place), `round` and `rounds` (the innermost loop's round and most rounds) and `item` (the
+innermost for_each's item), as they apply: `node_started`, `node_finished`, `state`, `flow`, `step_retrying`,
+`error_caught` and `region_cancelled` carry all four, `waiting`, `llm_usage` (without `frame`) and `paused` (and its
+`held` entries) carry `path`. A reader that ignores them sees the steps of every round and item as steps of the run. A
+region itself is not a step: it reports only its writes (`state`), its head's `flow`, its rounds' warning (`log`) and
+its own failures (`error_caught`, `region_cancelled`). Every step that starts in a round or an item counts against the
+run's step limit (`max_steps`), in every round and every item; the region, its rounds and its head never count.
 
 Nested events are reported, not followed: the IDE keeps state and running steps per run path. It does not switch
 diagrams on its own (following a call is what Step into does).
@@ -111,6 +143,9 @@ diagrams on its own (following a call is what Step into does).
 - **Back-pressure.** The channel's queue holds at most 10,000 lines or 64 MiB. When it is full, events that are not
   essential are dropped and counted, and a `log` warning says how many. The essential ones are never dropped:
   `run_started`, `run_finished`, `waiting`, `approval_settled`, `paused`, `overrides`, `error`, `stopped` and `finished`.
+- **Inner steps.** The events of an agent turn's inner steps (3.5) are not essential: under back-pressure they may be
+  dropped like any other, so a reader takes a `node_finished` whose `node_started` it never saw. The events file never
+  drops them.
 - **Large values.** An event that would be over the limit goes out with its largest values replaced by
   `{"$truncated": <length of the value's JSON>, "preview": "<its first 200 characters>"}`. A `log` warning names the
   event. `type`, `seq` and `run_path` are never cut. The schema describes events that were not cut.
@@ -126,28 +161,28 @@ step's activity, not the activity the worker calls.
 
 | Type | Fields | When |
 | --- | --- | --- |
-| `run_started` | `activity`, `calls` (the call steps on the way, outermost first; `[]` for a top-level run), `state` (the input). Top-level only: `run` (its number), `trigger` (the trigger's node id, or `""`); a run a signal started also `signal` (its name) and `sent_by`: the Send Signal step that sent it, `{run_path, node}`, or `null` (⚡ Fire, code outside a step). | A run starts. |
+| `run_started` | `activity`, `calls` (the call steps on the way, outermost first; `[]` for a top-level run), `state` (the input). Top-level only: `run` (its number), `trigger` (the trigger's node id, or `""`); a run a signal started also `signal` (its name) and `sent_by`: the Send Signal step that sent it, `{run_path, node}`, or `null` (a `fire` command or code outside a step). | A run starts. |
 | `run_finished` | `activity`, `state` (the end state), `error`: `null`, `"stopped"` (the program was stopped), `"cancelled"` (a nested run cut short by its caller) or the failure's message. After an activity final, `cancelled`: the ids of the nodes whose flows it dropped or whose running steps it cancelled, sorted. Top-level only: `run`. | A run ends, also when it failed or was stopped. A failed top-level run keeps its state from before the run. |
-| `state` | `activity`, `values`: the keys written, with their new values. | After a top-level run's input, after each step that wrote something and after a join. Rebuild a run's state from its `run_started` and the `state` events after it. |
+| `state` | `activity`, `values`: the keys written, with their new values; at a place (3.2) also `path`, `round`, `rounds`, `item` as they apply. | After a top-level run's input, after each step that wrote something and after a join; in a loop or for_each region also when a round starts (its `round_key`), an item starts (its own keys) and the region ends (its results, its own keys as before). Rebuild a run's state from its `run_started` and the `state` events after it. |
 
 **Steps**
 
 | Type | Fields | When |
 | --- | --- | --- |
-| `node_started` | `activity`, `node`; a team worker's turn also `team` (the team step's name). | A step starts (while a step may be held, once it passed its gate). |
-| `node_finished` | `activity`, `node`, `keys` (written), `error` (`null` or the message), `duration` (seconds); `team` as above; `next` (not on a team worker's turn): the steps the flow goes on to, by node id, `__end__` for the end of the flow (a failure that no clause catches: none); a caught failure's are its handler's. | A step ends. |
-| `step_retrying` | `activity`, `node`, `attempt` (the one that failed), `attempts` (allowed), `error_type` (the class name only: a message may quote a secret). | A retry is about to wait and run the step again. |
-| `error_caught` | `activity`, `node`, `error`, `error_type`, `attempts`, `goto` (the steps the handler goes to), `key` (where the error dict is written, or `null`), `region` (the try region it cancels, or `null`). | A step's exception flow caught its failure. |
-| `region_cancelled` | `activity`, `node`, `region`, `cancelled`: the ids of the nodes whose flows it dropped or whose running steps it cancelled, sorted. | A caught failure cancelled a try region: every other flow in it stopped. |
-| `flow` | `activity`, `node` (the control node's id), `kind` (`fork`, `join`, `merge`, `flow_final` or `activity_final`), `next` (the nodes the flows go on to, by node id; `[]` for a final). | A token passes a control node. A join sends it when it fires. |
-| `paused` | `activity`, `node` (the step held), `reason`: `breakpoint` or `step` (the program is stepping), `held`: every step held now, `[{run_path, activity, node}]`, of every run. | A step is held before it starts, and nothing released is still running (section 4.1); again after `focus`. |
+| `node_started` | `activity`, `node`; a team worker's turn also `team` (the team step's name). A `call_tool` step with a tool handle (`call`): `tool`, `args`, `server`, `tool_id` (as an inner step's, 3.5; those that are set). An agent turn's inner step (3.5): `frame`, and as they apply `round`, `rounds`, `item`, `tool`, `args`, `server`, `tool_id`. A step inside a loop or for_each region (3.2): `path`, and as they apply `round`, `rounds`, `item`. | A step starts (while a step may be held, once it passed its gate). An inner step: when it starts; no gate holds it. |
+| `node_finished` | `activity`, `node`, `keys` (written), `error` (`null` or the message), `duration` (seconds); `team` as above; `next` (not on a team worker's turn): the steps the flow goes on to, by node id, `__end__` for the end of the flow (a failure that no clause catches: none); a caught failure's are its handler's. A step that reports what it did adds it when it succeeds (fields that are not set are left out): a `list_tools` step `tools` (the names of the tools it listed); an `llm_call` step `text` and `tool_calls` (a plain call) or `fields` (a call with a `response_format`), and `stop_reason` (`end`, `tool_calls` or `max_tokens`); a `call_tool` step with a tool handle `tool`, `result` (what the model is told) and `approval` (as an inner step's, 3.5); inside a frame (3.5) its `error` is also set when the model is told of a failure and the step goes on. An inner step (3.5): `frame`, `keys` is `[]`, no `next`, and as they apply `round`, `rounds`, `item`, `tool`, `tools`, `text`, `tool_calls`, `fields`, `stop_reason`, `result`, `approval`. A step inside a loop or for_each region: `path`, `round`, `rounds`, `item` as for `node_started`. | A step ends. |
+| `step_retrying` | `activity`, `node`, `attempt` (the one that failed), `attempts` (allowed), `error_type` (the class name only: a message may quote a secret); at a place, `path`, `round`, `rounds`, `item` as they apply. | A retry is about to wait and run the step again. |
+| `error_caught` | `activity`, `node`, `error`, `error_type`, `attempts`, `goto` (the steps the handler goes to), `key` (where the error dict is written, or `null`), `region` (the try region it cancels, or `null`); at a place, `path`, `round`, `rounds`, `item` as they apply. A loop's or for_each's own failure: `node` is the region's id, `attempts` 1. | A step's exception flow caught its failure, or a loop's or for_each's own clause caught the region's (its rounds ran out with `fail`: `RoundsExhausted`, category `rounds-exhausted`; or an input it cannot use, category `python`). |
+| `region_cancelled` | `activity`, `node`, `region`, `cancelled`: the ids of the nodes whose flows it dropped or whose running steps it cancelled, sorted; at a place, `path`, `round`, `rounds`, `item` as they apply. | A caught failure cancelled a try region: every other flow in it stopped (in the catching flow's round or item, when the try region lies inside a loop or for_each). Also: a caught failure whose handler lies outside a loop or for_each stopped that pass (`region` is the loop or for_each, `path` the round or item it was caught in): its other flows stopped, items not yet started never start, a for_each writes no results, and the item's own keys hold what they held before it. |
+| `flow` | `activity`, `node` (the control node's id), `kind` (`fork`, `join`, `merge`, `flow_final` or `activity_final`), `next` (the nodes the flows go on to, by node id; `[]` for a final); at a place, `path`, `round`, `rounds`, `item` as they apply (a loop's head sends one each round). | A token passes a control node. A join sends it when it fires. |
+| `paused` | `activity`, `node` (the step held), `reason`: `breakpoint` or `step` (the program is stepping), `held`: every step held now, `[{run_path, activity, node}]`, of every run; a step held at a place (3.2) adds `path`, to the event and to its `held` entry. | A step is held before it starts, and nothing released is still running (section 4.1); again after `focus`. |
 | `idle` | none. | The dry run (virtual clock): after `step`, `step_into`, `resume` or a `load`, the program is quiet with nothing held, nothing running and no wait due. It waits for an event: a `fire`, an `answer`, a webhook. |
 
 **Waits and approvals**
 
 | Type | Fields | When |
 | --- | --- | --- |
-| `waiting` | `node`, and either `signal` (a wait for a signal) or the question: `question`, `request` (its id), `options`, `expires` (epoch seconds, or `null`: waits until answered), `calls` (the call steps on the way). | A step waits. A question is sent only while the IDE is attached. |
+| `waiting` | `node`, and either `signal` (a wait for a signal) or the question: `question`, `request` (its id), `options`, `expires` (epoch seconds, or `null`: waits until answered), `calls` (the call steps on the way); at a place (3.2) also `path`. | A step waits. A question is sent only while the IDE is attached. |
 | `approval_requested` | `request`, `key` (`[run_path, node, n]`), `node`, `name` (the step's name in the model), `question`, `options`, `channels`, `expires` (ISO 8601 UTC, or `null`), `default`. | A question was asked (audit). |
 | `approval_answered` | `request`, `key`, `node`, `name`, `answer`, `by`, `channel`, `waited` (seconds). | It was answered (audit). |
 | `approval_expired` | `request`, `key`, `node`, `name`, `waited`, `default` (the answer it got), `fail` (whether expiry fails the step). | No answer in time (audit). |
@@ -159,18 +194,119 @@ step's activity, not the activity the worker calls.
 
 | Type | Fields | When |
 | --- | --- | --- |
-| `llm_usage` | `node` (the running step's id), `step` (the agent's name); the program's totals so far: `calls`, `input_tokens`, `output_tokens`, `cached_tokens`, `cost`; `call` (this call's `input_tokens`, `output_tokens`, `cached_tokens`, `cost`); `model`; `context` (what the model was given: `[{"role", "text"}]` message by message; for an agent of `model.json` its system message and first user message are listed part by part instead, each with `source`: `persona`, `instructions`, `«prompt» name(arg = expr)`, `«resource» uri`, `Input data: <keys>` / `Input data: all data`, `draft`, a `(user)` suffix for a part with the user role, ` via <server>` for an MCP fetch). | A model call finished. |
+| `llm_usage` | `node` (the running step's id), `step` (the agent's name, or an `llm_call` step's title); the program's totals so far: `calls`, `input_tokens`, `output_tokens`, `cached_tokens`, `cost`; `call` (this call's `input_tokens`, `output_tokens`, `cached_tokens`, `cost`); `model`; `context` (what the model was given: `[{"role", "text"}]` message by message; for an agent of `model.json` its system message and first user message are listed part by part instead, each with `source`: `persona`, `instructions`, `«prompt» name(arg = expr)`, `«resource» uri`, `Input data: <keys>` / `Input data: all data`, `draft`, a `(user)` suffix for a part with the user role, ` via <server>` for an MCP fetch; for an `llm_call` step one entry per message part that has text, `{"role", "source", "text"}`, or `{"role", "text"}` for a part without a source). A call made inside an inner step (3.5) also has `frame` (the inner step's) and `path` (the inner step's run path); `node`, `step` and the run path still name the acting step, which the usage is charged to. A call of a step inside a loop or for_each region (no `frame`) has `path`: the step's place. | A model call finished. |
 | `requirement_checked` | `requirement` (its id), `satisfied`, `node` (the step whose output it checked; absent outside a step). | A requirement check ran. |
 | `answered` | `node` (whose dry-run answers), `line` (which one it gave, from 1; the last repeats), `lines`, `uses` (how often it has answered in this program). | An offline run took one of the model's dry-run answers (`offline.json`). |
 | `overrides` | `lines`: one per setting that differs from the model, with where it came from. | An activity's first run starts and settings differ. |
 | `webhook_listening` | `host`, `port`, `paths`. | The webhook server is up. |
-| `log` | `level`, `message`. | Something for the Run Log (dropped or cut events, …). |
+| `log` | `level`, `message`; an inner step's warning (3.5) also `frame`, `node`, `round`, `rounds`. A loop region whose rounds ran out with `when_rounds_run_out` `return_last`: `node` `warn_rounds`, `region` (the loop's name), `round` = `rounds` (its most rounds), and `path` when the loop lies inside another loop or for_each: `Tool loop used all 10 rounds: round 11 was not started. The flow goes on with the keys as round 10 left them.` (`used its only round` with one; in a frame the calling step's title instead of the loop's, and `frame`). | Diagnostic or warning log entry (dropped or cut events, a tool loop or a loop region that ran out of rounds, …). |
 | `error` | `message`. | A budget stopped a run or the program. |
 | `stopped` | `reason`: `stop` (the IDE's command), `signal` (Ctrl+C, SIGTERM, Ctrl+Break) or `disconnected` (the IDE went away). | The program was stopped. It is the last event, but for the warm process's `finished`. |
 | `finished` | `code` (the exit code `python -m <package>` would have: 0, 1 or 3), `states` (each activity's end state, or `null` when the program did not end normally), `message` (`""`, `Stopped.`, `Stopped: <budget>` or the failure). | The warm process (section 7): the loaded program ended. It is the last event of the program. |
 
-Events carry the run's data as it is. The IDE hides the provider keys typed into it in everything it shows, a
-model's `context` included.
+Events carry the run's data as it is. Host clients should redact user-supplied secrets (such as provider API keys) before
+displaying event payloads, model `context` included.
+
+### 3.5 Inner steps: what an agent's turn does
+
+An agent's turn (an «agent» step, or a team's agent worker) is one step of its activity, but inside it runs a body of
+steps of its own: the standard agent's. The steps of that body that do work are reported as `node_started` /
+`node_finished` pairs, its inner steps:
+
+- `frame`: `{"run_path", "node", "path"}`, the same on every inner event of one turn. `run_path` and `node` name the
+  acting step, the step the turn is (its run path and node id, as its own events name them); `path` is the frame's own
+  path (3.2). A reader groups inner steps by `frame` (one group per `path`) and shows them with the acting step.
+- `activity` is `StandardAgent`, the body whose steps they are; `node` is one of the ids below, not a node of the model.
+- In the tool loop, `round` (from 1) and `rounds` (the model calls the loop may make at most); on a tool call, `item`
+  (its place in the reply's calls, from 0).
+- `keys` is `[]`: an inner step writes no key. There is no `next`.
+A frame opened by a call to an activity that acts as one step differs in these points: it sends no `run_started`,
+`run_finished`, `state` or `flow`; its inner steps are the callee's own steps (`node` is their node id, `activity` the
+callee's name); a router reports nothing; `node_finished` lists the keys the step wrote in `keys` and has no `next`.
+`step_retrying`, `error_caught` and `region_cancelled` of an inner step carry `frame` too, and an `error` of an inner
+step names the calling step and the inner `path`. The caller's own `node_started` / `node_finished` bracket the frame and
+carry the answer (the callee's `answer` key, if set) and the usage of every model call inside it. Its steps report what
+the table below lists for the same kind of step: a `call_tool` given a tool call (`call`) adds `tool`, `args`, `server`
+and `tool_id` on `node_started` and sets `error` when the model is told of a failure; an `llm_call` adds `stop_reason`;
+a loop region whose rounds run out names the calling step (`Writer used all 2 rounds: ...`, the warning and the
+`RoundsExhausted` failure alike). A callee written as the standard agent's body - these ids, its tool loop a loop region
+`loop` around a for_each region `tool_calls` - reports the same inner steps, in the same order, with the same fields
+as an agent's turn; only `keys` differs (the keys its steps wrote) and the warning's wording, which is the loop
+region's.
+
+Debugging a frame: inner steps have no gate, so a breakpoint on an inner node id is ignored, Step over (and Step into)
+does not enter the frame and stops at the next outer step, `held` never lists an inner step, Pause takes effect at the
+next outer step, and Stop ends the frame with its run.
+
+| The body's step | `node` | Reported | `node_started` adds | `node_finished` adds |
+| --- | --- | --- | --- | --- |
+| ListTools | `list_tools` | once per turn that has tools, before the loop | | `tools`: the names the model is offered (capability, activity and MCP tools) |
+| LLMCall (text) | `llm_text` | the model call of a turn without tools or a schema | | `text`: the reply, `tool_calls` (`[]`), `stop_reason` (`end`, or `max_tokens` when cut at its output tokens) |
+| LLMCall (schema) | `llm_schema` | the model call of a structured turn without tools | | `fields`: the answer's fields, `stop_reason` (`end`) |
+| LLMCall (tools) | `llm_tools` | each round's model call | `round`, `rounds` | `round`, `rounds`, `text`, `tool_calls`: the tools the reply asked for, in order, `stop_reason` (`tool_calls`, `end` or `max_tokens`) |
+| CallTool | `call_tool` | each tool call of a round, in the reply's order | `round`, `rounds`, `item`, `tool` (the name the model called), `args`, `server` (an MCP tool's), `tool_id` (the capability's, when the tool is one) | `round`, `rounds`, `item`, `tool`, `result` (what the model gets back), `approval` |
+| LLMCall (schema, with draft) | `llm_schema_draft` | the structuring call after a tool loop | | `fields`, `stop_reason` (`end`) |
+
+The body's other steps report nothing: FetchContext (`fetch_context`), the store `messages` (its initial value is the
+calculation ComposeMessages, `compose_messages`, of the persona, the instructions, the data and the history), the
+decisions `has_tools`, `no_tools_structured`, `has_tool_calls` and `tools_structured`, the merges `merge_loop` (the
+loop's head), `merge_loop_exit` and `merge_end`, the final node `final`, and the regions `loop` and `tool_calls` (path
+segments, 3.2); `warn_rounds` names the warning below.
+
+- **Approval.** `approval` says how a tool call got through the gate or not: `free` (no rule), `allowlist`, `remembered`
+  (allowed always before), `once` or `always` (a person allowed it), `denied` (a person did not, or the question's
+  default did), `blocked` (the `before_tool` hook). It is absent when the call never reached the gate (an unknown tool,
+  arguments that are not valid).
+- **Failures.** A tool that fails, an unknown tool or arguments that are not valid set the call's `error`, and the model
+  is told so (its `result`). A failure that fails the turn (a model call, a `failing_tools` tool, the tool listing) is
+  reported on the inner step, then on the acting step as before; the error (`error_caught`, the key a handler writes)
+  names the acting step and has the inner step's `path` (`Main#1/main_agent#1/llm_text`).
+- **Model input.** A model call's input and usage are in its `llm_usage`, which arrives between the call's
+  `node_started` and `node_finished`. It keeps naming the acting step (its run path, `node` and `step`: the usage is
+  the acting step's) and adds the inner step that made the call: `frame` and `path` (that inner step's run path, e.g.
+  `Main#1/main_agent#1/loop#2`), so calls that run side by side stay apart. A reader that totals usage reads it as the
+  acting step's, as an event without `frame`.
+- **Rounds that run out.** When the tool loop has used all its rounds and the last reply still asks for tools, those
+  tools are not run, as no model would see their results: no `before_tool` hook, no approval, no `tool_calls[<i>]`
+  step. The turn answers with that reply's text (often empty). Then a `log` warning goes out on the frame's path with
+  `frame`, `node` `warn_rounds`, `region` `loop` and `round` = `rounds`: `Main agent used all 10 tool rounds: the
+  tools the last reply asked for (search, read) were not run, as no model would see their results. The answer is that
+  reply's text (empty).` (with one round: `used its only tool round`). A structured turn's ends with `The structuring
+  call gets that reply's text (empty) as its draft.` instead.
+- **Which turns.** Only an agent's turn (and a call of an activity that acts as one step, above) opens a frame. A plain turn reports one `llm_text`, a structured one one
+  `llm_schema`. A team lead's own model calls (its supervisor and the aggregating call) and older generated code that
+  calls the model helpers report no inner steps, and their `llm_usage` has no `frame`. An `llm_call`, `list_tools` or
+  `call_tool` step of an activity is an ordinary step: it opens no frame.
+- **What stays the acting step's.** Inner steps are reported, not scheduled by the outer debugger: the debug controller
+  never holds them (Step runs the whole turn, the dry run's pace does not slow them), `on_node_start` and `on_node_end`
+  skip them unless `hooks.py` opts in (`INNER_STEPS = True`), and they write no `state`. The events about the acting
+  step itself keep its run path and node id: `llm_usage` (which adds `frame` and `path`, above), `waiting`,
+  `approval_settled`, `answered`, the acting step's own `step_retrying`, and the approval keys — none of these carry
+  `frame` except `llm_usage`. (By contrast, retries, catches, and try-region cancellations of an *inner* step inside a
+  frame carry `frame`, as in 3.2.)
+
+A turn with two rounds, whose first asks for `search` and `read` (`frame` is
+`{"run_path": "Main#1", "node": "main_agent", "path": "Main#1/main_agent#1"}` on every inner event):
+
+```
+node_started   Main#1                                    activity Main, node main_agent
+node_started   Main#1/main_agent#1                       activity StandardAgent, node list_tools, frame
+node_finished  Main#1/main_agent#1                       list_tools, tools [search, read], keys [], error null
+node_started   Main#1/main_agent#1/loop#1                llm_tools, round 1, rounds 10
+llm_usage      Main#1                                    node main_agent, step "Main agent", frame, path .../loop#1, context ...
+node_finished  Main#1/main_agent#1/loop#1                llm_tools, text "", tool_calls [search, read]
+node_started   Main#1/main_agent#1/loop#1/tool_calls[0]  call_tool, item 0, tool search, args {"q": "bees"}
+node_finished  Main#1/main_agent#1/loop#1/tool_calls[0]  call_tool, result "3 hits", approval free
+node_started   Main#1/main_agent#1/loop#1/tool_calls[1]  call_tool, item 1, tool read, args {"path": "a.md"}
+waiting        Main#1                                    node main_agent, question "Main agent wants to call read ..."
+approval_settled Main#1                                  node main_agent, answer "allow once"
+node_finished  Main#1/main_agent#1/loop#1/tool_calls[1]  call_tool, result "...", approval once
+node_started   Main#1/main_agent#1/loop#2                llm_tools, round 2, rounds 10
+llm_usage      Main#1                                    node main_agent, frame, path Main#1/main_agent#1/loop#2
+node_finished  Main#1/main_agent#1/loop#2                llm_tools, text "Done.", tool_calls []
+state          Main#1                                    values {answer: "Done."}
+node_finished  Main#1                                    node main_agent, keys [answer], next [...]
+```
 
 ## 4. Commands
 
@@ -186,8 +322,8 @@ The IDE sends requests with an `id` of its own (the runtime uses `0` for hello).
 | `step` | `run_path` (optional, not used yet) | `{"node": <the step released, or null>, "seq"}` | `-32602` |
 | `step_into` | `run_path` (optional, not used yet) | `{"node": <the step released, or null>, "seq"}` | `-32602` |
 | `set_breakpoints` | `nodes` (node ids or step names; replaces the set) | `{}` | `-32602` |
-| `focus` | `run_path`: a run with a held step (the IDE's run switcher) | `{"node": <the step announced>, "seq"}` | `-32602` (also: nothing of that run is held) |
-| `load` | the warm process only (section 7): `package`, `path`, `mode` (`dry` or `live`), `environ`, `stepping`, `breakpoints`, `pace`, `activity`, `fire` (`{node, payload}`: ⚡ Fire pressed before the program ran; that trigger's run is run 1, before any timer ticks) | `{}` | `-32602` bad params, `-32012` a program is running |
+| `focus` | `run_path`: a run with a held step (switches stepping focus among held runs) | `{"node": <the step announced>, "seq"}` | `-32602` (also: nothing of that run is held) |
+| `load` | the warm process only (section 7): `package`, `path`, `mode` (`dry` or `live`), `environ`, `stepping`, `breakpoints`, `pace`, `activity`, `fire` (`{node, payload}`: an initial `fire` request before startup; that trigger's run is run 1, before any timer ticks) | `{}` | `-32602` bad params, `-32012` a program is running |
 
 ### 4.1 The debug controller
 
@@ -265,7 +401,7 @@ no `mbse.toml`, no LiteLLM. Before that only `load` and `stop` work; the other c
 | `stepping` | `true`: the first step is held (the dry run's Step). |
 | `breakpoints` | Node ids, besides the manifest's. |
 | `pace` | Seconds before each step starts (Play's speed in the dry run), as `resume`'s. |
-| `activity` | Run only this activity (its name). It runs once at the start even when other activities only call it: the diagram on screen. `python -m <package> <activity>` selects one too, but never starts an activity that is only called. |
+| `activity` | Run only this activity (its name). It runs once at the start even when other activities only call it (single-activity mode). `python -m <package> <activity>` selects one too, but never starts an activity that is only called. |
 
 The reply `{}` comes at once. The program then runs on the same channel, and `finished` is its last event. The process
 then exits with that code, so the next run starts in a fresh process and no user code carries over. LiteLLM is imported

@@ -7,6 +7,9 @@ tool step's arguments - holds one `kind`-tagged ValueRef (`ir/schema.json` `#/$d
     {"kind": "key", "key": "subtask", "path": ["customer", "email"], "optional": true}   a state read
     {"kind": "lit", "value": 3}                                                            a JSON constant
     {"kind": "expr", "id": "e_01", "reads": ["session"], "source": "session + ':sub'"}    a function in expressions.py
+    {"kind": "calc", "name": "template", "inputs": {...}}                                  a pure calculation (ir/calc.py)
+    {"kind": "prompt_file", "path": "prompts/main/a.md"}                                   a prompt file (read once at load)
+    {"kind": "record_from_keys", "keys": [{"kind": "key", "key": "topic"}]}                a dict of state keys
 
 A ValueRef is compiled once, when the model is loaded, into a plain callable `value(state) -> Any`, so a step pays
 no dispatch per read. `reads` and `source` are metadata (static analysis, readable diffs); the runtime ignores them.
@@ -45,7 +48,31 @@ def compile_value(ref: Mapping[str, Any], expressions: Any = None, *, where: str
         if function is None or not callable(function):
             raise ValueRefError(f"{where or 'a value'}: expressions.py has no function {name}")
         return function
+    if kind == "calc":
+        return _calc(ref, expressions, where)
+    if kind == "record_from_keys":
+        return _record(ref, where)
+    if kind == "prompt_file":
+        raise ValueRefError(f"{where or 'a value'}: prompt file {ref.get('path')!r} was not read (the loader reads prompt files)")
     raise ValueRefError(f"{where or 'a value'}: unknown value kind {kind!r}")
+
+
+def _calc(ref: Mapping[str, Any], expressions: Any, where: str) -> Value:
+    from mbse_runtime.ir.calc import compile_calc
+
+    return compile_calc(ref, lambda inner, label: compile_value(inner, expressions, where=label), where=where)
+
+
+def _record(ref: Mapping[str, Any], where: str) -> Value:
+    """A dict of whole state keys: `keys` (each read as `state.get`, a key the state lacks gives null) or `all`."""
+    if ref.get("all"):
+        return dict
+    if "keys" not in ref:
+        raise ValueRefError(f"{where or 'a value'}: record_from_keys names its keys, or all data")
+    names = list(dict.fromkeys(str(k["key"]) for k in ref["keys"]))
+    if any(k.get("path") for k in ref["keys"]):
+        raise ValueRefError(f"{where or 'a value'}: record_from_keys reads whole keys, not a path into one")
+    return lambda state: {name: state.get(name) for name in names}
 
 
 def compile_values(
@@ -76,14 +103,7 @@ def _key(key: str, path: tuple[PathStep, ...], optional: bool, where: str) -> Va
         return read
 
     def walk(state: Mapping[str, Any]) -> Any:
-        value: Any = state.get(key, _MISSING)
-        for step in path:
-            if value is _MISSING:
-                break
-            try:
-                value = value[step]
-            except (KeyError, IndexError, TypeError):
-                value = _MISSING
+        value = read_path(state.get(key, _MISSING), path)
         if value is _MISSING:
             if optional:
                 return None
@@ -91,6 +111,21 @@ def _key(key: str, path: tuple[PathStep, ...], optional: bool, where: str) -> Va
         return value
 
     return walk
+
+
+def read_path(value: Any, path: tuple[PathStep, ...] | list[PathStep]) -> Any:
+    """`value` walked along `path` (dict keys, list indexes); `MISSING` when a step is not there."""
+    for step in path:
+        if value is _MISSING:
+            break
+        try:
+            value = value[step]
+        except (KeyError, IndexError, TypeError):
+            value = _MISSING
+    return value
+
+
+MISSING = _MISSING
 
 
 def _literal(value: Any) -> Value:

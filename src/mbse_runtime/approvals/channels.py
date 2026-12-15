@@ -42,6 +42,7 @@ class IdeChannel:
             options=list(request.options),
             expires=request.expires_at,
             calls=list(request.calls),
+            **({"path": request.path} if request.path else {}),
         )
         return True
 

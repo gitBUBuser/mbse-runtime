@@ -14,6 +14,14 @@ class StepLimitError(RecursionError):
     RecursionError, so a clause naming RecursionError still catches it in the step that called the activity."""
 
 
+class RoundsExhausted(RuntimeError):
+    """A loop used all its rounds and its flow went back for another, with `when_rounds_run_out` = fail (category
+    `rounds-exhausted`). Raised before anything of the next round runs; a catch clause or retry names it like any
+    category."""
+
+    mbse_category = "rounds-exhausted"
+
+
 class ParallelWriteError(RuntimeError):
     """Two steps in parallel branches wrote the same plain (last-value) key - a modelling error (checker: parallel-write).
     Raised by the join (or at the run's end), so the activity's own handlers never see it; it leaves a called activity
@@ -24,6 +32,13 @@ class ReadOnlyKeyError(RuntimeError):
     """A step wrote a read-only key: an `in` parameter of its activity (the caller's input stays as it was passed). A
     modelling error (checker: read-only-key), raised in the step's own commit so its clauses can catch it; it is never
     retried and the write is never dropped silently."""
+
+
+class CallTypeError(TypeError):
+    """A value a call step passed to an activity, or took back from it, does not have the type the activity declares for
+    that key (category `python`: a clause naming CallTypeError or TypeError catches it)."""
+
+    mbse_category = "python"
 
 
 class RequirementViolation(AssertionError):
@@ -37,6 +52,13 @@ class CodeRejected(Exception):
 class LlmError(Exception):
     """A model call that did not give a usable answer: a refusal, a content-filter stop, an unparsable structured
     answer (category `llm`). Live runs only; offline clients never raise it."""
+
+
+class ToolHandleError(ValueError):
+    """A tool handle a step was given that no `list_tools` step of the run made (forged, or kept from another run), or
+    one that was changed after it was made (category `tool`)."""
+
+    mbse_category = "tool"
 
 
 class ApprovalTimeout(TimeoutError):
@@ -66,7 +88,7 @@ class Stopped(Exception):
 
 
 class AnswerRejected(LookupError):
-    """⚡ Fire's answer to an «approval» step did not count (not one of the options, or already settled). The
+    """A `fire` command's answer to an «approval» step did not count (not one of the options, or already settled). The
     `approval_rejected` event says why; the IDE channel answers the `fire` command with ANSWER_REJECTED."""
 
     def __init__(self, node: str, outcome: str) -> None:

@@ -40,6 +40,7 @@ from mbse_runtime.context import NODE, RUN, NodeInfo, RunInfo
 from mbse_runtime.errors import RecursionLimitError, StepLimitError
 from mbse_runtime.graph import END, Activity, Node
 from mbse_runtime.keys import Key
+from mbse_runtime.llm import trace
 
 if TYPE_CHECKING:
     from mbse_runtime.runtime import Runtime
@@ -63,6 +64,7 @@ async def call(
     max_depth: int = 0,
     recursive: bool = False,
     as_tool: bool = False,
+    origins: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Runs `activity` as a call from the running step and returns (update, final).
 
@@ -73,7 +75,11 @@ async def call(
     max_depth: the callee's max recursion depth, given only where the export manages the built-in `depth` (not when the
         callee declares that parameter itself). recursive: the call recurses, so it runs one level deeper and fails
         with RecursionLimitError past max_depth; otherwise the callee runs at depth 0.
-    as_tool: an activity an agent calls as a tool (state = `run_state()`); its run is its own path, not a map item's.
+    as_tool: an activity an agent calls as a tool (state = `run_state()`); its run is its own path, not a map item's: below
+        the `call_tool` step that calls it ("<place>/call_tool"; an agent turn's inner step: "<its path>/call_tool").
+    A callee that acts as one step (`Activity.acts_as_one_step`) opens a frame, not a nested run (`llm.trace.open_frame`):
+    its steps report as inner steps of the acting step and send no `run_started` / `run_finished`. origins: where each
+    of its `in` keys came from ("own" or "data": the call boundary's input to `handlers.llm_call.model_choice`).
     A failure leaves the callee with its own type and step and reaches the calling step's retry and clauses.
     It runs on the calling step's runtime.
     """
@@ -95,12 +101,19 @@ async def call(
     step = node.name if node is not None else callee.name
     if parent is None:
         run = RunInfo(path=f"{callee.name}#1", activity=callee.name)  # outside a run: this call is the top-level run
+    elif callee.acts_as_one_step and node is not None:
+        # no run: the callee's steps are inner steps of the acting step
+        run = trace.open_frame(callee.name, origins, inner=trace.inner_step_of(node) if as_tool else None)
     elif parent is _ITEM.get() and not as_tool:
         # the map's worker is this call: the item's path is the called run's
         run = RunInfo(parent.path, callee.name, parent.depth, parent.resources, parent.calls)
     else:
-        here = (node.id,) if node is not None and node.id else ()
-        run = RunInfo(f"{parent.path}/{step}", callee.name, parent.depth + 1, parent.resources, parent.calls + here)
+        # an inner step of a frame is no model node: the run carries the acting chain the frame already has
+        here = (node.id,) if node is not None and node.id and parent.frame is None else ()
+        inner = trace.inner_step_of(node) if as_tool else None  # an agent turn's tool call: its inner step is the base
+        base = f"{inner.path}/{inner.node}" if inner is not None else f"{context.place_path()}/{step}"
+        # a step inside a loop or for_each starts its call at its place: "Main#1/loop#2/<step>"
+        run = RunInfo(base, callee.name, parent.depth + 1, parent.resources, parent.calls + here)
     try:
         final = await scheduler.execute(rt, callee, inputs, run=run)
     finally:
@@ -138,21 +151,24 @@ async def map_items(
     """One run per item and worker, all concurrent. Returns what each returned, ordered by item, then worker.
 
     A worker gets `{**state, item_key: item, "team_item": index}` and the run path
-    "<path>/<team>[<index>]/<worker>". The first failure cancels the others and is raised.
+    "<path>/<team>[<index>]/<worker>" (<path> with the team step's place when it runs inside a loop or for_each). The
+    first failure cancels the others and is raised.
     Setting limits.map_concurrency (MBSE_MAP_CONCURRENCY) caps how many run at once; by default all do.
     """
     most = map_concurrency(rt)
     gate = asyncio.Semaphore(most) if most else None
     parent, step = RUN.get(), NODE.get()
     here = (step.id,) if step is not None and step.id else ()
+    base = context.place_path()
 
     async def one(index: int, item: Any, worker: Node) -> dict[str, Any]:
         given = {**copy.deepcopy(dict(state)), item_key: copy.deepcopy(item), "team_item": index}
         if parent is not None:
-            path = f"{parent.path}/{team}[{index}]/{worker.name}"
+            path = f"{base}/{team}[{index}]/{worker.name}"
             run = RunInfo(path, parent.activity, parent.depth + 1, parent.resources, parent.calls + here)
             RUN.set(run)  # this coroutine is a task of its own: the context is its copy
             _ITEM.set(run)
+            context.PLACE.set(None)  # the item's run path holds the team step's place
         if gate is None:
             return await _member(rt, worker, given, tool_run, team)
         async with gate:

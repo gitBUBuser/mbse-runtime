@@ -2,10 +2,10 @@
 """Placeholders in model text: one implementation for agent instructions, approval questions
 and team leads, compiled once at load.
 
-`{{key}}` (spaces allowed inside the braces) reads a state key; the exact token spelling is what gets replaced. Each
-distinct (token, key) pair, in order of first appearance and only for keys of the activity, is replaced one after the
-other by `str(state.get(key, ""))`, as the generated code did, so a value that itself contains a later token is
-replaced again. `{{Block.prop}}` reads a SysML block's property (`block_references`).
+`{{key}}` (spaces allowed inside the braces) reads a value by name; `{{Block.prop}}` reads a SysML block's property.
+`expand` replaces every token in ONE pass over the text: a filled value is never scanned again, so a value (a model's
+answer, a user's text) that happens to contain `{{...}}` reaches the model as typed. A name that is not known, and a
+block or property that does not exist, stay as typed.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ __all__ = [
     "URI_PARAMETER",
     "block_references",
     "bound_text",
+    "expand",
     "fill_uri",
     "filler",
     "placeholders",
@@ -39,19 +40,47 @@ def placeholders(text: str, keys: Collection[str]) -> list[tuple[str, str]]:
     return [(token, key) for token, key in pairs if key in keys]
 
 
+_TOKEN = re.compile(PLACEHOLDER.pattern + "|" + BLOCK_TOKEN.pattern)
+
+
+def expand(
+    text: str,
+    values: Mapping[str, Any],
+    *,
+    known: Collection[str] | None = None,
+    blocks: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str:
+    """`text` with every `{{name}}` and `{{Block.prop}}` token replaced once, in one pass.
+
+    `{{name}}` is filled with `str(values.get(name, ""))` when the name is known (`known`, else the keys of `values`),
+    else left as typed. `{{Block.prop}}` is filled with `str()` of the property of the block of that name (else the
+    one whose name matches ignoring case) in `blocks`; an unknown block or property is left as typed."""
+    if "{{" not in text:
+        return text
+    names = values if known is None else known
+
+    def fill(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            name = match.group(1)
+            return str(values.get(name, "")) if name in names else match.group(0)
+        fields = _block(blocks, match.group(2).strip()) if blocks else None
+        return str(fields[match.group(3)]) if fields is not None and match.group(3) in fields else match.group(0)
+
+    return _TOKEN.sub(fill, text)
+
+
+def _block(blocks: Mapping[str, Mapping[str, Any]], name: str) -> Mapping[str, Any] | None:
+    if name in blocks:
+        return blocks[name]
+    folded = name.casefold()
+    return next((fields for key, fields in blocks.items() if key.casefold() == folded), None)
+
+
 def filler(text: str, keys: Collection[str]) -> Callable[[Mapping[str, Any]], str]:
-    """`text` with its placeholders filled from a state: compiled once, called per run."""
-    pairs = placeholders(text, keys)
-    if not pairs:
+    """`text` with its `{{key}}` placeholders filled from a state (`expand`): compiled once, called per run."""
+    if not placeholders(text, keys):
         return lambda _state: text
-
-    def fill(state: Mapping[str, Any]) -> str:
-        result = text
-        for token, key in pairs:
-            result = result.replace(token, str(state.get(key, "")))
-        return result
-
-    return fill
+    return lambda state: expand(text, state, known=keys)
 
 
 def block_references(text: str) -> list[tuple[str, str, str]]:

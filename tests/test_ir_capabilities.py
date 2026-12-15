@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import importlib
 import inspect
+import itertools
 import os
 import socket
 import sys
@@ -22,7 +23,7 @@ from typing import Any
 import jsonschema
 import pytest
 
-from mbse_runtime import approvals, mcp
+from mbse_runtime import approvals, failures, mcp
 from mbse_runtime.context import runtime as current
 from mbse_runtime.graph import Node
 from mbse_runtime.handlers import HANDLERS, LoadContext
@@ -773,3 +774,226 @@ def test_a_node_built_from_the_loader_is_a_step_the_scheduler_runs(rt, fake_ask)
     graph_node = Node("step_one", step, title="Step one", id="node_1")
     assert inspect.iscoroutinefunction(graph_node.fn)
     assert current() is rt
+
+
+# --- call_tool with a tool handle --------------------------------------------------------------------------------------
+
+HANDLE_KEYS = (
+    Key("tools"),
+    Key("calls"),
+    Key("messages", [], reducer="append"),
+    Key("result"),
+    Key("error"),
+    Key("approval"),
+    Key("allowed", [], reducer="append"),
+)
+REVIEW_TOOL = {
+    "kind": "activity",
+    "name": "review",
+    "activity": "act_review",
+    "description": "Reviews a topic.",
+    "parameters": {"type": "object", "properties": {"topic": {"type": "string"}}},
+    "inputs": ["topic"],
+    "outputs": ["verdict"],
+}
+LISTED = {
+    **node(
+        "list_tools",
+        tools=[{"kind": "capability", "id": "cap_tool"}, REVIEW_TOOL],
+        mcp_servers=["docs"],
+        results=[{"key": "tools", "param": "tools"}],
+    ),
+    "id": "n_list",
+    "name": "list",
+    "title": "List",
+}
+OUTPUTS = [{"key": "result", "param": "result"}, {"key": "error", "param": "error"}, {"key": "approval", "param": "approval"}]
+
+
+def handle_call(**fields: Any) -> dict[str, Any]:
+    """A `call_tool` step of the handle form (the other form's fields empty), writing every output."""
+    fields = {"source": None, "tool": "", "key": None, "arguments": [], **fields}
+    return {**node("call_tool", **fields), "id": "n_run", "name": "run_tool", "title": "Run tool"}
+
+
+def asked(**fields: Any) -> dict[str, Any]:
+    """The model's tool call (state `calls`) among the listed tools; its tool message goes to `messages`."""
+    return handle_call(call=key("calls"), tools=key("tools"), results=[*OUTPUTS, {"key": "messages", "param": "message"}], **fields)
+
+
+class Failing(FakeCode):
+    def tool(self, capability: dict[str, Any]) -> ToolSpec:
+        async def run(args: dict[str, Any]) -> Any:
+            raise ValueError("bad thing")
+
+        return ToolSpec(name=capability["name"], description="", parameters={"type": "object", "properties": {}}, run=run)
+
+
+def review_activity() -> Any:
+    from mbse_runtime.graph import Activity
+
+    async def judge(state: Any) -> dict[str, Any]:
+        return {"verdict": f"{state['topic']} is fine"}
+
+    keys = table([Key("topic", "", shared=False), Key("verdict", "", shared=False)])
+    return Activity("Review", keys, [Node("judge", judge, title="Judge", id="n_judge")], entries=("judge",))
+
+
+def play_handles(*steps: dict[str, Any], state: dict[str, Any], code: Any = None) -> dict[str, Any]:
+    """`list_tools`, then these steps, as one activity on the test's runtime (the server `docs` has one stub tool)."""
+    from mbse_runtime import scheduler
+    from mbse_runtime.graph import Activity
+    from mbse_runtime.offline import OfflineData
+
+    current().offline.configure(OfflineData.of({"servers": {"docs": {"tools": {"lookup": None}}}}))
+    load = LoadContext(
+        package="pkg",
+        root="",
+        model={"capabilities": CAPABILITIES, "mcp": {}},
+        activity={},
+        keys=table(HANDLE_KEYS),
+        code=code or FakeCode(),
+        activities={"act_review": review_activity()},
+    )
+    built = [Node(s["name"], HANDLERS[s["kind"]](s, load), title=s["title"], id=s["id"]) for s in (LISTED, *steps)]
+    names = [n.name for n in built]
+    act = Activity("Main", table(HANDLE_KEYS), built, edges=list(itertools.pairwise(names)), entries=(names[0],))
+    return asyncio.run(scheduler.run_activity(current(), act, state))
+
+
+@pytest.fixture
+def seen(rt: Any) -> list[dict[str, Any]]:
+    collected: list[dict[str, Any]] = []
+    rt.events.add_sink(collected.append)
+    return collected
+
+
+@pytest.mark.parametrize(
+    "call, result, told",
+    [
+        ({"id": "c1", "name": "scale", "args": {"x": 1}}, {"echo": {"x": 1}}, "{'echo': {'x': 1}}"),  # a capability
+        ({"id": "c2", "name": "review", "args": {"topic": "bees"}}, "bees is fine", "bees is fine"),  # an activity
+        ({"id": "c3", "name": "lookup", "args": {}}, "[call lookup]", "[call lookup]"),  # an MCP server's (a stub)
+    ],
+)
+def test_a_handle_call_runs_the_tool_the_model_asked_for_and_tells_the_model(
+    seen: list[dict[str, Any]], call: dict[str, Any], result: Any, told: str
+):
+    final = play_handles(asked(), state={"calls": call})
+    assert (final["result"], final["error"], final["approval"]) == (result, None, "free")
+    assert final["messages"] == [{"role": "tool", "tool_call_id": call["id"], "parts": [{"kind": "text", "text": told}]}]
+    (ended,) = [e for e in seen if e["type"] == "node_finished" and e["node"] == "n_run"]
+    assert (ended["tool"], ended["result"], ended["approval"]) == (call["name"], told, "free")
+
+
+def test_one_handle_is_called_with_the_steps_arguments():
+    code = FakeCode()
+    step = handle_call(handle={"kind": "key", "key": "tools", "path": [0]}, arguments=[{"name": "x", "value": lit(2)}])
+    final = play_handles({**step, "results": [{"key": "messages", "param": "message"}]}, state={}, code=code)
+    assert code.calls == [("tool scale", {"x": 2})]
+    assert final["messages"] == [{"role": "tool", "parts": [{"kind": "text", "text": "{'echo': {'x': 2}}"}]}]  # no call: no id
+
+
+def test_a_handle_call_goes_through_the_hook_and_the_gate_and_tells_the_model_why_a_tool_did_not_run(monkeypatch: pytest.MonkeyPatch):
+    from llm_support import with_hooks
+
+    requests: list[Any] = []
+    answers = ["deny", "allow always"]
+    asked_for: list[dict[str, Any]] = []
+
+    def before_tool(request: Any) -> bool:
+        requests.append(request)
+        return "danger" not in request.args
+
+    async def ask(**kwargs: Any) -> str:
+        asked_for.append(kwargs)
+        return answers.pop(0)
+
+    with_hooks(monkeypatch, before_tool=before_tool)
+    monkeypatch.setattr(current().approvals, "ask", ask)
+    current().llm.configure(tool_approvals={"cap_tool": ("unknown", (), "allowed")}, memory_keys={"allowed": True})
+    cases = [
+        ({"id": "c1", "name": "scale", "args": {"danger": 1}}, "Tool 'scale': the call was blocked by a policy.", None, "blocked"),
+        ({"id": "c2", "name": "scale", "args": {"x": 1}}, "Tool 'scale': the call was denied by a person.", None, "denied"),
+        ({"id": "c3", "name": "nope", "args": {}}, "Unknown tool 'nope'", "Unknown tool 'nope'", None),
+        (
+            {"id": "c4", "name": "scale", "args": {}, "error": "its arguments were not a JSON object"},
+            "Tool 'scale': its arguments were not a JSON object",
+            "its arguments were not a JSON object",
+            None,
+        ),
+    ]
+    for call, told, error, approval in cases:
+        final = play_handles(asked(), state={"calls": call})
+        assert (final["messages"][-1]["parts"][0]["text"], final["result"], final["error"], final["approval"]) == (
+            told,
+            None,
+            error,
+            approval,
+        )
+    assert [(r.node, r.name, r.args) for r in requests] == [("Run tool", "scale", {"danger": 1}), ("Run tool", "scale", {"x": 1})]
+    assert [(a["node"], a["question"]) for a in asked_for] == [
+        ("n_run", "Run tool wants to call scale x=1. Allow once, allow always or deny?")
+    ]
+    final = play_handles(asked(), state={"calls": {"id": "c5", "name": "scale", "args": {"x": 1}}})  # "allow always"
+    assert (final["result"], final["approval"], final["allowed"]) == ({"echo": {"x": 1}}, "always", ["scale x=1"])  # the step's memory
+
+
+def test_a_tool_that_raises_is_told_to_the_model_or_fails_the_step():
+    call = {"id": "c1", "name": "scale", "args": {}}
+    final = play_handles(asked(), state={"calls": call}, code=Failing())
+    assert (final["messages"][-1]["parts"][0]["text"], final["result"], final["error"]) == (
+        "Tool 'scale' failed: bad thing",
+        None,
+        "bad thing",
+    )
+    with pytest.raises(ValueError, match="bad thing") as failed:
+        play_handles(asked(on_failure=lit("fail_step")), state={"calls": call}, code=Failing())
+    info = failures.error_info(failed.value, "python", "?")  # tagged by the call, not by the step around it
+    assert (info["type"], info["step"]) == ("tool", "Run tool")
+    current().llm.configure(failing_tools=["cap_tool"])  # the tool's own rule fails the step whatever the step says
+    with pytest.raises(ValueError, match="bad thing"):
+        play_handles(asked(on_failure=lit("report_to_model")), state={"calls": call}, code=Failing())
+    with pytest.raises(ValueError, match=r"Run tool: on_failure must be report_to_model or fail_step \(got 'retry'\)"):
+        play_handles(asked(on_failure=lit("retry")), state={"calls": call})
+
+
+def test_a_call_step_without_a_handle_never_reaches_the_hook_or_the_gate(monkeypatch: pytest.MonkeyPatch, fake_ask: FakeAsk):
+    from llm_support import with_hooks
+
+    hooked: list[Any] = []
+    with_hooks(monkeypatch, before_tool=lambda request: hooked.append(request) or False)
+    current().llm.configure(tool_approvals={"cap_tool": ("always", (), "")})
+    code = FakeCode()
+    step = HANDLERS["call_tool"](call_node({"capability": "cap_tool"}), context(Key("session"), Key("persisted"), code=code))
+    assert run(step, {"session": "s"}) == {"persisted": "{'echo': {'session': 's', 'n': 2}}"}
+    assert (hooked, fake_ask.calls) == ([], [])
+
+
+def test_the_handle_form_is_checked_when_the_model_loads(monkeypatch: pytest.MonkeyPatch):
+    from mbse_runtime.ir import IrError
+
+    load = context(*HANDLE_KEYS)
+    bad = [
+        (handle_call(call=key("calls"), tools=key("tools"), handle=key("tools")), "sets exactly one of call and handle"),
+        (handle_call(call=key("calls")), "tools come with call"),
+        (handle_call(handle=key("tools"), tools=key("tools")), "tools come with call"),
+        (handle_call(call=key("calls"), tools=key("tools"), arguments=[{"name": "x", "value": lit(1)}]), "a call brings its own arguments"),
+        (handle_call(handle=key("tools"), tool="scale"), 'has no source, tool or key \\(they are null, "" and null\\)'),
+        (
+            handle_call(handle=key("tools"), results=[{"key": "nowhere", "param": "result"}]),
+            "writes result to 'nowhere', which is not a key",
+        ),
+    ]
+    for step, problem in bad:
+        with pytest.raises(IrError, match=f"^Run tool: .*{problem}"):
+            HANDLERS["call_tool"](step, load)
+    rule = {"mode": "always", "allow": [], "memory_key": None}
+    for capabilities, askers in (
+        ([{**CAPABILITIES[0], "approval": rule}], ("node_00000000000a", "n_run")),
+        (CAPABILITIES[:1], ("node_00000000000a",)),
+    ):
+        model, test_ir = model_with([], capabilities=capabilities)
+        model["activities"][0]["nodes"].append(handle_call(handle=key("changed_files")))
+        monkeypatch.setitem(test_ir.STUBS, "call_tool", test_ir.stub)
+        assert build_manifest(monkeypatch, model, test_ir).askers == askers  # the handle may name any tool that asks

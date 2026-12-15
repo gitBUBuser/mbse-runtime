@@ -20,6 +20,7 @@ Dotted names follow the file's tables (a table or key name may itself contain do
     limits.map_concurrency               parallel items of a map / team
     limits.step_workers                  threads for the user's sync steps and tools (default min(32, CPUs + 4))
     limits.hook_workers                  threads for sync hooks and user event sinks (default 4)
+    checks.call_types                    error (default) | warn | off: a call step's arguments and results against the types the called activity declares
     approvals.channels                   ["console", "ide", "webhook", "<custom>"] (or "a,b")
     approvals.timeout                    seconds or "30s" / "30m" / "2h"; absent = wait forever
     approvals.on_timeout                 "default" | "fail": overrides each step's own rule

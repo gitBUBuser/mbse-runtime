@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Read-only keys: an `in` parameter of an activity keeps the caller's input, and a step that writes it fails."""
+"""Read-only keys: an `in` parameter of an activity keeps the caller's input, and a step that writes it fails. A local
+key's initial value (`Key.initial`, SysML `:=`): computed once from the bound arguments, refused where a run or a caller
+gives the key its value."""
 
 from __future__ import annotations
 
 import asyncio
 import importlib
+import re
+from collections.abc import Mapping
+from typing import Any
 
 import jsonschema
 import pytest
@@ -102,3 +107,55 @@ def test_a_failed_write_is_not_in_the_state_events():
     with pytest.raises(ReadOnlyKeyError):
         run(activity([writes("a", topic="changed")], keys=keys(TOPIC)), {"topic": "given"})
     assert all("topic" not in (event.get("keys") or {}) for event in events)
+
+
+# --- a local key's initial value -------------------------------------------------------------------------------------
+
+
+def test_a_keys_initial_value_is_computed_once_after_the_arguments_and_sends_no_event_of_its_own():
+    seen: list[dict[str, Any]] = []
+
+    def opening(state: Mapping[str, Any]) -> list[str]:
+        seen.append(dict(state))
+        return [f"About {state['topic']}"]
+
+    inner_keys = keys(TOPIC, Key("messages", None, reducer="append", shared=False, initial=opening))
+    inner = Activity("Inner", inner_keys, [writes("i", messages=["more"])], entries=("i",))
+    finals: list[dict[str, Any]] = []
+
+    async def call(state: dict[str, Any]) -> None:
+        finals.append((await compose.call(inner, state, args={"topic": "from the caller"}))[1])
+
+    events = record("state")
+    run(activity([Node("a", call)]))
+    assert [given["topic"] for given in seen] == ["from the caller"]  # once, with the argument bound
+    assert finals[0]["messages"] == ["About from the caller", "more"]
+    assert [sorted(event["values"]) for event in events if event["activity"] == "Inner"] == [["log", "messages"]]  # the step's
+
+
+@pytest.mark.parametrize(
+    ("row", "problem"),
+    [
+        ({"default": []}, "Main: key opening has a default and an initial value: give it one start value (its default is null)"),
+        ({"shared": True}, "Main: key opening: only a local key has an initial value (it is shared)"),
+        ({"read_only": True}, "Main: key opening: only a local key has an initial value (it is read_only)"),
+    ],
+)
+def test_the_loader_refuses_an_initial_value_beside_a_default_or_on_a_shared_or_read_only_key(row: dict[str, Any], problem: str):
+    key = {"name": "opening", "default": None, "reducer": "last", "window": 0, "per_run": False, "shared": False}
+    with pytest.raises(ir_load.IrError, match=re.escape(problem)):
+        ir_load._keys({"name": "Main", "keys": [{**key, "initial": {"kind": "lit", "value": ["hi"]}, **row}]})
+
+
+def test_the_loader_refuses_a_trigger_whose_payload_goes_to_a_key_with_an_initial_value():
+    key = {"name": "opening", "default": None, "reducer": "last", "window": 0, "per_run": False, "shared": False}
+    act = {
+        "name": "Main",
+        "keys": [{**key, "initial": {"kind": "lit", "value": ["hi"]}}],
+        "nodes": [],
+        "edges": [],
+        "regions": [],
+        "triggers": [{"kind": "signal", "id": "t1", "label": "On go", "payload_key": "opening", "entry": "a", "signal": "go"}],
+    }
+    with pytest.raises(ir_load.IrError, match="Main: trigger On go writes its payload to 'opening', which starts at its initial value"):
+        ir_load._check_keys(act, ir_load._keys(act))

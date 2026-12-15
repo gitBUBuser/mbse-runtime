@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import textwrap
+from typing import Any, cast
 
 import pytest
 
@@ -198,6 +199,35 @@ def test_tool_listing_is_cached_per_run(server):
         assert srv.tools is first
 
     in_run(body)
+
+
+def test_a_models_mcp_tools_go_live_only_under_the_mcp_switch(
+    server: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One switch: MBSE_MCP=live alone lists the server's tools (offline models); MBSE_LLM=live alone lists stubs and
+    logs one warning per run."""
+    monkeypatch.delenv("MBSE_LLM", raising=False)
+    names = in_run(lambda: m.load_mcp_tools(["demo"]))
+    assert "add" in [tool.name for tool in names] and server.count() == 1
+    monkeypatch.setenv("MBSE_LLM", "live")
+    monkeypatch.delenv("MBSE_MCP", raising=False)
+    seen: list[dict[str, Any]] = []
+    current().events.add_sink(seen.append)
+    for _ in range(2):
+        assert in_run(lambda: m.load_mcp_tools(["demo"])) == []
+    assert server.count() == 1
+    notes = [e for e in seen if e["type"] == "log" and e["level"] == "warning" and "stubs" in e["message"]]
+    assert len(notes) == 1
+    assert [r.getMessage() for r in caplog.records if r.name == "mbse_runtime.mcp" and "stubs" in r.getMessage()] == [notes[0]["message"]]
+
+    # attached to the IDE: the event alone reaches it, no second line on stderr
+    caplog.clear()
+    current().mcp.configure({"demo": {"transport": "stdio", "command": sys.executable, "args": []}})  # a new run: the note may come again
+    monkeypatch.setattr(current(), "ide", cast(Any, object()))
+    in_run(lambda: m.load_mcp_tools(["demo"]))
+    monkeypatch.undo()
+    assert not [r for r in caplog.records if "stubs" in r.getMessage()]
+    assert len([e for e in seen if e["type"] == "log" and "stubs" in e["message"]]) == 2
 
 
 def test_is_error_result_comes_back_as_text(server):

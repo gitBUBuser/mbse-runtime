@@ -1,0 +1,571 @@
+{
+  "generated_by": "Written by hand: an activity that acts as one step (a frame) with a tool loop as steps, called from an ordinary step",
+  "ir_version": 1,
+  "name": "one_step_frame",
+  "project": "One step frame",
+  "plain": false,
+  "single": null,
+  "requirement_line": null,
+  "default_model": "openai/gpt-4o-mini",
+  "mcp": {},
+  "capabilities": [
+    {
+      "id": "cap_lookup",
+      "kind": "tool",
+      "name": "lookup",
+      "code": {
+        "module": "capabilities.lookup",
+        "function": "lookup"
+      },
+      "description": "Look something up.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "q": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "q"
+        ]
+      },
+      "approval": {
+        "mode": "unknown",
+        "allow": [],
+        "memory_key": "allowed"
+      }
+    }
+  ],
+  "data_types": {},
+  "blocks": [],
+  "block_checks": [],
+  "activities": [
+    {
+      "id": "act_main",
+      "name": "Main",
+      "module": "main",
+      "description": "",
+      "start": true,
+      "max_steps": 50,
+      "keys": [
+        {
+          "name": "topic",
+          "default": "bees",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "summary",
+          "default": "",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "allowed",
+          "default": [],
+          "reducer": "append",
+          "window": 0,
+          "per_run": true,
+          "shared": true
+        },
+        {
+          "name": "error",
+          "default": null,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        }
+      ],
+      "entries": [
+        "n_write"
+      ],
+      "nodes": [
+        {
+          "kind": "call",
+          "id": "n_write",
+          "name": "writer",
+          "title": "Writer",
+          "category": "llm",
+          "guard": true,
+          "requirements": [
+            {
+              "id": "REQ-1",
+              "text": "The answer is done.",
+              "rule": {
+                "kind": "expr",
+                "id": "e_4",
+                "reads": [
+                  "output"
+                ],
+                "source": "output == \"done\""
+              },
+              "strict": true
+            }
+          ],
+          "catch": [
+            {
+              "types": [
+                "any"
+              ],
+              "goto": "n_failed",
+              "key": "error",
+              "region": null
+            }
+          ],
+          "activity": "act_tiny",
+          "args": [
+            {
+              "param": "topic",
+              "value": {
+                "kind": "key",
+                "key": "topic"
+              }
+            },
+            {
+              "param": "model",
+              "value": {
+                "kind": "lit",
+                "value": "openai/gpt-4o-mini"
+              }
+            }
+          ],
+          "results": [
+            {
+              "key": "summary",
+              "param": "answer"
+            }
+          ],
+          "max_depth": 0,
+          "recursive": false
+        },
+        {
+          "kind": "assign",
+          "id": "n_failed",
+          "name": "failed",
+          "title": "Failed",
+          "category": "python",
+          "guard": true,
+          "lines": [
+            {
+              "key": "summary",
+              "value": {
+                "kind": "lit",
+                "value": "failed"
+              },
+              "text": "summary = \"failed\""
+            }
+          ]
+        },
+        {
+          "kind": "flow_final",
+          "id": "n_end",
+          "name": "end",
+          "title": "End"
+        }
+      ],
+      "edges": [
+        {
+          "from": "n_write",
+          "to": "n_end"
+        },
+        {
+          "from": "n_failed",
+          "to": "n_end"
+        }
+      ],
+      "regions": [],
+      "triggers": []
+    },
+    {
+      "id": "act_tiny",
+      "name": "TinyAgent",
+      "module": "tiny_agent",
+      "description": "A tool-using model call that acts as one step of its caller.",
+      "start": false,
+      "max_steps": 50,
+      "keys": [
+        {
+          "name": "topic",
+          "default": "",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "model",
+          "default": "",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false,
+          "read_only": true
+        },
+        {
+          "name": "messages",
+          "default": [
+            {
+              "role": "system",
+              "parts": [
+                {
+                  "kind": "text",
+                  "text": "Answer in one line.",
+                  "source": "instructions"
+                }
+              ]
+            },
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "kind": "text",
+                  "text": "Which insects live here?"
+                }
+              ]
+            }
+          ],
+          "reducer": "append",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "tools",
+          "default": [],
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "calls",
+          "default": [],
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "call",
+          "default": null,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "text",
+          "default": "",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "answer",
+          "default": "",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "round",
+          "default": 0,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "max_rounds",
+          "default": 10,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "when_rounds_run_out",
+          "default": "return_last",
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {
+          "name": "error",
+          "default": null,
+          "reducer": "last",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        }
+      ],
+      "entries": [
+        "n_list"
+      ],
+      "nodes": [
+        {
+          "kind": "list_tools",
+          "id": "n_list",
+          "name": "list_tools",
+          "title": "List tools",
+          "category": "tool",
+          "guard": true,
+          "tools": [
+            {
+              "kind": "capability",
+              "id": "cap_lookup"
+            }
+          ],
+          "mcp_servers": [],
+          "results": [
+            {
+              "key": "tools",
+              "param": "tools"
+            }
+          ]
+        },
+        {
+          "kind": "merge",
+          "id": "n_merge",
+          "name": "merge_loop",
+          "title": "Merge loop"
+        },
+        {
+          "kind": "llm_call",
+          "id": "n_llm",
+          "name": "llm_tools",
+          "title": "Model call",
+          "category": "llm",
+          "guard": true,
+          "messages": {
+            "kind": "key",
+            "key": "messages"
+          },
+          "tools": {
+            "kind": "key",
+            "key": "tools"
+          },
+          "results": [
+            {
+              "key": "messages",
+              "param": "reply"
+            },
+            {
+              "key": "calls",
+              "param": "tool_calls"
+            },
+            {
+              "key": "text",
+              "param": "text"
+            }
+          ],
+          "model": {
+            "kind": "key",
+            "key": "model"
+          }
+        },
+        {
+          "kind": "router",
+          "id": "n_route",
+          "name": "has_tool_calls",
+          "title": "Has tool calls",
+          "category": "python",
+          "guard": true
+        },
+        {
+          "kind": "call_tool",
+          "id": "n_tool",
+          "name": "call_tool",
+          "title": "Call tool",
+          "category": "tool",
+          "guard": true,
+          "source": null,
+          "tool": "",
+          "arguments": [],
+          "key": null,
+          "call": {
+            "kind": "key",
+            "key": "call"
+          },
+          "tools": {
+            "kind": "key",
+            "key": "tools"
+          },
+          "results": [
+            {
+              "key": "messages",
+              "param": "message"
+            }
+          ]
+        },
+        {
+          "kind": "assign",
+          "id": "n_answer",
+          "name": "answer",
+          "title": "Answer",
+          "category": "python",
+          "guard": true,
+          "lines": [
+            {
+              "key": "answer",
+              "value": {
+                "kind": "key",
+                "key": "text"
+              },
+              "text": "answer = text"
+            }
+          ]
+        },
+        {
+          "kind": "assign",
+          "id": "n_give_up",
+          "name": "give_up",
+          "title": "Give up",
+          "category": "python",
+          "guard": true,
+          "lines": [
+            {
+              "key": "answer",
+              "value": {
+                "kind": "lit",
+                "value": "No answer."
+              },
+              "text": "answer = \"No answer.\""
+            }
+          ]
+        },
+        {
+          "kind": "flow_final",
+          "id": "n_end",
+          "name": "end",
+          "title": "End"
+        }
+      ],
+      "edges": [
+        {
+          "from": "n_list",
+          "to": "n_merge"
+        },
+        {
+          "from": "n_merge",
+          "to": "n_llm"
+        },
+        {
+          "from": "n_llm",
+          "to": "n_route"
+        },
+        {
+          "from": "n_route",
+          "to": "n_answer",
+          "guard": {
+            "kind": "expr",
+            "id": "e_1",
+            "reads": [
+              "calls"
+            ],
+            "source": "not calls"
+          }
+        },
+        {
+          "from": "n_route",
+          "to": "n_tool",
+          "guard": {
+            "kind": "expr",
+            "id": "e_2",
+            "reads": [
+              "calls",
+              "round",
+              "max_rounds"
+            ],
+            "source": "calls and round < max_rounds"
+          }
+        },
+        {
+          "from": "n_route",
+          "to": "n_merge",
+          "guard": {
+            "kind": "expr",
+            "id": "e_3",
+            "reads": [
+              "calls",
+              "round",
+              "max_rounds"
+            ],
+            "source": "calls and round >= max_rounds"
+          }
+        },
+        {
+          "from": "n_tool",
+          "to": "n_merge"
+        },
+        {
+          "from": "n_answer",
+          "to": "n_end"
+        }
+      ],
+      "regions": [
+        {
+          "id": "r_loop",
+          "name": "loop",
+          "title": "Tool loop",
+          "nodes": [
+            "n_merge",
+            "n_llm",
+            "n_route",
+            "n_tool"
+          ],
+          "loop": {
+            "head": "n_merge",
+            "max_rounds": {
+              "kind": "key",
+              "key": "max_rounds"
+            },
+            "when_rounds_run_out": {
+              "kind": "key",
+              "key": "when_rounds_run_out"
+            },
+            "round_key": "round"
+          },
+          "catch": [
+            {
+              "types": [
+                "rounds-exhausted"
+              ],
+              "goto": "n_give_up",
+              "key": "error",
+              "region": null
+            }
+          ]
+        },
+        {
+          "id": "r_tools",
+          "name": "tool_calls",
+          "title": "Tool calls",
+          "nodes": [
+            "n_tool"
+          ],
+          "for_each": {
+            "items": {
+              "kind": "key",
+              "key": "calls"
+            },
+            "parallel": false,
+            "item_key": "call"
+          }
+        }
+      ],
+      "triggers": [],
+      "acts_as_one_step": true,
+      "answer": "answer"
+    }
+  ]
+}

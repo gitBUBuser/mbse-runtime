@@ -30,6 +30,10 @@ The rules (the spec is the contract suite, `contracts/`):
   are its runner's. A retry emits `step_retrying`, a clause that catches `error_caught` (and `region_cancelled`).
 - Breakpoints and stepping are the runtime's debug controller (`debug`): while it may hold a step, every step passes
   its gate right before it starts, and `node_started` goes out once it passed.
+- Loop and for_each regions are `loops.Regions`: a token that crosses one of their edges is handed to it (`_arrive`),
+  and it moves tokens with the helpers here. A token inside them carries its place (its rounds and items): the events
+  of its steps and control nodes name it (`path`, `round`, `rounds`, `item`), joins inside a region join only tokens of
+  the same place, and its writes are records like any. Activities without them take none of these paths.
 
 The runner calls `run_activity` and `compose` reuses the helpers below; keep their signatures.
 """
@@ -43,22 +47,25 @@ import logging
 import sys
 import time
 from collections import deque
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
-from mbse_runtime import context, failures, pipeline
+from mbse_runtime import context, failures, loops, pipeline
 from mbse_runtime import keys as keys_mod
-from mbse_runtime.context import RUN, NodeInfo, RunInfo
+from mbse_runtime.context import PLACE, RUN, NodeInfo, Place, RunInfo
 from mbse_runtime.errors import ParallelWriteError, ReadOnlyKeyError
 from mbse_runtime.graph import END, Activity, Catch, Control, Node
 from mbse_runtime.keys import Key
+from mbse_runtime.llm import trace
 
 if TYPE_CHECKING:
     from mbse_runtime.runtime import Runtime
 
 log = logging.getLogger("mbse_runtime.scheduler")
+
+FRAME_SILENT = ("run_started", "run_finished", "state", "flow")  # what a frame never sends (its steps are inner steps)
 
 ACTIVITY: context.FrameField[Activity | None] = context.FrameField("activity")
 """The activity whose run is current (its key table: the reducers a team or call helper writes through)."""
@@ -111,11 +118,13 @@ async def execute(
     entry: Sequence[str] | None = None,
     top: bool = False,
 ) -> dict[str, Any]:
-    """Runs `activity` as the run `run` (set as `RUN` while it runs; its resources are not closed here)."""
-    tokens = (RUN.set(run), ACTIVITY.set(activity))
+    """Runs `activity` as the run `run` (set as `RUN` while it runs; its resources are not closed here). The run starts
+    at no place: a call from a step inside a region carries that step's place in its run path instead."""
+    tokens = (RUN.set(run), ACTIVITY.set(activity), PLACE.set(None))
     try:
         return await _Run(rt, activity, run, top).go(state, entry)
     finally:
+        PLACE.reset(tokens[2])
         ACTIVITY.reset(tokens[1])
         RUN.reset(tokens[0])
 
@@ -233,12 +242,14 @@ class _Record:
 
 @dataclass(eq=False)
 class _Token:
-    """A flow of control: where it is, its own state, which forks it came out of and every write its state holds."""
+    """A flow of control: where it is, its own state, which forks it came out of, every write its state holds and its
+    place: the rounds and items of the loop and for_each regions it is in (`loops`), outermost first."""
 
     node: str
     state: dict[str, Any]
     lineage: Lineage = ()
     history: _History = field(default_factory=_History)
+    place: tuple[Any, ...] = ()
 
 
 @dataclass
@@ -249,6 +260,7 @@ class _Outcome:
     node: Node
     targets: list[str]
     region: str | None = None
+    caught: bool = False  # a clause caught its failure: the targets are the clause's handler
 
 
 class _Run:
@@ -266,18 +278,58 @@ class _Run:
         self.frame_sizes: dict[int, int] = {}  # frame -> total branch count, so completed forks collapse on join
         self.steps = 0  # steps started: the step limit counts these
         self.running: dict[asyncio.Future[_Outcome], _Token] = {}
-        self.queues: dict[str, dict[str, deque[_Token]]] = {}  # join -> incoming source -> its flows, first in first out
+        # (join, place) -> incoming source -> its flows, first in first out (a join inside a region: per round or item)
+        self.queues: dict[tuple[str, tuple[Any, ...]], dict[str, deque[_Token]]] = {}
         self.ended: list[_Token] = []
         self.final: _Token | None = None  # the token that reached an activity final
         self.cancelled: list[str] = []  # the node ids an activity final dropped
+        self.regions = loops.Regions(self)
+        # the routers of a frame report nothing (ids)
+        self.decisions = {n.id or n.name for n in activity.nodes if isinstance(n, Node) and n.decision} if run.frame is not None else set()
 
     # events -----------------------------------------------------------------------------------------------------
 
-    def _emit(self, kind: str, /, **data: Any) -> None:
+    def _emit(self, kind: str, /, *, at: Place | None = None, **data: Any) -> None:
+        """An event of this run. `at`: the place it happened at (a token's); default: the running step's (`PLACE`).
+        A frame (`RunInfo.frame`) is not a run: its steps report as inner steps of the acting step (`_emit_inner`)."""
+        place = at if at is not None else PLACE.get()
+        if self.run.frame is not None:
+            self._emit_inner(kind, place, data)
+            return
+        if place is not None:
+            data |= place.fields(self.run.path)
         self.events.emit(kind, run_path=self.run.path, activity=self.activity.name, **data)
 
-    def _emit_state(self, values: Mapping[str, Any], written: Iterable[str]) -> None:
-        self._emit("state", values={name: values[name] for name in sorted(written) if name in values})
+    def _emit_inner(self, kind: str, place: Place | None, data: dict[str, Any]) -> None:
+        """An event of a step of a frame: the shape of an inner step (`llm.trace.inner_where`: the place, the frame's
+        activity, the step, the frame it acts in). No `run_*`, `state` or `flow`, no `next` on a finished step, and a
+        router reports nothing."""
+        frame = self.run.frame
+        node = data.pop("node", None)
+        if frame is None or kind in FRAME_SILENT or (kind in ("node_started", "node_finished") and node in self.decisions):
+            return
+        data.pop("next", None)
+        if place is None:
+            where = trace.inner_where(frame.fields(), self.activity.name, node, self.run.path)
+        else:
+            where = trace.inner_where(
+                frame.fields(),
+                self.activity.name,
+                node,
+                place.path(self.run.path),
+                round_no=place.round,
+                rounds=place.rounds,
+                item=place.item,
+            )
+        self.events.emit(kind, **where, **data)
+
+    def _frame_tag(self) -> dict[str, Any]:
+        """`{"frame": ...}` on an event a frame's run sends (a `log`), else nothing."""
+        frame = self.run.frame
+        return {"frame": frame.fields()} if frame is not None else {}
+
+    def _emit_state(self, values: Mapping[str, Any], written: Iterable[str], *, at: Place | None = None) -> None:
+        self._emit("state", at=at, values={name: values[name] for name in sorted(written) if name in values})
 
     def _id(self, name: str) -> str:
         if name == END:
@@ -288,12 +340,14 @@ class _Run:
     # one run ----------------------------------------------------------------------------------------------------
 
     async def go(self, state: Mapping[str, Any], entry: Sequence[str] | None) -> dict[str, Any]:
-        values = input_state(self.keys, state)
+        values = keys_mod.start(self.keys, input_state(self.keys, state))  # initial values: no event of their own
         self.input = copy.deepcopy(values)
         if self.top:
             given = [name for name in state if name in self.keys]
             if given:
                 self._emit_state(values, given)
+            return await self._flow(entry)
+        if self.run.frame is not None:  # a frame is no run: nothing opens or closes it, and nothing debugs it
             return await self._flow(entry)
         self._emit("run_started", calls=list(self.run.calls), state=values)
         self.rt.debug.began(self.run.path)
@@ -323,6 +377,8 @@ class _Run:
             for index, name in enumerate(start):
                 lineage: Lineage = ((0, frozenset({index})),) if len(start) > 1 else ()
                 self._arrive(_Token(name, copy.deepcopy(self.input), lineage), name)
+            if self.regions.active:
+                await self.regions.settle()
             await self._loop()
             return self._finish()
         finally:
@@ -343,9 +399,14 @@ class _Run:
                     continue
                 del self.running[task]
                 outcome = task.result()
+                node = self._id(outcome.node.name)
+                if outcome.caught and outcome.token.place:  # its handler may lie outside the loops or for_each it ran in
+                    await self.regions.escape(outcome.token, node, outcome.targets[0])
                 if outcome.region is not None:
-                    await self._cancel_region(outcome)
+                    await self._cancel_region(outcome.region, outcome.token, node)
                 self._move(outcome.token, outcome.node.name, outcome.targets)
+                if self.regions.active:
+                    await self.regions.settle()
                 if self.final is not None:
                     break
 
@@ -356,22 +417,27 @@ class _Run:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _cancel_region(self, outcome: _Outcome) -> None:
-        region = next(r for r in self.activity.regions if r.name == outcome.region)
+    async def _cancel_region(self, name: str, catching: _Token, node: str) -> None:
+        """A try region's clause caught a failure (of step `node`, or of a loop or for_each): every other flow in the
+        region stops, in the catching flow's rounds and items when the region lies inside loops or for_each regions."""
+        region = next(r for r in self.activity.regions if r.name == name)
+        same = self.regions.same_pass(region, catching)
         dropped: set[str] = set()
         stopped = []
         for task, token in list(self.running.items()):
-            if token is not outcome.token and token.node in region.nodes:
+            if token is not catching and token.node in region.nodes and same(token.place):
                 dropped.add(self._id(token.node))
                 stopped.append(task)
         await self._stop_tasks(stopped)
-        for join, queues in self.queues.items():
-            if join in region.nodes:
+        for (join, place), queues in self.queues.items():
+            if join in region.nodes and same(place):
                 for queue in queues.values():
                     if queue:
                         dropped.add(self._id(join))
                     queue.clear()
-        self._emit("region_cancelled", node=self._id(outcome.node.name), region=region.name, cancelled=sorted(dropped))
+        if self.regions.active:
+            dropped |= await self.regions.cancel_inside(region, catching)
+        self._emit("region_cancelled", at=loops.where(catching.place), node=node, region=region.name, cancelled=sorted(dropped))
 
     # moving tokens ----------------------------------------------------------------------------------------------
 
@@ -379,11 +445,20 @@ class _Run:
         self._arrive(token, targets[0] if targets else END, source)
 
     def _arrive(self, token: _Token, name: str, source: str | None = None) -> None:
-        """The token reaches node `name` (from `source`): a step starts its task; a control node is passed at once."""
+        """The token reaches node `name` (from `source`): a step starts its task; a control node is passed at once. A
+        move across a loop's or for_each's edge is the region's (`loops.Regions.crossing`)."""
+        if self.final is not None:
+            return  # the run is over: nothing else starts
+        if self.regions.active and self.regions.crossing(token, name, source):
+            return
+        self._place(token, name, source)
+
+    def _place(self, token: _Token, name: str, source: str | None = None) -> None:
+        """The token is at node `name`, inside the regions its place names (the regions put it at a loop's head)."""
         if self.final is not None:
             return  # the run is over: nothing else starts
         if name == END:
-            self.ended.append(token)
+            self._end(token)
             return
         node = self.activity.by_name[name]
         token.node = name
@@ -392,39 +467,49 @@ class _Run:
             self.running[task] = token
             return
         out = self.activity.out.get(name, ())
+        at = loops.where(token.place)
         if node.kind == "fork":
-            self._flow_event(node, out)
+            self._flow_event(node, out, at)
             self.frames += 1
             frame = self.frames
             self.frame_sizes[frame] = len(out)
             for index, target in enumerate(out):
-                branch = _Token(target, copy.deepcopy(token.state), (*token.lineage, (frame, frozenset({index}))), token.history.fork())
+                lineage = (*token.lineage, (frame, frozenset({index})))
+                branch = _Token(target, copy.deepcopy(token.state), lineage, token.history.fork(), token.place)
                 self._arrive(branch, target, name)
         elif node.kind == "merge":
-            self._flow_event(node, out)
+            self._flow_event(node, out, at)
             self._arrive(token, out[0], name)
         elif node.kind == "join":
             self._join(token, node, source)
         elif node.kind == "flow_final":
-            self._flow_event(node, ())
-            self.ended.append(token)
+            self._flow_event(node, (), at)
+            self._end(token)
         else:  # activity_final
-            self._flow_event(node, ())
+            self._flow_event(node, (), at)
             self.final = token
 
-    def _flow_event(self, node: Control, targets: Iterable[str]) -> None:
-        self._emit("flow", node=node.id or node.name, kind=node.kind, next=[self._id(target) for target in targets])
+    def _end(self, token: _Token) -> None:
+        """A flow ends (a flow final, or no way on): its writes count at the end of the run, or of its round or item."""
+        if token.place:
+            self.regions.ended(token)
+        else:
+            self.ended.append(token)
+
+    def _flow_event(self, node: Control, targets: Iterable[str], at: Place | None = None) -> None:
+        self._emit("flow", at=at, node=node.id or node.name, kind=node.kind, next=[self._id(target) for target in targets])
 
     def _join(self, token: _Token, node: Control, source: str | None) -> None:
         sources = tuple(dict.fromkeys(self.activity.incoming.get(node.name, ())))
-        queues = self.queues.setdefault(node.name, {name: deque() for name in sources})
+        queues = self.queues.setdefault((node.name, token.place), {name: deque() for name in sources})
         queues[source if source in queues else sources[0]].append(token)
         target = self.activity.out[node.name][0]
+        at = loops.where(token.place)
         while all(queues.values()):
             heads = [queue[0] for queue in queues.values()]
             if len(heads) == 1 and not self._has_open_frame(heads[0].lineage):  # nothing open was forked: pass it on
                 queues[sources[0]].popleft()
-                self._flow_event(node, [target])
+                self._flow_event(node, [target], at)
                 self._arrive(heads[0], target, node.name)
                 continue
             shared = self._shared_frame(heads)
@@ -438,11 +523,11 @@ class _Run:
             ordered = self._ordered_history(heads)
             self._check_ordered(ordered)
             joined_lineage = self._joined_lineage(first.lineage[:cut], frame, branches)
-            joined = _Token(target, self._replay_ordered(ordered), joined_lineage, _History(ordered))
+            joined = _Token(target, self._replay_ordered(ordered), joined_lineage, _History(ordered), first.place)
             changed = [name for name in self.keys if joined.state.get(name) != first.state.get(name)]
-            self._flow_event(node, [target])
+            self._flow_event(node, [target], at)
             if changed:
-                self._emit_state(joined.state, changed)
+                self._emit_state(joined.state, changed, at=at)
             self._arrive(joined, target, node.name)
             if self.final is not None:
                 return
@@ -454,10 +539,16 @@ class _Run:
     def _joined_lineage(self, prefix: Lineage, frame: int, branches: frozenset[int]) -> Lineage:
         """Collapses a completed fork frame into a single marker so fork-join loops stay O(nesting depth)."""
         if len(branches) == self.frame_sizes.get(frame):
-            if prefix and prefix[-1][1] is _DONE:
-                return (*prefix[:-1], (frame, _DONE))
-            return (*prefix, (frame, _DONE))
+            return self._closed(prefix, frame)
         return (*prefix, (frame, branches))
+
+    @staticmethod
+    def _closed(prefix: Lineage, frame: int) -> Lineage:
+        """`prefix` with the fork `frame` closed after it: a closed marker, which sorts after every write of its branches
+        (it takes the place of a closed marker that ends `prefix`, so lineages stay O(nesting depth))."""
+        if prefix and prefix[-1][1] is _DONE:
+            return (*prefix[:-1], (frame, _DONE))
+        return (*prefix, (frame, _DONE))
 
     @staticmethod
     def _shared_frame(heads: Sequence[_Token]) -> tuple[int, frozenset[int]] | None:
@@ -475,9 +566,10 @@ class _Run:
 
     # records ----------------------------------------------------------------------------------------------------
 
-    def _write(self, token: _Token, label: str, update: Mapping[str, Any]) -> None:
+    def _write(self, token: _Token, label: str, update: Mapping[str, Any], goto: str | None = None) -> None:
         """Applies a step's update to its token's state as records. The one place a step's writes (its result, a caught
-        error's key) reach the state, so the one place that refuses a write to a read-only key (an `in` parameter)."""
+        error's key) reach the state, so the one place that refuses a write to a read-only key (an `in` parameter).
+        `goto`: a caught error's handler (where the flow goes next; see `loops.Regions.check_write`)."""
         for name in update:
             key = self.keys.get(name)
             if key is not None and key.read_only:
@@ -485,6 +577,8 @@ class _Run:
                     f"step {label!r} wrote {name!r}, an in parameter of the activity: in parameters are read-only. "
                     "Assign it to a new local and write that."
                 )
+        if token.place:
+            self.regions.check_write(token, label, update, goto)
         for name, value in update.items():
             record_id = len(self.records)
             self.records.append(_Record(record_id, token.lineage, name, value, label))
@@ -565,30 +659,87 @@ class _Run:
         if self.final is not None:
             tokens.append(self.final)
             dropped = {self._id(token.node) for token in self.running.values()}
-            for join, queues in self.queues.items():
+            for (join, _), queues in self.queues.items():
                 if any(queues.values()):
                     dropped.add(self._id(join))
+            if self.regions.active:
+                dropped |= self.regions.parked()
             self.cancelled = self.run.cancelled = sorted(dropped)
         else:
-            for join, queues in self.queues.items():
-                waiting = [queue for queue in queues.values() if queue]
-                if waiting:
-                    node = self.activity.by_name[join]
-                    message = f"join '{node.label}' never fired: {len(waiting)} of {len(queues)} flows arrived"
-                    log.warning(message)
-                    self.events.emit("log", run_path=self.run.path, level="warning", message=message)
-                    for queue in waiting:
-                        tokens.extend(queue)
+            tokens.extend(self._take_waiting(lambda place: True))
         ordered = self._ordered_history(tokens)
         self._check_ordered(ordered)
         return self._replay_ordered(ordered)
 
+    def _take_waiting(self, inside: Callable[[tuple[Any, ...]], bool]) -> list[_Token]:
+        """The flows left in the queues of joins at the places `inside` accepts, taken out: those joins never fire (a
+        warning each), and their flows count as ended."""
+        tokens: list[_Token] = []
+        for join, place in [key for key in self.queues if inside(key[1])]:
+            queues = self.queues.pop((join, place))
+            waiting = [queue for queue in queues.values() if queue]
+            if waiting:
+                node = self.activity.by_name[join]
+                message = f"join '{node.label}' never fired: {len(waiting)} of {len(queues)} flows arrived"
+                log.warning(message)
+                self.events.emit("log", run_path=self.run.path, **self._frame_tag(), level="warning", message=message)
+                for queue in waiting:
+                    tokens.extend(queue)
+        return tokens
+
+    def _drop_waiting(self, inside: Callable[[tuple[Any, ...]], bool]) -> set[str]:
+        """Drops the flows waiting at joins at the places `inside` accepts; returns those joins' ids."""
+        dropped: set[str] = set()
+        for join, place in [key for key in self.queues if inside(key[1])]:
+            if any(self.queues.pop((join, place)).values()):
+                dropped.add(self._id(join))
+        return dropped
+
+    # regions ----------------------------------------------------------------------------------------------------
+
+    def _copy(self, token: _Token, lineage: Lineage) -> _Token:
+        """A new flow from `token`: a copy of its state, its history so far, the given lineage (`loops`: an item)."""
+        return _Token(token.node, copy.deepcopy(token.state), lineage, token.history.fork(), token.place)
+
+    def _gather(self, tokens: Sequence[_Token], drop: Callable[[int, str], bool] | None = None) -> _Token:
+        """One flow from the flows that finished in one round or item, or from a parallel for_each's items (`loops`), as
+        a join makes one: the replay of their writes in scope-tree order (ParallelWriteError as at a join), without the
+        records `drop(record id, key)` takes out (a for_each's own keys)."""
+        if len(tokens) == 1 and drop is None:
+            return tokens[0]
+        ordered = self._ordered_history(tokens)
+        if drop is not None:
+            records = self.records
+            ordered = [record for record in ordered if not drop(record, records[record].key)]
+        self._check_ordered(ordered)
+        return _Token(tokens[0].node, self._replay_ordered(ordered), self._gathered_lineage(tokens), _History(ordered), tokens[0].place)
+
+    @staticmethod
+    def _gathered_lineage(tokens: Sequence[_Token]) -> Lineage:
+        """The lineage of the flow `_gather` makes: the lineage the flows share, with the first fork they split at closed
+        (as a join closes it), so the gathered flow's later writes sort after everything their branches wrote."""
+        lineages = [token.lineage for token in tokens]
+        first = lineages[0]
+        common = 0
+        while common < len(first) and all(common < len(other) and other[common] == first[common] for other in lineages[1:]):
+            common += 1
+        prefix = first[:common]
+        beyond = [lineage[common][0] for lineage in lineages if len(lineage) > common]
+        if not beyond:
+            return prefix
+        return _Run._closed(prefix, max(beyond))  # the latest fork: a closed marker of it sorts after every frame at this depth
+
     # one step ---------------------------------------------------------------------------------------------------
 
     async def _task(self, token: _Token, node: Node) -> _Outcome:
-        """One step of one token, through the step pipeline (`pipeline.LAYERS`): the scheduler only moves tokens."""
+        """One step of one token, through the step pipeline (`pipeline.LAYERS`): the scheduler only moves tokens. A step
+        inside regions runs at its token's place (`PLACE`, in this task's own context): its events and the runs it
+        starts name it."""
+        if token.place:
+            PLACE.set(token.place[-1].where)
         step = await pipeline.run_step(self, pipeline.Step(token, node))
-        return _Outcome(token, node, step.targets, step.clause.region if step.clause is not None else None)
+        clause = step.clause
+        return _Outcome(token, node, step.targets, clause.region if clause is not None else None, clause is not None)
 
     def _error_update(self, node: Node, clause: Catch, error: BaseException, attempts: int) -> dict[str, Any]:
         if clause.key and clause.key in self.keys:
@@ -596,17 +747,29 @@ class _Run:
             return keys_mod.write_entry(self.keys, clause.key, value)
         return {}
 
-    def _finished(self, node: Node, keys: list[str], error: BaseException | None, started: float, after: Sequence[str] = ()) -> None:
-        """`node_finished`; `next`: where the token goes on to (the IDE lights the edges taken), "__end__" for its end."""
+    def _finished(
+        self,
+        node: Node,
+        keys: list[str],
+        error: BaseException | None,
+        started: float,
+        after: Sequence[str] = (),
+        report: Mapping[str, Any] | None = None,
+    ) -> None:
+        """`node_finished`; `next`: target node ids the flow advances to ("__end__" for its end);
+        then what the step reported (`pipeline.report`), its fields that are set. Inside a frame a step's reported
+        `error` is a failure it went on from (a tool failure its model is told of), as an inner step reports it."""
         goes = [self._id(target) for target in dict.fromkeys(after)] or ([END] if error is None else [])
-        self._emit(
-            "node_finished",
-            node=node.id or node.name,
-            keys=keys,
-            error=str(error) if error is not None else None,
-            duration=time.perf_counter() - started,
-            next=goes,
-        )
+        told = (report or {}).get("error") if self.run.frame is not None else None
+        data: dict[str, Any] = {
+            "node": node.id or node.name,
+            "keys": keys,
+            "error": str(error) if error is not None else told,
+            "duration": time.perf_counter() - started,
+            "next": goes,
+        }
+        data |= {name: value for name, value in (report or {}).items() if value is not None and name not in data}
+        self._emit("node_finished", **data)
 
     async def _route(self, node: Node, token: _Token) -> list[str]:
         """Where the step's token goes on: its edge, or its route's choice on the token's new state."""

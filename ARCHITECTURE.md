@@ -49,7 +49,8 @@ python -m <pkg> [activity]
 
 **1. Startup.** The package's `__main__.py` hands the package name to `cli.main`, which calls `ir.load.load`: it reads
 `model.json`, checks it against `ir/schema.json` (`IrError` lists every problem; exit 1), builds each step through
-`handlers.HANDLERS[kind]` and returns the `Manifest`. With `--code scripted` (the dry run) user code is never imported.
+the loader's handler registry (`handlers.HandlerRegistry`, kind -> builder; one per `Runtime`: `Runtime.handlers`, passed as
+`ir.load.load(..., handlers=rt.handlers)`; a load without one gets a fresh registry of the built-in kinds) and returns the `Manifest`. With `--code scripted` (the dry run) user code is never imported.
 Importing the package runs nothing. `cli.parse` turns the command line into a `RuntimeConfig`: the activity, `--model`,
 `--max-llm-calls`, `--config`, a snapshot of the environment, the package's folder (its mbse.toml) and the webhook port
 8765. Nothing is written back to `os.environ`. `cli.run` sets up logging, imports LiteLLM before the event loop starts
@@ -63,7 +64,7 @@ hands the runtime the model's LLM tables (`rt.llm.configure`), the MCP servers (
 time trigger, and `on_event` on a queue for an event trigger: a webhook path registered with `rt.webhooks`, a signal
 from `rt.signals`, a file watcher, or a resource subscription or poll. With any webhook path registered it serves
 `rt.webhooks` as a task, and it `supervise`s each activity's jobs. With the IDE attached (`--ide`) it also fills
-`rt.fire` (node id -> what ⚡ Fire does). The IDE's commands arrive on the channel's reader task, on the loop, and
+`rt.fire` (node id -> `fire` command handlers). The client's commands arrive on the channel's reader task, on the loop, and
 `ide.command` runs each one (`fire`, `answer`, `resume`, `stop`). An activity that is only called by other
 activities gets a runner but no jobs. A plain program (`Manifest.plain`: one activity, no triggers or waits) is one
 unannounced run.
@@ -94,7 +95,23 @@ per entry; a token carries its own state, its lineage (the forks it came out of)
 
 The run ends when no step runs and no token can move (tokens left in a join's queues count as ended, with a warning).
 `max_steps` is counted per run by the pipeline's `step_limit` layer: every step that starts counts one (a router too; a
-control node and a retry never). The step that would start beyond it raises `StepLimitError`, outside every clause.
+control node and a retry never), in every round of a loop region and every item of a for_each region (the region, its
+rounds and its head never count). The step that would start beyond it raises `StepLimitError`, outside every clause.
+
+**Loop and for_each regions** (`loops.py`, `graph.Region.loop` / `for_each`). A region of an activity may repeat its
+body: a loop one round after the other (entered at its head merge; an edge back to the head is the next round, an edge
+that leaves is its way out), a for_each once per item of a list (one after the other, or side by side as the branches of
+one fork, at most `concurrency` at once). The scheduler hands a flow to `loops.Regions` when it crosses a region's edge
+(`crossing`) and lets the regions settle after each move (`settle`): a round or item ends once none of its flows runs a
+step, its flows are gathered as a join gathers them, and the next round or item starts, or the flow goes on at the way
+out. A flow inside regions carries its place (`context.Place`: `loop#2`, `tool_calls[0]`), which its steps' events
+report (`path`, `round`, `rounds`, `item`) and where the runs and agent turns it starts begin; a place is never a run.
+When the last round goes back, `when_rounds_run_out` decides: `fail` raises `RoundsExhausted` (category
+`rounds-exhausted`) through the region's own clauses, `return_last` logs a `warn_rounds` warning and goes on. A for_each's
+own keys (`item_key`, `index_key`, `locals`) are the item's: their writes are dropped from the replay when the for_each
+ends, so they hold what they held before; in a parallel for_each they are the only plain keys a step may write
+(`check_write` at run time, `ir/regions.check_parallel_writes` at load). The round count (`Rounds`, the `max_rounds`
+check and default, the `ran_out` warning) is one implementation that an agent's tool loop (`llm/agent.py`) shares.
 
 Every step goes through the same pipeline (`pipeline.LAYERS`). Each layer wraps the ones below it (`await inner()`),
 so a layer sees both the way in and the way out:
@@ -166,7 +183,7 @@ is part of its step.
 
 **8. An LLM call** (`llm/agent.py` -> `llm/engine.py`). The agent handler (`handlers/agent.py`) calls `call_llm`,
 `call_llm_with_tools` or `call_llm_structured`. Those build OpenAI-shaped messages (the instructions as `system`, the
-data as JSON in the user message) and call `engine.invoke`:
+data as JSON in the user message) and call `engine.invoke`, the agents' form of `engine.call`, the one model call:
 
 - `budget.starting` counts the call, or raises once a budget is used up;
 - the agent's model chain is worked out: a bound model, then `mbse.toml`, then the model's own, then the default;
@@ -174,13 +191,35 @@ data as JSON in the user message) and call `engine.invoke`:
 - a provider failure that matches the agent's fallback triggers prints the switch line and tries the next model;
 - `budget.done` adds the usage and emits `llm_usage`.
 
-The tool loop makes at most `max_tool_rounds` model calls. Each tool call goes through the `before_tool` hook, then
+The tool loop makes at most the agent's own `max_rounds` model calls (else the layer's `max_tool_rounds`, default 10). A
+model call's `max_tokens` is the agent's own `max_output_tokens`, else 16000; its `timeout` is the agent's own `timeout_s`,
+else `MBSE_LLM_TIMEOUT`, else 120 seconds; the agent's `provider_options` win over both. The defaults are one table,
+`llm/defaults.py`. With the agent's
+`strict_schema`, a structured answer's schema is sent in strict mode, in the shape strict providers need
+(`llm.schema.strict`: every field required, no other fields, no defaults).
+A team lead's own calls read none of these. Each tool call goes through the `before_tool` hook, then
 the tool gate, which may ask a person, then `ToolSpec.ainvoke`. A `@tool` function and an activity called as a tool
 check the model's arguments the same way, `toolspec.check_arguments` (`jsonschema` against the tool's `parameters`, no
 coercion); `tools.py` writes a `@tool`'s schema from its type hints itself, so pydantic is not a runtime dependency (a
 pydantic model parameter still works when the user installed it: its `model_json_schema` / `model_validate` are used
 duck-typed). A tool failure, a mismatched argument too, goes back to the model as text, unless the tool is listed in
-`failing_tools`. MCP tools use one session per server per top-level run.
+`failing_tools`. MCP tools use one session per server per top-level run. An agent turn reports its tool listing, model calls, tool calls and round-exhaustion warning as frame-tagged inner events (`llm/trace.py`, `protocol/PROTOCOL.md` 3.5) without firing node hooks or holding at debug gates; the `llm_usage` of a model call inside one carries that inner step's `frame` and `path`.
+
+The same parts are steps of their own, for a model that builds its agent from them:
+
+- `list_tools` (`handlers/list_tools.py`) lists tools as an agent does (`handlers/toolset.py`: capability and activity
+  tools, then the MCP servers' tools) and writes them as tool handles (`llm/handles.py`): JSON values that only the
+  run's `list_tools` steps make, checked wherever they are used.
+- `llm_call` (`handlers/llm_call.py`) makes one model call through `engine.call` with its messages from data
+  (`llm/messages.py`: the state's message shape, or OpenAI's; on the wire, each message's parts joined with a blank
+  line, as the agent's text) and its options (`tool_choice`, `temperature`, `max_tokens`, ...), which reach the client
+  through `llm.protocol.in_flight()`. It writes the reply, its text, its tool calls, why it stopped, the structured
+  fields, the usage, the model that answered and the reasoning text, as its `results` name them. It never runs a tool.
+- `call_tool` with a tool handle (`handlers/tool_call.py`) runs one tool call through `llm/tool_call.py`, the one
+  implementation the agent's tool loop uses (hook, gate, the texts the model is told), and writes the result and the tool
+  message. A `call_tool` step without a handle calls its tool as before, without the hook or the gate.
+
+The model calls and the approvals act for `context.acting_step()`, today the running step.
 
 **9. Shutdown** (`cli.run`). A runner sets `done` after `MBSE_MAX_RUNS` runs, and `supervise` cancels its
 remaining trigger jobs (a listener would wait forever). Without `MBSE_MAX_RUNS`, a triggered program runs until it is
@@ -210,39 +249,60 @@ caught: it interrupts a shutdown that hangs (a sync step still running in its th
 - **`runtime.py`**: the container, `Runtime`: what it owns, `activate`, `run_program`, `load`, the overrides listed at the
   first run. **`config.py`**: `RuntimeConfig`, every value from the command line, the environment and its default.
 - **`ir/`**: the IR loader. `schema.json` (the contract), `load.py` (validate, compile, `Manifest`; ids to names, routes
-  from guarded edges, triggers, LLM tables), `values.py` (ValueRef: `key`, `lit`, `expr` compiled once), `text.py`
-  (`{{key}}` placeholders), `code.py` (the user-code provider, one interface with two implementations: live imports the
+  from guarded edges, triggers, LLM tables), `values.py` (ValueRef: `key`, `lit`, `expr`, `calc`, `prompt_file`,
+  `record_from_keys`, compiled once), `calc.py` (the pure calculations `template` and `compose_messages`), `text.py`
+  (`{{key}}` / `{{Block.prop}}` placeholders, filled by `expand` in one pass: a filled value is never expanded again), `code.py` (the user-code provider, one interface with two implementations: live imports the
   user's `steps` / `capabilities` modules; scripted, `MBSE_CODE=scripted`, never imports them and answers from the dry run's data).
-  **`handlers/`**: one builder per node kind, `build(node, load) -> fn`, registered in `handlers/__init__.py`; a handler
-  returns only the keys it writes. **A new node kind is a schema entry, a handler and one registry line.**
+  **`handlers/`**: one builder per node kind, `build(node, load) -> fn`, registered in `handlers/__init__.py` (`builtin_kinds`; `HANDLERS` is the immutable view of those built-ins, and
+  `Runtime.handlers.register(kind, builder)` adds an embedder's own kind; a kind registered twice is `DuplicateKindError`); a handler
+  returns only the keys it writes. `team.py` imports the worker handlers (`handlers.agent`, `handlers.call`) directly, not through the
+  registry, so replacing the "call" kind does not change team workers. **A new node kind is a schema entry, a handler and one registry line.**
+  **Read-only kinds:** a step function marked `@reads_only` never changes, nor hands to user code, a value of the state it gets,
+  so `pipeline.work` runs it on the token's own state and deep-copies its update instead (a tool loop no longer copies the whole
+  `messages` list for every model call and tool call). The flagged kinds are `pass`, `router`, `wait`, `approval`, `read_resource`,
+  `get_prompt`, `list_tools`, `llm_call` and `call_tool` (handle form). `call` is not flagged: `compose.call` hands the callee the
+  caller's own state objects (shared keys, `key` arguments), so the step keeps its copy. A step that holds a ValueRef of kind `expr`
+  anywhere (nested ones too) is never flagged at load: expressions are user code and get the state itself.
+  `tests/test_reads_only.py` runs every flagged kind and pins the list.
+  **Call boundary type checks** (`typecheck.py`): a `call` step's arguments and results are checked against the callee key's declared
+  type (`Key.type`); a key with no type, `Any`, or text that is not a type is never checked, a named type is checked as a dict only.
+  A mismatch is `CallTypeError` (category `python`). Setting `checks.call_types` / `MBSE_CHECK_CALL_TYPES`: `error` (default) | `warn`
+  (a warning `log` event) | `off`. Map, team and as-tool calls are not checked yet.
 - **`program.py`**: the `Manifest`, `ActivityPlan` and the triggers (`Every`, `After`, `Webhook`, `OnSignal`,
   `FileChanged`, `ResourceChanged`), and `run`: the wiring. **`cli.py`**: the command line.
 - **`graph.py` / `keys.py`**: the description: steps (`Node`), control nodes (`Control`: fork, join, merge, flow
-  final, activity final), every edge, routes for decisions, try regions (`Region`). `Activity.__post_init__` refuses
+  final, activity final), every edge, routes for decisions, try, loop and for_each regions (`Region`, `Loop`, `ForEach`;
+  `Activity.scopes` / `around` / `gates` derive where each region is entered and left). `Activity.__post_init__` refuses
   implicit forks, merges, joins and decisions; a `Key` carries its reducer (`last`, `append`, `merge`), `window`,
-  `per_run` and `shared`.
+  `per_run`, `shared`, `read_only` and its `initial` value (computed by `keys.start` when a run, call or frame starts,
+  after the arguments).
 - **`scheduler.py`**: token flow only: tokens, forks, joins (replay in branch order), merges, finals, region
-  cancellation, the end of a run. It hands every step to the pipeline.
+  cancellation, the end of a run. It hands every step to the pipeline, and a flow that crosses a loop's or for_each's
+  edge to **`loops.py`** (`Regions`: rounds, items, places, the policies when rounds run out; `Rounds` / `ran_out`, the
+  round count the agent's tool loop shares).
 - **`pipeline.py`**: how one step runs, as `LAYERS` (step limit → debug gate → state event → hooks → node_finished /
   error_caught → catch → route → commit → retry → work → requirements). **A cross-cutting feature is one more layer**:
   checkpointing, tracing, cost caps.
 - **`context.py`**: one `Frame` record per context (the runtime, run, node, activity, map item, bound models,
-  structured usage) in one context variable; `CURRENT`, `RUN`, `NODE`, `ACTIVITY`, ... are `FrameField` views of it.
+  structured usage, the model call in flight, the inner step that runs) in one context variable; `CURRENT`, `RUN`, `NODE`, `ACTIVITY`, ... are `FrameField` views of it.
   **A new per-run capability is one more field**. `RunResources`.
 - **`compose.py`**, **`runner.py`** (`ActivityRunner`, the triggers' jobs, `SignalBus`),
   **`approvals/`** (`broker`, `channels`, `console`, `tokens`, `audit`) + **`webhooks.py`** (one HTTP server per
   runtime, for webhook triggers and approval answers).
 - **`llm/`**: `config.py` the `LlmLayer` (the model's tables, the client, which model an agent runs on), `clients.py`
   picks the client from `MBSE_LLM`: `live` = LiteLLM, `fake` = the `MBSE_FAKE_LLM` script, else the scripted client
-  (dry-run answers) or echo (`offline.py`); `agent.py` has the tool loop, `gate.py` the tool approvals, `budget.py`
-  the budgets and the concurrency limit.
+  (dry-run answers) or echo (`offline.py`); `engine.py` the one model call, `agent.py` the agent helpers and the tool
+  loop, `tool_call.py` the one tool call, `gate.py` the tool approvals, `messages.py` messages as data, `handles.py`
+  tool handles, `defaults.py` the call defaults, `trace.py` inner step events, `budget.py` the budgets and the
+  concurrency limit.
 - **`mcp.py`**: the `McpManager`, sessions, and offline stubs that return the dry run's strings.
 - **`tools.py` / `toolspec.py`**: `@tool` and `ToolSpec`, the one shape of a tool the agent's tool loop calls (a `@tool`
   function, an activity called as a tool, an MCP tool, a scripted one). `toolspec.check_arguments` checks the model's
   arguments against the tool's JSON Schema.
 - **The dry run's parts** (it is this runtime offline): `offline.py` (the dry-run answers from `offline.json` and the
-  scripted code / LLM / MCP), `clock.py` (the virtual clock: waits jump to the next timer), `debug.py` (breakpoints and
-  stepping: the gate in the pipeline), `warm.py` (a warm process the IDE loads programs into). Protocol: `protocol/PROTOCOL.md` §7.
+  scripted code / LLM / MCP; `compile_line` / `compile_entries` read a step's replies, `Offline.script_for` finds whose
+  replies a model call takes), `clock.py` (the virtual clock: waits jump to the next timer), `debug.py` (breakpoints and
+  stepping: the gate in the pipeline), `warm.py` (a warm process that loads programs over the channel). Protocol: `protocol/PROTOCOL.md` section 7.
 - **`failures.py` / `errors.py`**: error categories, `catches` (clause and retry matching), `StepLimitError`,
   `ParallelWriteError`.
 - **Executors** (`runtime.py`, `context.run_sync`): a runtime owns two `ThreadPoolExecutor`s, created on first use and shut
@@ -286,7 +346,7 @@ this runtime as a wheel and asks for `mbse-runtime>=0.2,<0.3`; `model.json` carr
 refuses another one.
 
 **One runtime, no module-level state**. Everything the old module globals held belongs to a `Runtime`:
-the ⚡ Fire table, the runners and the stopped runs, the approval broker with its HMAC secret (tokens die with the
+the `fire` handler table, the runners and the stopped runs, the approval broker with its HMAC secret (tokens die with the
 runtime), the settings and their overrides, the hooks module, the event sinks, the LLM tables, client and budget totals,
 the MCP connections, the webhook routes and server, the signal listeners, the requirement results. Two runtimes in one
 process share nothing (`tests/test_runtime.py`), and each test builds its own (`tests/conftest.py`). Infrastructure is
@@ -301,8 +361,8 @@ offline run prints each override once as `[settings] <line>` on stderr; a live r
 instead. A model bound from data (`llm.bind_model`) lives in a context variable, so it holds for the rest of that
 agent step's task only.
 
-**Events never go to stdout.** stdout carries the final JSON states, stderr everything meant for people; the IDE shows
-both in its Run Log, so a stray `print()` in a step ends up there. Events go over the IDE channel or into the events
+**Events never go to stdout.** stdout carries the final JSON states, stderr everything meant for people; a host client
+typically surfaces both as log output, so a stray `print()` in a step ends up there. Events go over the IDE channel or into the events
 file. Each is encoded once and put on every wire's bounded queue (10,000 lines or 64 MiB), which a writer task drains:
 a slow IDE loses events that are not essential (a `log` event counts them), never the run's time. Internal sinks
 run inline (keep them quick); user sinks and sync hooks run on the hook executor, so a slow `on_event` or `on_node_end`
@@ -331,7 +391,15 @@ branches never see each other's writes before a join.
 - `RunBudgetExceeded` subclasses `BudgetExceeded`, so the order of the `except` clauses in `ActivityRunner.run` and
   `main` matters.
 - `on_node_start` and `on_node_end` hooks fire in nested runs and for team workers, and so do node events (under the
-  nested run's path). The IDE shows them but never follows them.
+  nested run's path). Clients can inspect nested runs independently of the root run.
+- A call to an activity with `acts_as_one_step` opens a frame (`context.ActingFrame`), not a nested run: no `on_run_start`
+  / `on_run_end` fire for it, and its inner steps fire `on_node_start` / `on_node_end` only when `hooks.py` sets
+  `INNER_STEPS = True`. The acting step (`context.acting()`) is the nearest enclosing step whose activity does not act
+  as one step; its state, run path, place, model budgets and usage serve the frame. `llm/trace.py` builds the inner
+  event shape for frames and for an agent's synthesized turn alike. A model call in a frame takes the acting step's
+  `mbse.toml` extras and settings under its own (`LlmLayer.extra_for` / `call_settings`), and a region's warning or
+  failure in a frame names the acting step. `tests/test_standard_agent.py` holds the two shapes to each other: an agent
+  turn written as such an activity against the «agent» step, request for request and event for event.
 
 ## Where to Look First
 
@@ -344,7 +412,7 @@ branches never see each other's writes before a join.
    per-run reset, the budget stop, the exit code.
 4. **`approvals/broker.py`, `ask`**: a run that seems to hang is usually waiting here. Set `MBSE_APPROVAL=yes` (or another
    answer) to answer every question at once.
-5. **`llm/engine.py`, `invoke`**, with `llm/agent.py`: model choice, fallbacks, budgets and the tool loop.
+5. **`llm/engine.py`, `call`** (`invoke` for the agents), with `llm/agent.py`: model choice, fallbacks, budgets and the tool loop.
    `MBSE_LLM=fake` with an `MBSE_FAKE_LLM` script replays agent turns offline.
 
 Set `MBSE_TIME_SCALE=0` to skip every wait, and `MBSE_LOG_LEVEL=DEBUG` to see the runtime's own logging.

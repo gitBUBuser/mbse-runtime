@@ -14,7 +14,7 @@ from typing import Any
 
 from mbse_runtime import context
 from mbse_runtime import keys as keys_mod
-from mbse_runtime.handlers import LoadContext, StepFunction
+from mbse_runtime.handlers import LoadContext, StepFunction, reads_only
 from mbse_runtime.ir.values import compile_value
 
 
@@ -36,9 +36,10 @@ def build_wait(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         signal, node_id, key = node["signal"], node["id"], node.get("key")
         keys = load.keys
 
+        @reads_only
         async def wait_for_signal(state: Mapping[str, Any]) -> dict[str, Any]:
             rt = context.runtime()
-            rt.events.emit("waiting", node=node_id, signal=signal)
+            rt.events.emit("waiting", node=node_id, signal=signal, **context.placed())
             payload = await rt.signals.next(signal)
             return keys_mod.write_entry(keys, key, payload)
 
@@ -46,12 +47,14 @@ def build_wait(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     if event == "time":
         seconds = float(node["seconds"])
 
+        @reads_only
         async def wait_for_time(state: Mapping[str, Any]) -> dict[str, Any]:
             await context.runtime().clock.sleep(seconds)
             return {}
 
         return wait_for_time
 
+    @reads_only
     async def no_wait(state: Mapping[str, Any]) -> dict[str, Any]:
         return {}
 

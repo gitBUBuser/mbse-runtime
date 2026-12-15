@@ -2,9 +2,10 @@
 """«agent»: one LLM turn, compiled once from an `AgentConfig`.
 
 In order:
-1. the instructions (`prompts/<activity>/<step>.md`): `{{key}}` tokens of the activity's keys filled one after the other,
-   then `{{Block.prop}}` tokens with the block's value as Python `str()`; instructions from data (`instructions_from`)
-   replace them when they give a non-blank text, and then every `{{key}}` of the activity is filled in one pass;
+1. the instructions (`prompts/<activity>/<step>.md`): `{{key}}` tokens of the activity's keys and `{{Block.prop}}`
+   tokens (the block's value as Python `str()`) filled in one pass (`ir.text.expand`: a filled value is never expanded
+   again); instructions from data (`instructions_from`) replace them when they give a non-blank text, and then only
+   its `{{key}}` tokens are filled, in one pass;
 2. a model from data (`model_from`): `bind_model(<node id>, text.strip())` ("" = its own);
 3. the context (every agent has an explicit list): system = the non-data entries with role system,
    user = role user plus data, split at the first data entry into the text before and after the data. Several MCP
@@ -12,33 +13,35 @@ In order:
    prompt functions run one after the other in a worker thread. Parts that say nothing are left out; parts join with a
    blank line; a resource part is `# Resource <uri template>\\n<text>`. Data: none -> no data section; an entry
    without keys -> the whole state; else those keys (the activity's key order), a missing one as null;
-4. the tools: capability tools (the code provider's `tool`), activities as tools, then the MCP servers' tools;
-5. the model call: plain, structured, with tools, or with tools then structured (the draft);
+4. the tools: capability tools (the code provider's `tool`), activities as tools, then the MCP servers' tools
+   (`handlers.toolset`, as a `list_tools` step lists them);
+5. the model call: plain, structured, with tools, or with tools then structured (the draft); the tool listing, every
+   model call and every tool call is reported as an inner step of the turn (`llm/trace.py`: frame-tagged node events);
 6. the writes: the answer to the plain key, or each pin's field to its key (an append key gets one item); the
    answer for the requirement checks goes to `pipeline.set_output` (structured without tools: the first field).
 
 Interfaces for the team handler: `turn(config, load, title=, node_id=)` (an agent worker's turn) and
-`instructions(config, load, title=)` (a lead's persona and instructions as one text).
+`instructions(config, load, title=)` (a lead's instructions and persona as one text, the instructions first).
 """
 
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from mbse_runtime import compose, context, mcp, pipeline
+from mbse_runtime import context, mcp, pipeline
 from mbse_runtime import keys as keys_mod
 from mbse_runtime.handlers import LoadContext, StepFunction
-from mbse_runtime.handlers.capability import capability_tool
-from mbse_runtime.ir.text import PLACEHOLDER, URI_PARAMETER, block_references, bound_text, filler, uri_filler
+from mbse_runtime.handlers.toolset import tool_lister
+from mbse_runtime.ir.text import URI_PARAMETER, bound_text, expand, uri_filler
 from mbse_runtime.ir.values import compile_value
 from mbse_runtime.llm import agent as llm
 from mbse_runtime.llm.config import bind_model
-from mbse_runtime.toolspec import ToolSpec, check_arguments
+from mbse_runtime.llm.trace import Trace
+from mbse_runtime.llm.trace import step as traced
 
 State = Mapping[str, Any]
 Text = Callable[[State], str]
@@ -63,49 +66,38 @@ def persona_text(persona: Mapping[str, str] | None) -> str:
 
 
 def instructions(config: Mapping[str, Any], load: LoadContext, *, title: str) -> Text:
-    """Persona and instructions as one text, placeholders filled (a team lead's prompt: `PERSONA + prompt`)."""
+    """Instructions and persona as one text, placeholders filled (a team lead's prompt: `prompt + PERSONA`).
+
+    The instructions come first, as they open an agent's system message.
+    """
     persona = persona_text(config.get("persona"))
-    head = persona + "\n\n" if persona else ""
-    text = _instructions(config, load, title=title)
-    return lambda state: head + text(state)
+    text = prompt_text(config, load, title=title)
+    return lambda state: "\n\n".join(part for part in (text(state), persona) if part)
 
 
-def _instructions(config: Mapping[str, Any], load: LoadContext, *, title: str) -> Text:
+def prompt_text(config: Mapping[str, Any], load: LoadContext, *, title: str) -> Text:
     raw = load.prompts(config["instructions"]) if config.get("instructions") else ""
-    fill = filler(raw, load.keys)
     allocated = set(config.get("blocks") or ())  # only the blocks allocated to this agent fill its {{Block.prop}} tokens
-    blocks = _block_fills(raw, [b for b in load.model.get("blocks") or () if b["id"] in allocated])
+    blocks = _blocks([b for b in load.model.get("blocks") or () if b["id"] in allocated])
     bound = config.get("instructions_from")
     from_data = compile_value(bound, load.expressions, where=f"{title}: instructions from data") if bound else None
-    if not blocks and from_data is None:
-        return fill
     keys = frozenset(load.keys)
 
     def text(state: State) -> str:
-        prompt = fill(state)
-        for token, value in blocks:
-            prompt = prompt.replace(token, value)
-        if from_data is not None:
-            prompt = bound_text(from_data(state)) or prompt
-            prompt = PLACEHOLDER.sub(lambda m: str(state.get(m.group(1), "")) if m.group(1) in keys else m.group(0), prompt)
-        return prompt
+        data = bound_text(from_data(state)) if from_data is not None else None
+        if data is not None:  # from data: its own text, key tokens only (no blocks), as before
+            return expand(data, state, known=keys)
+        return expand(raw, state, known=keys, blocks=blocks)
 
     return text
 
 
-def _block_fills(text: str, blocks: Sequence[Mapping[str, Any]]) -> list[tuple[str, str]]:
-    """Each distinct `{{Block.prop}}` token whose block (by name, else ignoring case) has that property, with the value
-    as Python's `str()` renders it (`True`, `1200.0`, `['a']`); other tokens stay as they are."""
-    fills: list[tuple[str, str]] = []
-    for token, name, prop in block_references(text):
-        if any(token == seen for seen, _ in fills):
-            continue
-        block = next((b for b in blocks if b["name"].strip() == name), None) or next(
-            (b for b in blocks if b["name"].strip().casefold() == name.casefold()), None
-        )
-        if block is not None and prop in block["fields"]:
-            fills.append((token, str(block["fields"][prop])))
-    return fills
+def _blocks(blocks: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
+    """The allocated blocks' properties by name (the first block of a name wins), for `{{Block.prop}}` tokens."""
+    named: dict[str, Mapping[str, Any]] = {}
+    for block in blocks:
+        named.setdefault(block["name"].strip(), block["fields"])
+    return named
 
 
 # --- the context -----------------------------------------------------------------------------------------------------
@@ -113,7 +105,7 @@ def _block_fills(text: str, blocks: Sequence[Mapping[str, Any]]) -> list[tuple[s
 
 @dataclass
 class _Part:
-    """One entry of the context that says something: its label (the Run Log's source), where its text comes from and
+    """One entry of the context that says something: its source label, where its text comes from and
     how it reads. `remote`: fetched from an MCP server (gathered with the others when there are several)."""
 
     label: str
@@ -155,7 +147,7 @@ class _Context:
         return joined(self.system), data, joined(self.before), joined(self.after), labelled
 
 
-def _context(config: Mapping[str, Any], load: LoadContext, *, title: str, prompt: Text) -> _Context:
+def context_of(config: Mapping[str, Any], load: LoadContext, *, title: str, prompt: Text) -> _Context:
     entries = list(config["context"])
     system: list[_Part] = []
     user: list[tuple[Mapping[str, Any], _Part | None]] = []
@@ -301,56 +293,6 @@ def _shown(ref: Mapping[str, Any] | None) -> str:
     return str(ref.get("source") or ref.get("id") or "?")
 
 
-# --- the tools -------------------------------------------------------------------------------------------------------
-
-
-def activity_tool(entry: Mapping[str, Any], load: LoadContext) -> ToolSpec:
-    """An activity an agent calls as a tool: the call runs on the agent's run state (`as_tool`); one
-    output comes back as its text, any other number as a JSON object."""
-    parameters = dict(entry["parameters"])
-    defaults = {name: prop["default"] for name, prop in (parameters.get("properties") or {}).items() if "default" in prop}
-    inputs, outputs = list(entry["inputs"]), list(entry["outputs"])
-    activity_id = entry["activity"]
-    max_depth, recursive = int(entry.get("max_depth") or 0), bool(entry.get("recursive", False))
-
-    async def run(args: dict[str, Any]) -> str:
-        args = check_arguments(args, parameters)
-        values = {name: args[name] if name in args else copy.deepcopy(defaults.get(name)) for name in inputs}
-        _, final = await compose.call(
-            lambda: load.activities[activity_id], context.run_state(), args=values, max_depth=max_depth, recursive=recursive, as_tool=True
-        )
-        if len(outputs) == 1:
-            return str(final.get(outputs[0]))
-        return json.dumps({name: final.get(name) for name in outputs}, ensure_ascii=False, default=str)
-
-    return ToolSpec(entry["name"], entry["description"], parameters, run)
-
-
-def _tools(config: Mapping[str, Any], load: LoadContext) -> Callable[[], Awaitable[list[ToolSpec]]] | None:
-    """The agent's tools, in order: its capability and activity tools, then its MCP servers' (None: it has none)."""
-    refs = list(config.get("tools") or ())
-    servers: list[str] = list(config.get("mcp_servers") or ())
-    if not refs and not servers:
-        return None
-    capabilities = {c["id"]: c for c in load.model.get("capabilities") or ()}
-    specs: list[ToolSpec] = []
-    for ref in refs:
-        if ref["kind"] == "activity":
-            specs.append(activity_tool(ref, load))
-            continue
-        capability = capabilities.get(ref["id"])
-        if capability is None:
-            raise ValueError(f"an agent's tool names capability {ref['id']!r}, which the model does not have")
-        spec = capability_tool(capability, load)
-        spec.metadata = {**(spec.metadata or {}), "mbse_tool": capability["id"]}  # its approval rule's key
-        specs.append(spec)
-
-    async def tools() -> list[ToolSpec]:
-        return [*specs, *(await mcp.load_mcp_tools(servers))] if servers else list(specs)
-
-    return tools
-
-
 # --- the turn --------------------------------------------------------------------------------------------------------
 
 
@@ -358,11 +300,11 @@ def turn(config: Mapping[str, Any], load: LoadContext, *, title: str, node_id: s
     """One agent turn from an `AgentConfig`: the step function of an «agent» step or an agent worker."""
     entries = config["context"]
     uses_prompt = config.get("instructions_from") is not None or any(e["kind"] == "instructions" for e in entries)
-    prompt = _instructions(config, load, title=title) if uses_prompt else (lambda state: "")
+    prompt = prompt_text(config, load, title=title) if uses_prompt else (lambda state: "")
     model_from = config.get("model_from")
     model = compile_value(model_from, load.expressions, where=f"{title}: model from data") if model_from else None
-    turn_context = _context(config, load, title=title, prompt=prompt)
-    tools = _tools(config, load)
+    turn_context = context_of(config, load, title=title, prompt=prompt)
+    tools = tool_lister(config.get("tools") or (), config.get("mcp_servers") or (), load, where=title)
     output = config["output"]
     structured = output["mode"] == "structured"
     schema: Mapping[str, Any] = (output.get("schema") or {}) if structured else {}
@@ -372,24 +314,33 @@ def turn(config: Mapping[str, Any], load: LoadContext, *, title: str, node_id: s
     keys = load.keys
 
     async def agent(state: State) -> dict[str, Any]:
+        trace = Trace.open(title, node_id, structured=structured)  # its inner steps' frame (llm/trace.py)
         if model is not None:
             bind_model(node_id, (bound_text(model(state)) or "").strip())
         system, data, request, after, parts = await turn_context.render(state)
         response = None
         if tools is not None:
+            async with traced(trace, "list_tools") as finished:
+                offered = [spec for spec, _ in await tools()]
+                finished["tools"] = [tool.name for tool in offered]
             response = await llm.call_llm_with_tools(
-                title, system, data, await tools(), request=request, after=after, node_id=node_id, parts=parts
+                title, system, data, offered, request=request, after=after, node_id=node_id, parts=parts, trace=trace
             )
         if structured:
-            fields = await llm.call_llm_structured(
-                title, system, data, schema, request=request, after=after, draft=response or "", node_id=node_id, parts=parts
-            )
+            async with traced(trace, "llm_schema" if tools is None else "llm_schema_draft") as finished:
+                fields = await llm.call_llm_structured(
+                    title, system, data, schema, request=request, after=after, draft=response or "", node_id=node_id, parts=parts
+                )
+                finished.update(fields=fields, stop_reason="end")  # a structured answer is complete, as an llm_call step's
             if response is None and first is not None:
                 response = fields[first]  # what the requirements check
             pipeline.set_output(response)
             return {key: keys_mod.wrap_write(keys, key, fields[pin]) for pin, key in writes}
         if response is None:
-            response = await llm.call_llm(title, system, data, request=request, after=after, node_id=node_id, parts=parts)
+            async with traced(trace, "llm_text") as finished:
+                reply = await llm.call_llm_reply(title, system, data, request=request, after=after, node_id=node_id, parts=parts)
+                response = reply.text
+                finished.update(text=response, tool_calls=[], stop_reason=reply.ended())  # as an llm_call step reports it
         pipeline.set_output(response)
         return keys_mod.write_entry(keys, plain_key, response)
 

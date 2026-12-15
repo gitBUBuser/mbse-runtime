@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from mbse_runtime.context import FrameField
+from mbse_runtime.llm import defaults
 from mbse_runtime.llm.budget import Budget
 from mbse_runtime.llm.protocol import LLMClient
 
@@ -45,7 +46,7 @@ class LlmTables:
 
     default_model: str = ""
     titles: dict[str, str] = field(default_factory=dict)
-    max_tool_rounds: int = 10
+    max_tool_rounds: int = defaults.MAX_ROUNDS
     agent_models: dict[str, str] = field(default_factory=dict)
     fallbacks: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = field(default_factory=dict)
     tool_approvals: dict[str, Rule] = field(default_factory=dict)
@@ -53,6 +54,21 @@ class LlmTables:
     failing_tools: tuple[str, ...] = ()
     memory_keys: dict[str, bool] = field(default_factory=dict)
     agent_extra: dict[str, dict[str, Any]] = field(default_factory=dict)
+    agent_rounds: dict[str, int] = field(default_factory=dict)
+    agent_max_tokens: dict[str, int] = field(default_factory=dict)
+    agent_timeout: dict[str, float] = field(default_factory=dict)
+    agent_strict: dict[str, bool] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class CallSettings:
+    """What one agent's model calls use besides the provider options: `max_tokens` (output tokens per answer), `timeout`
+    (seconds per call; None = the runtime's default, `MBSE_LLM_TIMEOUT` or 120) and `strict` (the structured answer's
+    JSON Schema is sent with `strict`)."""
+
+    max_tokens: int = defaults.MAX_OUTPUT_TOKENS
+    timeout: float | None = None
+    strict: bool = False
 
 
 def bind_model(agent: str, model: str) -> None:
@@ -100,6 +116,10 @@ class LlmLayer:
         memory_keys: dict[str, bool] | None = None,
         agent_extra: dict[str, dict[str, Any]] | None = None,
         max_tool_rounds: int | None = None,
+        agent_rounds: dict[str, int] | None = None,
+        agent_max_tokens: dict[str, int] | None = None,
+        agent_timeout: dict[str, float] | None = None,
+        agent_strict: dict[str, bool] | None = None,
     ) -> None:
         """Hands the model's tables to the LLM layer. Every argument is optional; tables merge into what earlier calls set.
 
@@ -118,6 +138,9 @@ class LlmLayer:
         agent_extra: agent (node id, or name) -> provider options passed to the model call unchanged (e.g.
             {"temperature": 0}).
         max_tool_rounds: model calls per agent turn that has tools (default 10).
+        agent_rounds / agent_max_tokens / agent_timeout / agent_strict: an agent's (node id, or name) own model calls per
+            tool loop (else `max_tool_rounds`), output tokens per answer (else 16000), timeout per call in seconds (else
+            `MBSE_LLM_TIMEOUT`, else 120; provider options in `agent_extra` still win) and `strict` schema (else false).
         """
         tables = self.tables
         self.configured = True
@@ -141,6 +164,14 @@ class LlmLayer:
             tables.memory_keys.update(memory_keys)
         if agent_extra:
             tables.agent_extra.update(agent_extra)
+        if agent_rounds:
+            tables.agent_rounds.update(agent_rounds)
+        if agent_max_tokens:
+            tables.agent_max_tokens.update(agent_max_tokens)
+        if agent_timeout:
+            tables.agent_timeout.update(agent_timeout)
+        if agent_strict:
+            tables.agent_strict.update(agent_strict)
 
     # --- the client ----------------------------------------------------------------------------------------------
 
@@ -150,7 +181,7 @@ class LlmLayer:
         if self._client is None:
             from mbse_runtime.llm.clients import make_client
 
-            self._client = make_client(self._rt.config, self.extra_for, self._rt.offline)
+            self._client = make_client(self._rt.config, self.extra_for, self._rt.offline, self.call_settings)
         return self._client
 
     def set_client(self, replacement: LLMClient | None) -> None:
@@ -173,45 +204,72 @@ class LlmLayer:
         """The node ids of the agents with this title (none: the title is no agent of a model.json program)."""
         return [agent for agent, named in self.tables.titles.items() if named == title]
 
-    def model_for(self, agent: str) -> str:
+    def model_for(self, agent: str, own: str | None = None, own_model: str | None = None) -> str:
         """The model an agent (node id, or title) runs on: the one its binding gave, else mbse.toml
         `models.agents."<title>"` or its own, else the default. As written (not normalized): the chain's switch line
-        prints it so."""
+        prints it so. `own`: the id whose own model and fallbacks the tables hold, when that is not `agent` (a model
+        call inside a frame: `agent` is the step the frame acts as, mbse.toml names it by its title; `own` the call
+        step). `own_model`: a model the call got as a constant of the calling step (it wins over the tables' own)."""
         bound = _BOUND.get().get(agent)
         if bound:
             return bound
-        own = self._rt.settings.setting(f"models.agents.{self.title_of(agent)}", model=self.tables.agent_models.get(agent))
-        return own or self.default_model()
+        held = own_model or self.tables.agent_models.get(own or agent)
+        found = self._rt.settings.setting(f"models.agents.{self.title_of(agent)}", model=held)
+        return found or self.default_model()
 
-    def fallback_models(self, agent: str) -> tuple[str, ...]:
+    def fallback_models(self, agent: str, own: str | None = None) -> tuple[str, ...]:
         """An agent's fallback models. mbse.toml wins over the model: `models.fallbacks` as a table names them per agent
-        title (`"Main agent" = [...]`), as a list for every agent (`fallbacks = [...]`); TOML allows one form or the other."""
+        title (`"Main agent" = [...]`), as a list for every agent (`fallbacks = [...]`); TOML allows one form or the other.
+        `own`: as for `model_for`."""
         settings = self._rt.settings
-        own = self.tables.fallbacks.get(agent, ((), ()))[0]
+        held = self.tables.fallbacks.get(own or agent, ((), ()))[0]
         found, configured = settings.lookup("models.fallbacks")
         if found and isinstance(configured, dict):
-            value = settings.setting(f"models.fallbacks.{self.title_of(agent)}", model=own)
+            value = settings.setting(f"models.fallbacks.{self.title_of(agent)}", model=held)
         elif found and isinstance(configured, (list, str)):
-            value = settings.setting("models.fallbacks", model=own)
+            value = settings.setting("models.fallbacks", model=held)
         else:
-            value = own
+            value = held
         if isinstance(value, str):
             value = (value,)
         return tuple(value or ())
 
-    def fallback_triggers(self, agent: str) -> tuple[str, ...]:
+    def fallback_triggers(self, agent: str, own: str | None = None) -> tuple[str, ...]:
         """The failures an agent falls back on: the model's triggers, or every provider failure when only mbse.toml gave
-        the agent fallback models."""
-        models, triggers = self.tables.fallbacks.get(agent, ((), ()))
+        the agent fallback models. `own`: as for `model_for`."""
+        models, triggers = self.tables.fallbacks.get(own or agent, ((), ()))
         return triggers if models else PROVIDER_FAILURES
 
-    def model_chain(self, agent: str) -> list[str]:
-        """The models an agent tries in order: its own, then its fallback models."""
-        return [self.model_for(agent), *self.fallback_models(agent)]
+    def model_chain(self, agent: str, own: str | None = None, own_model: str | None = None) -> list[str]:
+        """The models an agent tries in order: its own, then its fallback models (`own`, `own_model`: as for `model_for`)."""
+        return [self.model_for(agent, own, own_model), *self.fallback_models(agent, own)]
 
-    def extra_for(self, agent: str) -> dict[str, Any]:
+    def extra_for(self, agent: str, acting: str = "") -> dict[str, Any]:
+        """An agent's provider options (node id, or title). `acting`: inside a frame, the step the frame acts as: its
+        options, with the model-call step's own winning over them."""
         extra = self.tables.agent_extra
-        return dict(extra.get(agent) or extra.get(self.title_of(agent)) or {})
+        own = dict(extra.get(agent) or extra.get(self.title_of(agent)) or {})
+        return {**self.extra_for(acting), **own} if acting and acting != agent else own
+
+    def rounds_for(self, agent: str) -> int:
+        """Model calls per tool loop of an agent (node id, or title): its own, else `max_tool_rounds` (default 10)."""
+        tables = self.tables
+        return tables.agent_rounds.get(agent) or tables.agent_rounds.get(self.title_of(agent)) or tables.max_tool_rounds
+
+    def call_settings(self, agent: str, acting: str = "") -> CallSettings:
+        """The output tokens, timeout and strictness an agent's model calls use (the defaults for an agent that sets none).
+        `acting`: inside a frame, the step the frame acts as: each setting the model-call step does not set is its."""
+        tables = self.tables
+        names = [agent, self.title_of(agent)]
+        if acting and acting != agent:
+            names += [acting, self.title_of(acting)]
+        defaults = CallSettings()
+        strict = next((tables.agent_strict[name] for name in names if name in tables.agent_strict), defaults.strict)
+        return CallSettings(
+            next((tables.agent_max_tokens[name] for name in names if tables.agent_max_tokens.get(name)), defaults.max_tokens),
+            next((tables.agent_timeout[name] for name in names if tables.agent_timeout.get(name)), None),
+            strict,
+        )
 
     def read_settings(self) -> None:
         """The models the agents run on, read when a run starts so that an override of them is listed then: the default

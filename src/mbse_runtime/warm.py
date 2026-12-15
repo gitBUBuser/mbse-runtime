@@ -12,10 +12,10 @@ frozen heap. Then:
   says otherwise) or "live";
 - `environ`: the environment the program sees (MBSE_* settings and, for a live run, provider keys), over the process's
   own;
-- `stepping`: hold the first step (the dry run's Step); `breakpoints`: node ids, besides the manifest's;
-- `pace`: seconds before each step (Play's speed); `activity`: run only this activity, once at the start even when it
-  is only called (the diagram on screen), as `RuntimeConfig.alone`; `fire`: `{node, payload}`, ⚡ Fire pressed before the
-  program ran: that trigger's run is the first, before any timer ticks.
+- `stepping`: hold the first step; `breakpoints`: node ids, besides the manifest's;
+- `pace`: seconds before each step (paced playback); `activity`: run only this activity, once at the start even when it
+  is only called (single-activity mode), as `RuntimeConfig.alone`; `fire`: `{node, payload}`, initial `fire` before
+  startup: that trigger's run is the first, before any timer ticks.
 
 The reply `{}` comes at once; the program runs on the same channel, and `finished {code, states, message}` is its last
 event (`code`: the exit code `python -m <package>` would have, `states`: each activity's end state, or null). Then the
@@ -246,8 +246,7 @@ class WarmHost:
 async def outcome(rt: Runtime, manifest: Any, running: Any, printed: bool = True) -> tuple[int, dict[str, Any] | None, str]:
     """Awaits a program and says how it ended, as `cli.run` does: (exit code, end states or None, a line for the IDE).
     The end states go to stdout as JSON, the requirements line to stderr, as from `python -m <package>`; not `printed`
-    (the IDE's dry run), the end states are only in `finished`: the IDE shows them, and stdout would reach its Run Log
-    in among the events."""
+    (dry-run mode), the end states are returned only in `finished` so stdout stays clean of JSON blobs."""
     from mbse_runtime.cli import missing_key_line
 
     try:

@@ -3,6 +3,8 @@
 
 - `RuntimeConfig.process_llm_calls` (--max-llm-calls, MBSE_MAX_LLM_CALLS) limits the whole program (every client
   counts, echo and fake too).
+- a call made inside an inner step of the acting step's turn or of a frame (llm/trace.py) has `frame` and `path` on its
+  `llm_usage` event; `node`, `step` and `run_path` still name the acting step, which the usage is charged to.
 - settings `budgets.llm_calls_per_run`, `budgets.tokens_per_run`, `budgets.cost_per_run` limit one top-level run; the
   counters live in that run's `RunResources` (`values["llm_budget"]`), so a call or map inside it shares them.
 - Reaching a limit emits an `error` event and raises `errors.RunBudgetExceeded` (per run: ends that run only)
@@ -21,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from mbse_runtime import context
 from mbse_runtime.errors import BudgetExceeded, RunBudgetExceeded
 from mbse_runtime.llm.protocol import Usage
+from mbse_runtime.llm.trace import inner_step_of
 
 if TYPE_CHECKING:
     from mbse_runtime.runtime import Runtime
@@ -77,7 +80,8 @@ class Budget:
     def done(self, node: str, usage: Usage | None = None, **details: Any) -> None:
         """Adds a finished call's usage and emits `llm_usage`: `node` (the running step's id), `step` (the agent's name),
         the program's totals (`calls`, `input_tokens`, `output_tokens`, `cached_tokens`, `cost`), this call's own
-        (`call`) and the `details` (the engine's `model` and `context`)."""
+        (`call`), the `details` (the engine's `model` and `context`) and, inside an inner step of the running step's
+        turn, `frame` and `path` (the inner step's run path)."""
         usage = usage or Usage()
         totals = self._totals
         totals["input_tokens"] += usage.input_tokens or 0
@@ -94,7 +98,18 @@ class Budget:
             "cached_tokens": usage.cached_tokens or 0,
             "cost": usage.cost or 0.0,
         }
-        self._rt.events.emit("llm_usage", node=running.id if running is not None else node, step=node, **totals, call=call, **details)
+        inner = inner_step_of(running)
+        acting = context.acting_step()
+        frame = context.current_frame()
+        if frame is not None:  # a model step of a frame: charged to the step the frame acts as, tagged with the inner path
+            where = {"frame": frame.fields(), "path": context.place_path()}
+        elif inner is not None:  # a synthesized inner step of an agent turn
+            where = {"frame": dict(inner.frame), "path": inner.path}
+        else:  # a step inside a loop or for_each: its place's path (`context.placed`)
+            where = context.placed()
+        self._rt.events.emit(
+            "llm_usage", node=acting.id if acting is not None else node, step=node, **totals, call=call, **details, **where
+        )
 
     def read_settings(self) -> None:
         """The budgets and the concurrency limit, read when a run starts so that their overrides are listed then."""

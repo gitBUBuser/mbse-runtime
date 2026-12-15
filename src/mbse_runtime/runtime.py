@@ -6,7 +6,7 @@
 
 What it owns: the configuration and settings, the event bus, the hooks, the clock, the LLM layer (tables, client,
 budgets), the approval broker, the webhook server, the MCP servers, the signal bus, the requirement results, the
-activity runners, the live ⚡ Fire table, the runs a budget stopped and the offline answers, the state store (state that
+activity runners, the live `fire` handler table, the runs a budget stopped and the offline answers, the state store (state that
 outlives one run: `store`) and two thread pools: the step executor, where the user's sync steps and tools run, and the
 hook executor, for sync hooks and user event sinks (`step_executor`, `hook_executor`: created on first use, shut down by
 `close`). Nothing of it is module-level, so two
@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
-from mbse_runtime import compose, context, ide, program
+from mbse_runtime import compose, context, ide, program, typecheck
 from mbse_runtime.approvals.broker import ApprovalBroker
 from mbse_runtime.clock import Clock
 from mbse_runtime.config import DEFAULT_HOOK_WORKERS, RuntimeConfig, default_step_workers
@@ -77,15 +77,18 @@ class Runtime:
         self.debug = DebugController(self)
         self.signals = SignalBus(self)
         self.requirements = Requirements(self)
+        from mbse_runtime.handlers import HandlerRegistry  # the handler modules import the runtime's helpers: not at import time
+
+        self.handlers = HandlerRegistry()  # the node kinds this runtime's programs are built from (`ir.load(handlers=rt.handlers)`)
         self.runners: list[ActivityRunner] = []
-        self.fire: dict[str, Callable[[Any], Any]] = {}  # node id -> what ⚡ Fire does (live runs)
-        self.fire_first: tuple[str, Any] | None = None  # (node id, payload): ⚡ Fire before the program ran (`load` fire)
+        self.fire: dict[str, Callable[[Any], Any]] = {}  # node id -> `fire` command handler (live runs)
+        self.fire_first: tuple[str, Any] | None = None  # (node id, payload): initial `fire` before startup (`load` fire)
         self.stopped_runs: list[str] = []  # "<activity>#<n>: <message>" of every run a per-run budget stopped
         self.ide: ide.IdeConnection | None = None  # the IDE channel while a program runs with --ide
-        self.wired = False  # the program's triggers, ⚡ Fire table and webhooks are set up (`program.run`)
+        self.wired = False  # the program's triggers, `fire` table and webhooks are set up (`program.run`)
         self.stop_reason: str | None = None  # why the program was stopped: "stop", "signal" or "disconnected"
         self._program: asyncio.Task[Any] | None = None
-        self._tasks: set[asyncio.Future[Any]] = set()  # runs started on the side (⚡ Fire on a timer): cancelled at the end
+        self._tasks: set[asyncio.Future[Any]] = set()  # runs started on the side (`fire` on a timer): cancelled at the end
         self._listed: set[int] = set()  # ids of the runners whose first run listed the overrides (self.runners keeps them)
         self._printed: set[str] = set()  # override lines already on stderr: each once
         self.gated_code: dict[tuple[str, tuple[str, ...], str], str] = {}  # patched code cache scoped to this runtime
@@ -184,7 +187,7 @@ class Runtime:
             self._program.cancel()
 
     def spawn(self, work: Awaitable[Any]) -> asyncio.Future[Any]:
-        """Starts work on the side of the program (a run ⚡ Fire adds); cancelled when the program ends or stops."""
+        """Starts work on the side of the program (e.g. a run added by `fire`); cancelled when the program ends or stops."""
         task = asyncio.ensure_future(work)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -204,6 +207,7 @@ class Runtime:
         self.llm.budget.read_settings()
         self.approvals.read_settings()
         compose.map_concurrency(self)
+        typecheck.call_type_mode(self)
         self._workers("limits.step_workers", "MBSE_STEP_WORKERS", default_step_workers())
         self._workers("limits.hook_workers", "MBSE_HOOK_WORKERS", DEFAULT_HOOK_WORKERS)
 

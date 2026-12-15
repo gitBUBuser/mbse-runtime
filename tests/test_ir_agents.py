@@ -20,7 +20,7 @@ import pytest
 from llm_support import clean, in_run, real_settings, tool_spec
 
 from mbse_runtime.context import runtime as current
-from mbse_runtime.handlers import HANDLERS, LoadContext, agent
+from mbse_runtime.handlers import HANDLERS, LoadContext, agent, toolset
 from mbse_runtime.ir.load import _askers, llm_tables
 from mbse_runtime.keys import Key, table
 from mbse_runtime.llm import schema as answers
@@ -243,9 +243,9 @@ def test_mcp_tools_come_after_the_agents_own_tools_and_the_tools_get_the_approva
 
     async def gate(rt, node_name, tool, args, server=None, *, tool_id=None):
         seen.append((node_name, tool, server, tool_id))
-        return True
+        return "free"
 
-    monkeypatch.setattr("mbse_runtime.llm.agent.tool_gate", gate)
+    monkeypatch.setattr("mbse_runtime.llm.tool_call.tool_verdict", gate)
     client.tool_turns = [("search", {}), ("git", {})]
     fn = step(config(tools=[{"kind": "capability", "id": "cap_search"}], mcp_servers=["exec"]), load)
     turn_in_run(fn, {"topic": "x"})
@@ -474,10 +474,12 @@ def test_a_model_from_data_is_bound_by_node_id_for_the_step_only():
     assert [c[2] for c in client.calls] == ["data/model", "own/model"]
 
 
-def test_instructions_for_a_team_lead_are_the_persona_then_the_filled_instructions():
+def test_instructions_for_a_team_lead_are_the_filled_instructions_then_the_persona():
     text = agent.instructions(config(persona={"role": "Announce", "goal": "Pass it on", "backstory": ""}), loader(), title="Lead")
-    assert text({"topic": "bees"}) == "Role: Announce\nGoal: Pass it on\n\nWrite about bees."
+    assert text({"topic": "bees"}) == "Write about bees.\n\nRole: Announce\nGoal: Pass it on"
     assert agent.instructions(config(instructions=None), loader(), title="Lead")({}) == ""
+    lone = agent.instructions(config(instructions=None, persona={"role": "Announce", "goal": "", "backstory": ""}), loader(), title="Lead")
+    assert lone({}) == "Role: Announce"
 
 
 def test_the_registry_builds_agent_steps():
@@ -517,8 +519,8 @@ def test_an_activity_tool_calls_the_activity_on_the_run_state_and_answers_its_ou
         "recursive": True,
     }
     load = loader(activities={"act_review": "<the Review activity>"})
-    one = agent.activity_tool(entry, load)
-    both = agent.activity_tool({**entry, "outputs": ["verdict", "score"], "max_depth": 0, "recursive": False}, load)
+    one = toolset.activity_tool(entry, load)
+    both = toolset.activity_tool({**entry, "outputs": ["verdict", "score"], "max_depth": 0, "recursive": False}, load)
     assert (one.name, one.description, one.parameters) == ("review", "Reviews.", entry["parameters"])
 
     async def go():

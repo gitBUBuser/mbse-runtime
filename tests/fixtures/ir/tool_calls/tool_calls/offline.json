@@ -1,0 +1,6 @@
+{
+  "answers": {
+    "n_ask": ["!calls [{\"name\": \"search\", \"args\": {\"q\": \"bees\"}}] => Honey bees and mason bees."],
+    "cap_search": ["2 hits: honey bee, mason bee"]
+  }
+}

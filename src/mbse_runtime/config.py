@@ -43,7 +43,7 @@ class RuntimeConfig:
     activity: `python -m <pkg> <activity>`: run only that activity (else MBSE_ACTIVITY, else every activity).
     alone: the selected activity runs once at the start even when it has no start run of its own (it is only called),
         and the other activities' signal triggers stay wired (their listeners run as their own runs; nothing else of
-        them starts): the IDE's dry run of the diagram on screen (`load {activity}`). The command line never sets it.
+        them starts): single-activity run mode (`load {activity}`). The command line never sets it.
     default_model: `--model` (else MBSE_DEFAULT_MODEL, else mbse.toml `models.default`, else the model's).
     max_llm_calls: `--max-llm-calls`: the process's model-call budget, 0 = none (else MBSE_MAX_LLM_CALLS).
     webhook_port: the port of the webhook server (else MBSE_WEBHOOK_PORT, else `default_webhook_port`).
@@ -129,7 +129,8 @@ class RuntimeConfig:
 
     @property
     def mcp_live(self) -> bool:
-        """MBSE_MCP=live: Read Resource, Call Tool and prompts reach the real MCP servers (else offline stubs)."""
+        """MBSE_MCP=live: all MCP I/O reaches the real servers - Read Resource, Call Tool, prompts and the tools a model is
+        offered (else offline stubs)."""
         return self.env("MBSE_MCP") == "live"
 
     @property
@@ -196,8 +197,10 @@ class RuntimeConfig:
 
     @property
     def llm_timeout(self) -> float:
-        """MBSE_LLM_TIMEOUT: default timeout in seconds for a live LLM call (default 120)."""
-        return float(self._number("MBSE_LLM_TIMEOUT", 120.0))
+        """MBSE_LLM_TIMEOUT: default timeout in seconds for a live LLM call (default `llm.defaults.TIMEOUT_S`, 120)."""
+        from mbse_runtime.llm.defaults import TIMEOUT_S  # here, not at the top: importing the configuration loads no LLM layer
+
+        return float(self._number("MBSE_LLM_TIMEOUT", TIMEOUT_S))
 
     def webhook_port_in_force(self) -> int:
         """The webhook server's port: the explicit one, else MBSE_WEBHOOK_PORT, else the default (0 = any free port)."""

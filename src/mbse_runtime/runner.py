@@ -2,7 +2,7 @@
 """The activity runner: one run per trigger firing, state kept between runs in memory.
 
 `ActivityRunner` (runs never overlap, MBSE_MAX_RUNS, per-run keys), the triggers `every` / `after` / `on_event`,
-`supervise`, the signal bus and what ⚡ Fire does in a live run (`fire_*`; the IDE's commands are `ide.command`).
+`supervise`, the signal bus and the `fire` command handlers in a live run (`fire_*`; commands are dispatched by `ide.command`).
 Every piece is handed its runtime: a runner is `ActivityRunner(rt, ...)`, the bus is `rt.signals`.
 
 A failure no clause catches ends the run, and then the program: `ActivityRunner.run` re-raises it, `supervise` too,
@@ -248,7 +248,7 @@ async def supervise(runner: ActivityRunner, jobs: Sequence[Any]) -> None:
 @dataclasses.dataclass(eq=False)
 class Delivery:
     """A signal on its way to a trigger: the payload, and the Send Signal step that sent it (run path, node id), None
-    when ⚡ Fire or code outside a step sent it. `on_event` starts the listener's run with it."""
+    when a `fire` command or code outside a step sent it. `on_event` starts the listener's run with it."""
 
     signal: str
     payload: Any
@@ -291,8 +291,8 @@ class SignalBus:
         sys.stderr.write(f"[signal] {signal} {json.dumps(payload, default=str)}\n")
         listeners = self._listeners.get(signal, [])
         self._rt.events.emit("signal_sent", signal=signal, payload=payload, listeners=len(listeners))
-        run, node = context.current_run(), context.current_node()
-        origin = (run.path, node.id or node.name) if run is not None and node is not None else None
+        acting = context.acting()  # inside a frame: the step the frame acts as
+        origin = (acting.run_path, acting.node.id or acting.node.name) if acting is not None and context.current_run() is not None else None
         for queue in listeners:
             if id(queue) in self._triggers:
                 delivery = Delivery(signal, payload, origin)
@@ -328,7 +328,7 @@ async def next_signal(signal: str) -> Any:
     return await context.runtime().signals.next(signal)
 
 
-# --- what ⚡ Fire does in a live run ----------------------------------------------------------------------------
+# --- `fire` command handlers in a live run ----------------------------------------------------------------------
 
 
 def fire_signal(rt: Runtime, signal: str) -> Callable[[Any], None]:

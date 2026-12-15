@@ -203,11 +203,11 @@
             "fallbacks": null,
             "context": [
               {
-                "kind": "persona",
+                "kind": "instructions",
                 "role": "system"
               },
               {
-                "kind": "instructions",
+                "kind": "persona",
                 "role": "system"
               },
               {
@@ -299,11 +299,11 @@
             "fallbacks": null,
             "context": [
               {
-                "kind": "persona",
+                "kind": "instructions",
                 "role": "system"
               },
               {
-                "kind": "instructions",
+                "kind": "persona",
                 "role": "system"
               },
               {
@@ -350,11 +350,11 @@
             "fallbacks": null,
             "context": [
               {
-                "kind": "persona",
+                "kind": "instructions",
                 "role": "system"
               },
               {
-                "kind": "instructions",
+                "kind": "persona",
                 "role": "system"
               },
               {

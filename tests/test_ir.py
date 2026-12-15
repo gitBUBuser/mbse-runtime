@@ -12,6 +12,7 @@ import importlib
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import jsonschema
 import pytest
@@ -93,6 +94,8 @@ def test_every_step_kind_of_the_schema_has_a_node_definition_with_the_envelope()
         "wait",
         "call",
         "team",
+        "llm_call",
+        "list_tools",
     } == kinds
 
 
@@ -351,10 +354,12 @@ def test_placeholders_fill_distinct_tokens_of_known_keys_in_first_appearance_ord
     assert filler("plain", {"a"})({"a": 1}) == "plain"
 
 
-def test_a_filled_value_holding_a_later_token_is_filled_again_as_before():
+def test_a_filled_value_holding_a_token_is_never_expanded_again():
+    """The one change of the single-pass expansion: a value that holds a token of a LATER key used to be filled again."""
     from mbse_runtime.ir.text import filler
 
-    assert filler("{{a}} {{b}}", {"a", "b"})({"a": "{{b}}", "b": "B"}) == "B B"
+    assert filler("{{a}} {{b}}", {"a", "b"})({"a": "{{b}}", "b": "B"}) == "{{b}} B"
+    assert filler("{{a}} {{b}}", {"a", "b"})({"a": "x", "b": "{{a}}"}) == "x {{a}}"
 
 
 def test_block_references_keep_the_exact_token():
@@ -377,3 +382,61 @@ def test_a_model_without_activities_loads_and_runs_nothing(monkeypatch):
     manifest = build(model, package="milestone_committer", folder=str(GOLDEN_PACKAGE), handlers=STUBS)
     assert manifest.activities == ()
     assert asyncio.run(Runtime().run_program(manifest)) == {}
+
+
+# --- loop and for_each regions ---------------------------------------------------------------------------------------
+
+LOOPS = HERE / "fixtures" / "ir" / "standard_agent_tools"
+LOOPS_PACKAGE = LOOPS / "standard_agent_tools"
+
+
+def loops_model() -> dict[str, Any]:
+    return json.loads((LOOPS_PACKAGE / "model.json").read_text(encoding="utf-8"))
+
+
+def test_the_loop_fixture_is_valid_and_round_trips_through_json_unchanged():
+    text = (LOOPS_PACKAGE / "model.json").read_text(encoding="utf-8")
+    assert json.dumps(json.loads(text), indent=2, ensure_ascii=False) + "\n" == text
+    assert "\r" not in text
+    check(loops_model())
+
+
+def test_a_loop_and_a_for_each_region_load_into_the_graph(monkeypatch: pytest.MonkeyPatch):
+    from mbse_runtime.graph import Catch, ForEach, Loop
+
+    monkeypatch.syspath_prepend(str(LOOPS))
+    expressions = importlib.import_module("standard_agent_tools.expressions")
+    try:
+        manifest = build(loops_model(), package="standard_agent_tools", folder=str(LOOPS_PACKAGE), expressions=expressions, scripted=True)
+    finally:
+        for name in [m for m in sys.modules if m == "standard_agent_tools" or m.startswith("standard_agent_tools.")]:
+            sys.modules.pop(name, None)
+    (plan,) = manifest.activities
+    loop, tools = plan.description().regions
+    assert (loop.name, loop.id, loop.title, loop.nodes) == (
+        "loop",
+        "r_loop",
+        "Tool loop",
+        {"merge_loop", "llm_tools", "has_tool_calls", "call_tool"},
+    )
+    assert isinstance(loop.loop, Loop) and loop.for_each is None
+    assert (loop.loop.head, loop.loop.round_key) == ("merge_loop", "round")
+    assert loop.loop.max_rounds({"max_rounds": 4}) == 4  # a key: read when a flow enters
+    assert loop.loop.when_rounds_run_out({"when_rounds_run_out": "fail"}) == "fail"
+    assert loop.catch == (Catch(types=("rounds-exhausted",), goto="give_up", key="error"),)
+    assert (tools.name, tools.nodes, tools.loop, tools.catch) == ("tool_calls", {"call_tool"}, None, ())
+    assert isinstance(tools.for_each, ForEach)
+    assert tools.for_each == ForEach(items=tools.for_each.items, item_key="call")
+    assert tools.for_each.items({"calls": [1, 2]}) == [1, 2]
+
+
+def test_a_regions_values_are_resolved_like_a_steps(tmp_path: Path):
+    from mbse_runtime.ir.load import resolve_values
+
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts" / "policy.md").write_text("return_last", encoding="utf-8")
+    model = loops_model()
+    model["activities"][0]["regions"][0]["loop"]["when_rounds_run_out"] = {"kind": "prompt_file", "path": "prompts/policy.md"}
+    resolved = resolve_values(model, str(tmp_path))
+    assert resolved["activities"][0]["regions"][0]["loop"]["when_rounds_run_out"] == {"kind": "lit", "value": "return_last"}
+    assert model["activities"][0]["regions"][0]["loop"]["when_rounds_run_out"]["kind"] == "prompt_file"  # the caller's model is kept

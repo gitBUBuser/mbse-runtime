@@ -21,6 +21,23 @@ The project has no releases yet. This file summarises what the runtime does so f
 - The IDE channel: a loopback socket protocol with commands (load, fire, answer, stop, pause, resume, stepping,
   breakpoints) and events, specified in `protocol/PROTOCOL.md` and `protocol/events.schema.json`. A warm process keeps
   Python started between runs.
+- Loop and for_each regions: a region of an activity repeats its body (rounds until a guard leads out, at most
+  `max_rounds`, then `fail` or `return_last`; or once per item of a list, in order or side by side), each round and item a
+  place on the steps' events (`path`, `round`, `rounds`, `item`), not a run. An agent's tool loop shares the round count
+  and no longer runs the tools the last reply asked for when its rounds run out.
+- Composable model and tool steps: `llm_call` (with `tool_choice`, `parallel_tool_calls`, `reasoning_effort`, structured
+  `messages`, `model_used`, `reasoning`, fail-closed refusals), `list_tools` (minting unforgeable per-run `ToolSpec`
+  handles), and handle-form `call_tool` (in-process, activity, and MCP tools behind one hook/approval/failure pipeline).
+- Pure calculations and value sources: `calc` ValueRefs (`template` single-pass expansion everywhere, template-driven
+  `compose_messages`), `prompt_file`, `record_from_keys`, `Key.initial` computed local start values, and field-path
+  unpacking (`results[].path`) on `call`, `llm_call`, `list_tools`, and `call_tool`.
+- Single-step activity frames (`Activity.acts_as_one_step` and `Activity.answer`): calls to framed activities execute as
+  inner steps attributed to the calling step (budgets, `mbse.toml` overrides, approvals, requirements, opt-in `INNER_STEPS`
+  node hooks) without opening nested runs.
+- Offline scripts and unified MCP switch: per-`LLMCall` reply lists (`offline.json` `llm_calls`), enclosing-step answer
+  lookup, and unified `MBSE_MCP=live` control across all MCP operations including agent tools.
+- Runtime plumbing: per-`Runtime` `HandlerRegistry`, copy-on-write `@reads_only` state skipping for non-mutating steps,
+  and call-boundary type checking (`checks.call_types` / `MBSE_CHECK_CALL_TYPES`).
 - Read-only keys: a key marked `read_only` in `model.json` (an `in` parameter of an activity) keeps the caller's input; a step's
   write to it (its result, a caught error's key) raises `ReadOnlyKeyError`. A trigger's payload and a call's arguments still set it.
 - Settings from `mbse.toml` and the environment, lifecycle hooks in `hooks.py`.

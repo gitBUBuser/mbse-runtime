@@ -9,6 +9,10 @@ export writes only when the model has something to put in it:
      "agents": {agent name: node id},               whose answers an agent's model calls take (offline LLM); an agent
                                                     of model.json takes its own id's answers, the title is
                                                     for older generated code
+     "llm_calls": {node id: [entry, ...]},          the replies of a model-call step (an agent or an `llm_call` step), one
+                                                    entry per call: "text", {"text": ..., "tool_calls": [{"name": ...,
+                                                    "args": {...}}]} or {"error": {"kind": ..., "message": ...}}; it wins
+                                                    over `answers` of the same node
      "steps": {node id: {"outputs": [[name, placeholder, text], ...] | null}},   «code» steps (null: no pins)
      "capabilities": {function: {"kind": "tool" | "resource" | "prompt", "answers": node id | null,
                                  "name": tool name, "uri": URI template, "prompt": prompt name}},
@@ -16,13 +20,15 @@ export writes only when the model has something to put in it:
                                  "prompts": {name: node id}}}}
 
 A node's n-th use takes its n-th line, the last one repeating (`Offline.next_line`); the uses are counted per runtime,
-calls and team workers included. A line is JSON when it parses, else its text. `!error`, `!error: <category>`,
+calls and team workers included. A model-call step takes a *turn* per use (`Offline.next_turn`): the replies up to and
+including the first one without tool calls (an `!calls [...] => answer` line is two replies: the calls, the answer); the
+last turn repeats. `compile_line` and `compile_entries` are the one place that reads a line or an entry list. A line is JSON when it parses, else its text. `!error`, `!error: <category>`,
 `!error: <category or class>: <message>` makes the use fail; an agent's `!calls [{"name": ..., "args": {...}}] => answer`
 calls tools first.
 
 Who uses them:
-- the offline LLM client (`llm.offline.ScriptedClient`, MBSE_LLM unset): an agent with answers takes them;
-- the offline MCP helpers (MBSE_MCP not live): Read Resource, Call Tool, Get Prompt and an agent's MCP tools answer from
+- the offline LLM client (`llm.offline.ScriptedClient`, MBSE_LLM unset): a model-call step with answers takes them;
+- the offline MCP helpers (MBSE_MCP not live): Read Resource, Call Tool, Get Prompt and a model's MCP tools answer from
   the server's modelled primitives, else with the stubs;
 - scripted user code (MBSE_CODE=scripted, `RuntimeConfig.code_mode`): the loader's scripted code provider (`ir.code`)
   never imports the package's `steps` and `capabilities` modules: their functions are the `Scripted*` classes below,
@@ -135,6 +141,63 @@ def _calls(text: str) -> tuple[tuple[str, dict[str, Any]], ...] | None:
     return tuple(calls)
 
 
+@dataclass(frozen=True)
+class Entry:
+    """One scripted model reply: text, tool calls (a round of the loop) or a failure (`error`: its `!error` line)."""
+
+    text: str = ""
+    calls: tuple[tuple[str, dict[str, Any]], ...] = ()
+    error: str | None = None
+
+    def failure(self) -> Exception | None:
+        return failure_of(self.error) if self.error is not None else None
+
+
+def compile_line(line: str) -> tuple[Entry, ...]:
+    """The replies of one answer line (the one reader of the line grammar): `!error...` one failing reply,
+    `!calls [...] => answer` the calls then the answer (no calls or a malformed list: the answer alone), any other
+    line one text reply (as it is)."""
+    if failure_of(line) is not None:
+        return (Entry(error=line),)
+    turn = turn_of(line)
+    if turn is None:
+        return (Entry(text=line),)
+    if not turn.calls:
+        return (Entry(text=turn.answer),)
+    return (Entry(calls=turn.calls), Entry(text=turn.answer))
+
+
+def _entry(item: Any) -> Entry:
+    if isinstance(item, str):
+        return Entry(text=item)
+    if not isinstance(item, Mapping):
+        raise TypeError(f"a scripted reply is a text or an object (got {item!r})")
+    error = item.get("error")
+    if error is not None:
+        kind = str(error.get("kind", "")) if isinstance(error, Mapping) else str(error)
+        message = str(error.get("message", "")) if isinstance(error, Mapping) else ""
+        return Entry(error=f"{ERROR_PREFIX}: {kind}: {message}")
+    calls = _calls(json.dumps(item.get("tool_calls") or []))
+    if calls is None:
+        raise ValueError(f"tool_calls of a scripted reply is a list of {{name, args}} (got {item.get('tool_calls')!r})")
+    return Entry(text=str(item.get("text", "")), calls=calls)
+
+
+def compile_entries(items: Sequence[Any]) -> list[tuple[Entry, ...]]:
+    """The turns of a list of scripted replies: each ends with the first reply that calls no tool."""
+    turns: list[tuple[Entry, ...]] = []
+    current: list[Entry] = []
+    for item in items:
+        entry = _entry(item)
+        current.append(entry)
+        if not entry.calls:
+            turns.append(tuple(current))
+            current = []
+    if current:  # a list that ends in a round of calls: its last round is answered with nothing
+        turns.append((*current, Entry()))
+    return turns
+
+
 # --- the data ---------------------------------------------------------------------------------------------------
 
 
@@ -144,6 +207,7 @@ class OfflineData:
 
     answers: dict[str, list[str]] = field(default_factory=dict)
     agents: dict[str, str] = field(default_factory=dict)
+    llm_calls: dict[str, list[Any]] = field(default_factory=dict)
     steps: dict[str, Any] = field(default_factory=dict)
     capabilities: dict[str, dict[str, Any]] = field(default_factory=dict)
     servers: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -154,6 +218,7 @@ class OfflineData:
         return cls(
             answers={str(k): [str(line) for line in v] for k, v in (data.get("answers") or {}).items()},
             agents={str(k): str(v) for k, v in (data.get("agents") or {}).items()},
+            llm_calls={str(k): list(v) for k, v in (data.get("llm_calls") or {}).items()},
             steps=dict(data.get("steps") or {}),
             capabilities={str(k): dict(v) for k, v in (data.get("capabilities") or {}).items()},
             servers={str(k): dict(v) for k, v in (data.get("servers") or {}).items()},
@@ -175,11 +240,13 @@ class Offline:
         self._rt = rt
         self.data = OfflineData()
         self.uses: dict[str, int] = {}
+        self._turns: dict[str, list[tuple[Entry, ...]]] = {}
         self._lock = threading.Lock()  # sync steps and tools use it from worker threads
 
     def configure(self, data: OfflineData) -> None:
         self.data = data
         self.uses = {}
+        self._turns = {}
 
     @property
     def scripted(self) -> bool:
@@ -200,11 +267,44 @@ class Offline:
         self._rt.events.emit("answered", node=node, line=line + 1, lines=len(lines), uses=used + 1)
         return lines[line]
 
+    def turns(self, node: str) -> list[tuple[Entry, ...]]:
+        """The scripted turns of a model-call step: its `llm_calls` replies, else its `answers` lines (empty: none)."""
+        cached = self._turns.get(node)
+        if cached is None:
+            if node in self.data.llm_calls:
+                cached = compile_entries(self.data.llm_calls[node])
+            else:
+                cached = [compile_line(line) for line in self.data.answers.get(node, [])]
+            self._turns[node] = cached
+        return cached
+
+    def script_for(self, name: str, node_id: str = "", enclosing: Sequence[str] = ()) -> str | None:
+        """The node whose replies a model call takes, when it has some (None: it echoes). THE one lookup: the step's own
+        id (a node of model.json), else - for older generated code that knows only a title - the id `agents` names for
+        it, else the nearest of `enclosing` (the ids of the steps around it, innermost first) that has replies."""
+        own = node_id or self.data.agents.get(name)
+        for candidate in (own, *enclosing):
+            if candidate and self.turns(candidate):
+                return candidate
+        return None
+
     def agent(self, name: str, node_id: str = "") -> str | None:
-        """The node whose answers an agent takes, when it has answers (None: it echoes): its own id (an agent of
-        model.json), else the id `agents` names for its title (older generated code knows only the title)."""
-        node = node_id or self.data.agents.get(name)
-        return node if node is not None and self.data.answers.get(node) else None
+        """`script_for` without enclosing steps (older name)."""
+        return self.script_for(name, node_id)
+
+    def next_turn(self, node: str | None) -> tuple[Entry, ...] | None:
+        """The turn `node` replies with now, counted as one use (None: it has no replies)."""
+        if not node:
+            return None
+        turns = self.turns(node)
+        if not turns:
+            return None
+        with self._lock:
+            used = self.uses.get(node, 0)
+            self.uses[node] = used + 1
+        index = min(used, len(turns) - 1)
+        self._rt.events.emit("answered", node=node, line=index + 1, lines=len(turns), uses=used + 1)
+        return turns[index]
 
     # --- MCP servers offline --------------------------------------------------------------------------------------
 
@@ -372,6 +472,7 @@ class ScriptedPrompt:
 
 
 __all__ = [
+    "Entry",
     "Offline",
     "OfflineData",
     "ScriptedCode",
@@ -380,6 +481,8 @@ __all__ = [
     "ScriptedResource",
     "ScriptedTool",
     "Turn",
+    "compile_entries",
+    "compile_line",
     "failure_of",
     "fill",
     "parse_payload",

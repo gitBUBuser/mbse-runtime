@@ -15,7 +15,7 @@ What a team is, built here from the IR:
   team order; live, the model picks the next worker or FINISH;
 - the `Team` and the step: `run_team`, then `merge_updates` of what the team wrote.
 
-The lead's instructions (persona and prompt, placeholders filled) and the agent workers' turns come from the agent
+The lead's instructions (prompt and persona, placeholders filled) and the agent workers' turns come from the agent
 handler (`handlers.agent.instructions` / `handlers.agent.turn`).
 """
 

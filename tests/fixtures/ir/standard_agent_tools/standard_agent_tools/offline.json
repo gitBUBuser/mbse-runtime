@@ -1,0 +1,12 @@
+{
+  "llm_calls": {
+    "n_llm": [
+      {"text": "", "tool_calls": [{"name": "search", "args": {"q": "bees"}}, {"name": "search", "args": {"q": "wasps"}}]},
+      {"text": "Ants too?", "tool_calls": [{"name": "search", "args": {"q": "ants"}}]},
+      "Bees, wasps and ants live here."
+    ]
+  },
+  "answers": {
+    "cap_search": ["2 bees", "1 wasp", "3 ants"]
+  }
+}

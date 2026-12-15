@@ -4,7 +4,11 @@
 Messages are OpenAI-shaped dicts (`{"role": "user" | "assistant" | "tool", ...}`); the system prompt is passed apart.
 An assistant message with tool calls is `{"role": "assistant", "content": text, "tool_calls": [{"id", "type":
 "function", "function": {"name", "arguments": <JSON text>}}]}`; its answers are `{"role": "tool", "tool_call_id",
-"content"}`.
+"content"}`. `content` is a text, or a list of text blocks when a part of it carries a cache marker (llm/messages.py).
+
+The options of one call that the client protocol has no parameter for (`LlmCall.tool_choice`, `temperature`, ...) reach
+a client through `in_flight()`: the engine sets the call (after the `before_llm` hook) while the client works on it.
+Clients that do not read it ignore them; the built-in live client sends each one that is set.
 """
 
 from __future__ import annotations
@@ -26,6 +30,10 @@ class ToolCall:
     args: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
 
+    def wire(self) -> dict[str, Any]:
+        """The call as an assistant message carries it to the provider."""
+        return {"id": self.id, "type": "function", "function": {"name": self.name, "arguments": json.dumps(self.args, ensure_ascii=False)}}
+
 
 @dataclass
 class Usage:
@@ -40,29 +48,47 @@ class Usage:
 
 @dataclass
 class Reply:
-    """A model's answer: text, tool calls, usage and why it stopped ("stop", "tool_calls", "length", ...)."""
+    """A model's answer: text, tool calls, usage, why it stopped ("stop", "tool_calls", "length", ...) and the
+    provider's reasoning text when it gave one."""
 
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
     stop_reason: str = "stop"
+    reasoning: str | None = None
 
     def message(self) -> dict[str, Any]:
         """The reply as the assistant message that goes back into the conversation."""
         message: dict[str, Any] = {"role": "assistant", "content": self.text}
         if self.tool_calls:
-            message["tool_calls"] = [
-                {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": json.dumps(call.args, ensure_ascii=False)}}
-                for call in self.tool_calls
-            ]
+            message["tool_calls"] = [call.wire() for call in self.tool_calls]
         return message
+
+    def ended(self) -> str:
+        """Why the answer ended, as a model call's events and outputs say it (`stop_reason`): "tool_calls" (it asks for
+        tools), "max_tokens" (cut at its output tokens: still an answer) or "end"."""
+        if self.tool_calls or self.stop_reason in ("tool_calls", "function_call"):
+            return "tool_calls"
+        if self.stop_reason in ("length", "max_tokens"):
+            return "max_tokens"
+        return "end"
 
 
 @dataclass
 class LlmCall:
     """A model call as `before_llm` / `after_llm` hooks see it. A `before_llm` hook may return a changed copy
     (another model, redacted text, ...). `node` is the agent's title, `node_id` its model id ("" from older
-    generated code). `schema` is set for a structured call: a JSON Schema object."""
+    generated code). `schema` is set for a structured call: a JSON Schema object.
+
+    The options after `node_id` are an `llm_call` step's (None = not set: the agent's settings, else the defaults):
+    `tool_choice` ("auto", "none", "required"), `parallel_tool_calls`, `reasoning_effort` and `temperature` are sent
+    only when set; `max_tokens`, `timeout` (seconds) and `strict` win over the agent's settings; `provider_options` go
+    to the call unchanged and win over everything; `system_cache` is the cache marker of the system text.
+
+    `node` is the title of the step the call acts for, and `acting_id` its id when that is not `node_id` (a model call
+    inside a frame, an activity that acts as one step: `node` / `acting_id` name the step the frame acts as, `node_id`
+    the model-call step itself, the id its dry-run replies are found by). `path` is the inner step's run path inside a
+    frame ("" outside inner steps)."""
 
     node: str
     model: str
@@ -72,16 +98,29 @@ class LlmCall:
     schema: Any = None
     prompt: str | None = None
     node_id: str = ""
+    tool_choice: str | None = None
+    parallel_tool_calls: bool | None = None
+    reasoning_effort: str | None = None
+    temperature: float | None = None
+    max_tokens: int | None = None
+    timeout: float | None = None
+    strict: bool | None = None
+    provider_options: dict[str, Any] | None = None
+    system_cache: str | None = None
+    acting_id: str = ""
+    path: str = ""
 
 
 @dataclass
 class ToolRequest:
-    """A tool call as the `before_tool` hook sees it (return False to block it)."""
+    """A tool call as the `before_tool` hook sees it (return False to block it). `node` is the title of the step the call
+    acts for; `path` the inner step's run path when it is made by an inner step of a frame ("" otherwise)."""
 
     node: str
     name: str
     args: dict[str, Any]
     server: str | None = None
+    path: str = ""
 
 
 @runtime_checkable
@@ -122,6 +161,31 @@ class LLMClient(Protocol):
 
 
 STRUCTURED_USAGE: FrameField[Usage | None] = FrameField("structured_usage")  # a field of the Frame
+
+
+@dataclass
+class InFlight:
+    """The model call a client is working on (the `LlmCall` after the `before_llm` hook) and the reasoning text a
+    structured call's client reports (`report_reasoning`)."""
+
+    call: LlmCall
+    reasoning: str | None = None
+
+
+IN_FLIGHT: FrameField[InFlight | None] = FrameField("llm_call")  # a field of the Frame, set by the engine
+
+
+def in_flight() -> LlmCall | None:
+    """The call a client is making now (None outside the engine): its options beyond the protocol's parameters."""
+    flight = IN_FLIGHT.get()
+    return flight.call if flight is not None else None
+
+
+def report_reasoning(text: str | None) -> None:
+    """`complete_structured` returns only the answer; a live client reports the provider's reasoning text through this."""
+    flight = IN_FLIGHT.get()
+    if flight is not None and text:
+        flight.reasoning = text
 
 
 def report_usage(usage: Usage) -> None:

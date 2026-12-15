@@ -6,7 +6,9 @@ answer) look like, as the IR carries it - `{"type": "object", "title": ..., "pro
 - `fields(schema)`: the answer's fields in order with their defaults - what the offline clients answer with;
 - `first_is_text(schema)`: whether the first field is a plain `str` (an offline line fills it as text);
 - `answer(schema, value)`: a model's answer checked with `jsonschema`, its missing fields filled with their defaults
-  and the fields the schema does not name dropped (raises `jsonschema.ValidationError`; no coercion).
+  and the fields the schema does not name dropped (raises `jsonschema.ValidationError`; no coercion);
+- `strict(schema)`: the schema as a provider's strict mode takes it (every field required, no other fields, no
+  defaults); what a call with `strict` sends, while `answer` still checks against the schema itself.
 """
 
 from __future__ import annotations
@@ -80,6 +82,38 @@ def _filled(value: Any, node: Any, root: Mapping[str, Any]) -> Any:
     if isinstance(value, list) and node.get("items") is not None:
         return [_filled(item, node["items"], root) for item in value]
     return value
+
+
+_NAMED = ("properties", "$defs")  # maps of name -> schema: their keys are names, not keywords
+_LITERAL = ("enum", "const", "examples")  # values, not schemas
+
+
+def strict(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """The schema as a provider's strict mode takes it (OpenAI's structured outputs): every object that names its
+    properties lists them all in `required` and gets `additionalProperties: false` (unless it says otherwise), and no
+    node keeps a `default` (with every field required, a default is never used). A copy; `schema` is unchanged.
+    Objects without named properties (a `dict`, an untyped value) are kept as they are: strict providers refuse them."""
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, list):
+            return [walk(item) for item in node]
+        if not isinstance(node, Mapping):
+            return node
+        out: dict[str, Any] = {}
+        for key, value in node.items():
+            if key == "default":
+                continue
+            if key in _NAMED and isinstance(value, Mapping):
+                out[key] = {name: walk(sub) for name, sub in value.items()}
+            else:
+                out[key] = copy.deepcopy(value) if key in _LITERAL else walk(value)
+        properties = node.get("properties")
+        if isinstance(properties, Mapping):
+            out["required"] = list(properties)
+            out.setdefault("additionalProperties", False)
+        return out
+
+    return walk(schema)
 
 
 def answer(schema: Mapping[str, Any], value: Any) -> dict[str, Any]:

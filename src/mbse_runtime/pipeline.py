@@ -16,6 +16,7 @@ Rules the order encodes (checked by the pytest and contract suites):
 - the step limit counts a step before its gate (every step that starts counts 1, a retry never);
 - `node_finished` comes before the `on_node_end` hook, which comes before the step's `state` event;
 - a stop (a budget, Ctrl+C) and a failure nobody catches are reported, then raised; a cancellation reports nothing;
+- a step's `node_finished` carries what it reported (`report`) when it succeeds, after the fields every step has;
 - the requirement check sees the step's raw writes and its output (`set_output`), a violation is the attempt's failure
   (a retry or clause naming `requirement-violated` takes it) and nothing of the attempt is committed;
 - a route runs after the step's writes are committed, on the token's new state, and a failing route is a `routing`
@@ -32,8 +33,9 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from mbse_runtime import failures
+from mbse_runtime import context, failures
 from mbse_runtime.context import NODE, NodeInfo
+from mbse_runtime.handlers import announced
 from mbse_runtime.requirements import holds
 
 if TYPE_CHECKING:
@@ -95,12 +97,14 @@ async def step_limit(run: Any, step: Step, inner: Inner) -> None:
 
 
 async def debug_gate(run: Any, step: Step, inner: Inner) -> None:
-    """The debug controller's gate: a step may be held here (a breakpoint, Step); it announces itself once it passed."""
+    """The debug controller's gate: a step may be held here (a breakpoint, Step); it announces itself once it passed. The
+    steps of a frame (`RunInfo.frame`) have no gate: the acting step passed its own, a breakpoint on an inner step is
+    ignored and Step steps over the frame; they still announce themselves and count as running."""
     debug = run.rt.debug
     flight = None
-    if debug.active:
+    if debug.active and run.run.frame is None:
         flight = await debug.gate(run.run.path, run.activity.name, _label(step), step.node.name)
-    run._emit("node_started", node=_label(step))
+    run._emit("node_started", node=_label(step), **announced(step.node.fn, step.token.state, copy_state=not step.node.reads_only))
     debug.running += 1
     try:
         await inner()
@@ -120,6 +124,9 @@ async def hooks(run: Any, step: Step, inner: Inner) -> None:
     """`on_node_start` / `on_node_end` (hooks.py): the end sees the committed writes, and the failure when there was one."""
     step.started = time.perf_counter()
     step.info = node_info(step.node, step.token.state)
+    if run.run.frame is not None and not run.hooks.inner_steps():
+        await inner()  # the steps of a frame are seen by the hooks only when hooks.py opts in (`INNER_STEPS = True`)
+        return
     await run.hooks.call("on_node_start", run.run, step.info)
     try:
         await inner()
@@ -141,7 +148,8 @@ async def finished_events(run: Any, step: Step, inner: Inner) -> None:
     except BaseException as error:  # uncaught, or a stop (a budget, Ctrl+C): reported, then raised
         run._finished(node, [], error, step.started)
         raise
-    run._finished(node, sorted(step.update), step.error, step.started, after=step.targets)
+    reported = step.info.report if step.info is not None and step.error is None else None
+    run._finished(node, sorted(step.update), step.error, step.started, after=step.targets, report=reported)
     if step.clause is not None and step.error is not None:
         run._emit(
             "error_caught",
@@ -168,7 +176,7 @@ async def catch(run: Any, step: Step, inner: Inner) -> None:
         if clause is None:
             raise
         step.update = run._error_update(node, clause, error, step.attempts)
-        run._write(step.token, node.label, step.update)
+        run._write(step.token, node.label, step.update, clause.goto)
         step.targets, step.error, step.clause = [clause.goto], error, clause
 
 
@@ -179,7 +187,7 @@ async def route(run: Any, step: Step, inner: Inner) -> None:
     try:
         step.targets = await run._route(step.node, step.token)
     except Exception as error:  # the route is part of the step but is never run again: no retry
-        failures.tag(error, "routing", step.node.label)
+        _tag(run, error, "routing", step.node)
         raise
     finally:
         NODE.reset(current)
@@ -215,16 +223,21 @@ async def retry(run: Any, step: Step, inner: Inner) -> None:
 
 
 async def work(run: Any, step: Step, inner: Inner) -> None:
-    """The node's own work on a copy of its token's state. A failure inside the function is tagged with the step's kind
+    """The node's own work on a copy of its token's state (a `reads_only` step: on the state itself, and its update is
+    copied instead, so nothing of the state reaches a record or an event by reference). A failure inside the function is tagged with the step's kind
     and title (`guard`); one in handling its result is not."""
     from mbse_runtime.scheduler import call_fn, normalize_update
 
     node = step.node
     try:
-        result = await call_fn(node.fn, copy.deepcopy(step.token.state))
+        if node.reads_only:
+            result = await call_fn(node.fn, step.token.state)
+            result = copy.deepcopy(result) if isinstance(result, dict) else result
+        else:
+            result = await call_fn(node.fn, copy.deepcopy(step.token.state))
     except Exception as error:
         if node.guard:
-            failures.tag(error, node.kind, node.label)
+            _tag(run, error, node.kind, node)
         raise
     step.update = normalize_update(node, result, run.keys, step.info.extra if step.info is not None else {})
     await inner()
@@ -249,8 +262,18 @@ async def requirements(run: Any, step: Step, inner: Inner) -> None:
             run.rt.requirements.verify(check.id, check.text, holds(lambda check=check: check.rule(scope)), check.strict)
     except Exception as error:
         if node.guard:
-            failures.tag(error, node.kind, node.label)
+            _tag(run, error, node.kind, node)
         raise
+
+
+def _tag(run: Any, error: BaseException, kind: str, node: Node) -> None:
+    """`failures.tag` for a failure of `node`. Inside a frame the step is the one the frame acts as (its title), and the
+    failure also names the inner step's full path."""
+    frame = run.run.frame
+    if frame is None:
+        failures.tag(error, kind, node.label)
+        return
+    failures.tag(error, kind, frame.acting.node.title, f"{context.place_path()}/{node.name}")
 
 
 def _key_output(key: str, state: Any, update: Any, keys: Any) -> Any:
@@ -273,6 +296,15 @@ def set_output(value: Any) -> None:
     info = NODE.get()
     if info is not None:
         info.output = value
+
+
+def report(**fields: Any) -> None:
+    """Adds fields to the running step's `node_finished` when it succeeds (fields that are None are left out): what
+    the step did besides its writes, by the names its event schema gives them (an `llm_call` step's `text`, a
+    `call_tool` step's `tool` and `approval`, ...). Call it from the step function."""
+    info = NODE.get()
+    if info is not None:
+        info.report.update(fields)
 
 
 def node_info(node: Node, state: Any) -> NodeInfo:

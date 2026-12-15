@@ -626,7 +626,7 @@
       }
     },
     "error_caught": {
-      "description": "A step's exception flow caught its failure.",
+      "description": "A step's exception flow caught its failure, or a loop's or for_each's own clause caught the region's (node: the region's id).",
       "required": [
         "activity",
         "node",
@@ -670,11 +670,58 @@
             "string",
             "null"
           ]
+        },
+        "path": {
+          "type": "string",
+          "description": "A step inside a loop or for_each region (PROTOCOL.md 3.2): its place, the run path plus one segment per round (<loop>#<k>) and item (<for_each>[<i>]) it is in, e.g. 'Main#1/loop#2/tool_calls[0]'."
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A step inside a loop region: the innermost loop's round, from 1."
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A step inside a loop region: the innermost loop's most rounds."
+        },
+        "item": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A step inside a for_each region: the innermost for_each's item, from 0."
+        },
+        "frame": {
+          "$ref": "#/$defs/frame",
+          "description": "An inner step of a frame, an activity that acts as one step (PROTOCOL.md 3.5): the step it works for."
         }
       }
     },
+    "frame": {
+      "description": "The step an inner step works for (PROTOCOL.md 3.5): the acting step's run path and node id, as its own events name it, and the frame's own path.",
+      "type": "object",
+      "required": [
+        "run_path",
+        "node",
+        "path"
+      ],
+      "properties": {
+        "run_path": {
+          "type": "string",
+          "description": "The acting step's run path."
+        },
+        "node": {
+          "type": "string",
+          "description": "The acting step's node id."
+        },
+        "path": {
+          "type": "string",
+          "description": "The frame's own path: <run_path>/<the acting step's name>#<n>, n counting its turns there from 1."
+        }
+      },
+      "additionalProperties": false
+    },
     "llm_usage": {
-      "description": "A model call finished: the program's totals so far, this call's usage (call), the model and what it was given (context: messages, or an agent's parts by source). node: the running step's id; step: the agent's name.",
+      "description": "A model call finished: the program's totals so far, this call's usage (call), the model and what it was given (context: messages, or an agent's parts by source). node: the acting step's id; step: the agent's name (an llm_call step's title; inside a frame, the title of the step the frame acts as). frame and path: a call made inside an inner step of the acting step's turn or of a frame (PROTOCOL.md 3.5); node, step and run_path still name the acting step, which the usage is charged to. path without frame: the step runs inside a loop or for_each region.",
       "required": [
         "node",
         "step",
@@ -753,16 +800,24 @@
               },
               "source": {
                 "type": "string",
-                "description": "Where the part came from (an agent of model.json): persona, instructions, «prompt» name(args), «resource» uri, Input data: <keys>, draft. Absent: a whole message."
+                "description": "Where the part came from (an agent of model.json, or a message part's source): persona, instructions, «prompt» name(args), «resource» uri, Input data: <keys>, draft. Absent: a whole message, or a part without a source."
               }
             },
             "additionalProperties": false
           }
+        },
+        "frame": {
+          "$ref": "#/$defs/frame",
+          "description": "A call made inside an inner step of an agent's turn (PROTOCOL.md 3.5): the step it works for."
+        },
+        "path": {
+          "type": "string",
+          "description": "With frame: the inner step's run path. Without frame: a call of a step inside a loop or for_each region: the step's place (PROTOCOL.md 3.2)."
         }
       }
     },
     "log": {
-      "description": "Something for the Run Log (dropped or cut events, ...).",
+      "description": "Diagnostic or warning log entry (dropped or cut events, ...). With frame: a warning of an inner step of an agent's turn (node, round, rounds; PROTOCOL.md 3.5). Without frame, with region: a loop region's rounds ran out (node warn_rounds, region, round, rounds, and path when the loop is nested; PROTOCOL.md 3.4).",
       "required": [
         "level",
         "message"
@@ -773,11 +828,37 @@
         },
         "message": {
           "type": "string"
+        },
+        "frame": {
+          "$ref": "#/$defs/frame",
+          "description": "An inner step of an agent's turn (PROTOCOL.md 3.5): the step it works for."
+        },
+        "node": {
+          "type": "string",
+          "description": "With frame: the inner step that warns (warn_rounds); without: warn_rounds, a loop region whose rounds ran out (with region)."
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "warn_rounds: the round that was the last, from 1."
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "warn_rounds: the most rounds (the model calls of a tool loop, the rounds of a loop region)."
+        },
+        "region": {
+          "type": "string",
+          "description": "A loop region's warn_rounds warning (when_rounds_run_out return_last): the loop's name."
+        },
+        "path": {
+          "type": "string",
+          "description": "A loop region's warn_rounds warning, when the loop lies inside another loop or for_each region: the loop's place."
         }
       }
     },
     "node_finished": {
-      "description": "A step ends: the keys it wrote, its error (null or the message) and its duration in seconds.",
+      "description": "A step ends: the keys it wrote, its error (null or the message) and its duration in seconds. A step that reports what it did adds it when it succeeds: list_tools (tools), llm_call (text, tool_calls, fields, stop_reason) and call_tool with a tool handle (tool, result, approval). frame: an inner step (PROTOCOL.md 3.5): there is no next; an inner step of an agent's turn that nothing schedules has keys [], an inner step of a frame (an activity that acts as one step) lists the keys it wrote; what it did is in tools, text, tool_calls, fields, result and approval as they apply. path (with round, rounds and item as they apply): a step inside a loop or for_each region (PROTOCOL.md 3.2).",
       "required": [
         "activity",
         "node",
@@ -816,11 +897,84 @@
             "type": "string"
           },
           "description": "The steps the flow goes on to (node ids; '__end__' for the end of the run); a caught failure's: its handler's. Not on a team worker's turn."
+        },
+        "frame": {
+          "$ref": "#/$defs/frame",
+          "description": "An inner step of an agent's turn (PROTOCOL.md 3.5): the step it works for."
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An inner step of a tool loop, or a step inside a loop region: its round, from 1 (the innermost loop's)."
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "An inner step of a tool loop: the model calls it may make at most; a step inside a loop region: the innermost loop's most rounds."
+        },
+        "item": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A tool call: its place in the reply's calls, from 0; a step inside a for_each region: the innermost for_each's item, from 0."
+        },
+        "tool": {
+          "type": "string",
+          "description": "A tool call (call_tool): the name of the tool called."
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "list_tools: the names of the tools listed (the tools the model is offered)."
+        },
+        "text": {
+          "type": "string",
+          "description": "A model call (llm_text, llm_tools, llm_call): the reply's text."
+        },
+        "tool_calls": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "llm_tools, llm_call: the tools the reply asked for, in order."
+        },
+        "fields": {
+          "type": "object",
+          "description": "llm_schema, llm_schema_draft, a structured llm_call: the structured answer's fields."
+        },
+        "stop_reason": {
+          "enum": [
+            "end",
+            "tool_calls",
+            "max_tokens"
+          ],
+          "description": "llm_call: why the answer ended: it is complete, it asks for tools, or it was cut at its output tokens."
+        },
+        "result": {
+          "type": "string",
+          "description": "call_tool: what the model gets back (the tool's result as text, or why there is none)."
+        },
+        "approval": {
+          "enum": [
+            "free",
+            "allowlist",
+            "remembered",
+            "once",
+            "always",
+            "denied",
+            "blocked"
+          ],
+          "description": "call_tool: how the call was let through or not: no rule, the allowlist, allowed always before, a person (once, always) or denied by a person; blocked by the before_tool hook. Absent when the call never reached the gate."
+        },
+        "path": {
+          "type": "string",
+          "description": "A step inside a loop or for_each region (PROTOCOL.md 3.2): its place, the run path plus one segment per round (<loop>#<k>) and item (<for_each>[<i>]) it is in, e.g. 'Main#1/loop#2/tool_calls[0]'."
         }
       }
     },
     "node_started": {
-      "description": "A step starts. team: the team step's name, for a team worker's turn.",
+      "description": "A step starts. team: the team step's name, for a team worker's turn. frame: an inner step of an agent's turn (PROTOCOL.md 3.5), with round, rounds, item, tool, args, server and tool_id as they apply. path (with round, rounds and item as they apply): a step inside a loop or for_each region (PROTOCOL.md 3.2).",
       "required": [
         "activity",
         "node"
@@ -834,6 +988,45 @@
         },
         "team": {
           "type": "string"
+        },
+        "frame": {
+          "$ref": "#/$defs/frame",
+          "description": "An inner step of an agent's turn (PROTOCOL.md 3.5): the step it works for."
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An inner step of a tool loop, or a step inside a loop region: its round, from 1 (the innermost loop's)."
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "An inner step of a tool loop: the model calls it may make at most; a step inside a loop region: the innermost loop's most rounds."
+        },
+        "item": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A tool call: its place in the reply's calls, from 0; a step inside a for_each region: the innermost for_each's item, from 0."
+        },
+        "tool": {
+          "type": "string",
+          "description": "A tool call: the name the model called."
+        },
+        "args": {
+          "type": "object",
+          "description": "A tool call: the arguments the model gave."
+        },
+        "server": {
+          "type": "string",
+          "description": "A tool call: the MCP server of the tool."
+        },
+        "tool_id": {
+          "type": "string",
+          "description": "A tool call: the capability the tool comes from (the model's id)."
+        },
+        "path": {
+          "type": "string",
+          "description": "A step inside a loop or for_each region (PROTOCOL.md 3.2): its place, the run path plus one segment per round (<loop>#<k>) and item (<for_each>[<i>]) it is in, e.g. 'Main#1/loop#2/tool_calls[0]'."
         }
       }
     },
@@ -872,12 +1065,12 @@
         },
         "message": {
           "type": "string",
-          "description": "How it ended, for the Run Log: '' normally, 'Stopped.', 'Stopped: <budget>', or the failure."
+          "description": "How the run ended: '' normally, 'Stopped.', 'Stopped: <budget>', or the failure."
         }
       }
     },
     "flow": {
-      "description": "A token passes a control node (a fork, join, merge or final). A join sends it when it fires.",
+      "description": "A token passes a control node (a fork, join, merge or final). A join sends it when it fires. path, round, rounds, item: a control node inside a loop or for_each region (a loop's head each round).",
       "required": [
         "activity",
         "node",
@@ -907,6 +1100,25 @@
             "type": "string"
           },
           "description": "The nodes the flows go on to (node ids; '__end__' for the end of the run); empty for a final."
+        },
+        "path": {
+          "type": "string",
+          "description": "A step inside a loop or for_each region (PROTOCOL.md 3.2): its place, the run path plus one segment per round (<loop>#<k>) and item (<for_each>[<i>]) it is in, e.g. 'Main#1/loop#2/tool_calls[0]'."
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A step inside a loop region: the innermost loop's round, from 1."
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A step inside a loop region: the innermost loop's most rounds."
+        },
+        "item": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A step inside a for_each region: the innermost for_each's item, from 0."
         }
       }
     },
@@ -915,7 +1127,7 @@
       "properties": {}
     },
     "paused": {
-      "description": "A step is held before it starts: at a breakpoint, or while stepping. step, step_into and resume go on. held: every step held right now, of every run (the IDE's run switcher; focus picks one).",
+      "description": "A step is held before it starts: at a breakpoint, or while stepping. step, step_into and resume go on. held: every step held right now, of every run (use focus to pick which held run to step).",
       "required": [
         "activity",
         "node",
@@ -953,15 +1165,23 @@
               },
               "node": {
                 "type": "string"
+              },
+              "path": {
+                "type": "string",
+                "description": "That step runs inside a loop or for_each region: its place."
               }
             },
             "additionalProperties": false
           }
+        },
+        "path": {
+          "type": "string",
+          "description": "The step held runs inside a loop or for_each region: its place (PROTOCOL.md 3.2)."
         }
       }
     },
     "region_cancelled": {
-      "description": "A caught failure cancelled a try region: every other flow in it stopped.",
+      "description": "A caught failure cancelled a try region (every other flow in it stopped), or stopped a loop's or for_each's pass because its handler lies outside it (region: the loop or for_each).",
       "required": [
         "activity",
         "node",
@@ -983,6 +1203,29 @@
             "type": "string"
           },
           "description": "The ids of the nodes whose flows were dropped or whose running steps were cancelled, sorted."
+        },
+        "path": {
+          "type": "string",
+          "description": "A step inside a loop or for_each region (PROTOCOL.md 3.2): its place, the run path plus one segment per round (<loop>#<k>) and item (<for_each>[<i>]) it is in, e.g. 'Main#1/loop#2/tool_calls[0]'."
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A step inside a loop region: the innermost loop's round, from 1."
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A step inside a loop region: the innermost loop's most rounds."
+        },
+        "item": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A step inside a for_each region: the innermost for_each's item, from 0."
+        },
+        "frame": {
+          "$ref": "#/$defs/frame",
+          "description": "An inner step of a frame, an activity that acts as one step (PROTOCOL.md 3.5): the step it works for."
         }
       }
     },
@@ -1056,7 +1299,7 @@
       }
     },
     "run_started": {
-      "description": "A run starts. calls: the call steps on the way, outermost first ([] for a top-level run); state: its input. A run of an activity's runner (each top-level run of a program) also has run (its number) and trigger (the trigger's node id, or ''); a nested run never has them. A run a signal started also has signal (its name) and sent_by: the Send Signal step that sent it ({run_path, node}), or null when it was not a step (⚡ Fire).",
+      "description": "A run starts. calls: the call steps on the way, outermost first ([] for a top-level run); state: its input. A run of an activity's runner (each top-level run of a program) also has run (its number) and trigger (the trigger's node id, or ''); a nested run never has them. A run a signal started also has signal (its name) and sent_by: the Send Signal step that sent it ({run_path, node}), or null when it was not a step (via the fire command or external code).",
       "required": [
         "activity",
         "calls",
@@ -1160,7 +1403,7 @@
       }
     },
     "state": {
-      "description": "The keys a run wrote, with their new values (after a top-level run's input and after each step that wrote something, and after a join).",
+      "description": "The keys a run wrote, with their new values (after a top-level run's input and after each step that wrote something, and after a join). path, round, rounds, item: written inside a loop or for_each region (a round's round_key, an item's own keys, a step's writes there).",
       "required": [
         "activity",
         "values"
@@ -1171,6 +1414,25 @@
         },
         "values": {
           "type": "object"
+        },
+        "path": {
+          "type": "string",
+          "description": "A step inside a loop or for_each region (PROTOCOL.md 3.2): its place, the run path plus one segment per round (<loop>#<k>) and item (<for_each>[<i>]) it is in, e.g. 'Main#1/loop#2/tool_calls[0]'."
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A step inside a loop region: the innermost loop's round, from 1."
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A step inside a loop region: the innermost loop's most rounds."
+        },
+        "item": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A step inside a for_each region: the innermost for_each's item, from 0."
         }
       }
     },
@@ -1198,6 +1460,29 @@
         },
         "error_type": {
           "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "description": "A step inside a loop or for_each region (PROTOCOL.md 3.2): its place, the run path plus one segment per round (<loop>#<k>) and item (<for_each>[<i>]) it is in, e.g. 'Main#1/loop#2/tool_calls[0]'."
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A step inside a loop region: the innermost loop's round, from 1."
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A step inside a loop region: the innermost loop's most rounds."
+        },
+        "item": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A step inside a for_each region: the innermost for_each's item, from 0."
+        },
+        "frame": {
+          "$ref": "#/$defs/frame",
+          "description": "An inner step of a frame, an activity that acts as one step (PROTOCOL.md 3.5): the step it works for."
         }
       }
     },
@@ -1217,7 +1502,7 @@
       }
     },
     "waiting": {
-      "description": "A step waits: for a signal, or for the answer to a question (expires: epoch seconds, or null).",
+      "description": "A step waits: for a signal, or for the answer to a question (expires: epoch seconds, or null). path: the step runs inside a loop or for_each region.",
       "required": [
         "node"
       ],
@@ -1251,6 +1536,10 @@
           "items": {
             "type": "string"
           }
+        },
+        "path": {
+          "type": "string",
+          "description": "A step inside a loop or for_each region: its place (PROTOCOL.md 3.2)."
         }
       },
       "oneOf": [

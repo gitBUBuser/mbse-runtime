@@ -14,7 +14,7 @@ from typing import Any
 
 from mbse_runtime import approvals
 from mbse_runtime import keys as keys_mod
-from mbse_runtime.handlers import LoadContext, StepFunction
+from mbse_runtime.handlers import LoadContext, StepFunction, reads_only
 from mbse_runtime.ir.text import filler
 
 
@@ -35,6 +35,7 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     key = node["key"]
     keys = load.keys
 
+    @reads_only
     async def approval(state: Mapping[str, Any]) -> dict[str, Any]:
         answer = await approvals.ask(node_id, title, question(state), **options)
         return keys_mod.write_entry(keys, key, answer)

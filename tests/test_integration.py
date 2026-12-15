@@ -255,7 +255,7 @@ def test_two_map_items_wait_at_one_approval_node_and_nothing_runs_twice(out, ord
             await until(lambda: ("finish", f"t{order[0]}") in ran)
             assert not task.done() and len(approvals.pending()) == 1
             ide.command(current(), "answer", {"request": requests[order[1]].id, "answer": f"yes {order[1]}"})
-        else:  # ⚡ Fire answers the oldest request of the node
+        else:  # `fire` answers the oldest request of the node
             oldest = [int(request.key[0].rpartition("[")[2][0]) for request in approvals.pending()]
             ide.command(current(), "fire", {"node": "node_exec", "payload": f"yes {oldest[0]}"})
             await until(lambda: len(approvals.pending()) == 1)

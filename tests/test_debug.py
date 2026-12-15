@@ -265,7 +265,7 @@ def test_step_on_a_send_signal_stays_on_the_sender_and_the_listener_run_waits_he
         ("Consumer#1", "log2", "step"),
     ]
     second = [e for e in seen if e["type"] == "paused"][1]
-    assert {h["run_path"] for h in second["held"]} == {"Producer#1", "Consumer#1"}  # the run switcher's list
+    assert {h["run_path"] for h in second["held"]} == {"Producer#1", "Consumer#1"}  # all held runs listed
     started = next(e for e in seen if e["type"] == "run_started" and e["run_path"] == "Consumer#1")
     assert (started["signal"], started["sent_by"]) == ("go", {"run_path": "Producer#1", "node": "send"})
 

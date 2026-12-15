@@ -7,10 +7,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from mbse_runtime.handlers import LoadContext, StepFunction
+from mbse_runtime.handlers import LoadContext, StepFunction, reads_only
 
 
 def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
+    @reads_only
     def nothing(state: Mapping[str, Any]) -> dict[str, Any]:
         return {}
 

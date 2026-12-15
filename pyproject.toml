@@ -82,6 +82,7 @@ max-complexity = 15
 [tool.ruff.lint.per-file-ignores]
 "src/mbse_runtime/__main__.py" = ["T20"]  # CLI entry point prints usage diagnostics
 "src/mbse_runtime/cli.py" = ["T20"]  # CLI entry point prints JSON end state and status lines
+"src/mbse_runtime/handlers/__init__.py" = ["BLE001"]  # announced() runs best-effort node_started previews; any Exception defers to work() inside retry/catch
 "src/mbse_runtime/ide.py" = ["BLE001"]  # JSON-RPC dispatch boundary converts arbitrary handler Exceptions into error replies
 "src/mbse_runtime/mcp.py" = ["BLE001"]  # background anyio task-group owner forwards any SDK/BaseExceptionGroup failure to caller future
 "src/mbse_runtime/requirements.py" = ["BLE001"]  # holds() evaluates arbitrary user validation rules; any Exception means not satisfied

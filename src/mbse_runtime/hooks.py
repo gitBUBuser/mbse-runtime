@@ -11,6 +11,13 @@ setting limits.hook_workers) with the context copied, so a slow one never stalls
 sink (`EventBus.add_user_sink`): it sees the events in order, on its own lane. The node hooks fire in nested runs and
 for team workers too, unlike node events.
 
+The steps of an activity that acts as one step (a frame, not a run) are inner steps of the step they act as: the node
+hooks see them only when hooks.py opts in with a module constant `INNER_STEPS = True` (no new hook names; `run` is then
+the frame's `RunInfo`, with `run.frame` set). Without it the node hooks see the outer steps only, as before. A frame
+sends no `on_run_start` / `on_run_end` (only top-level runs do), and a model or tool call inside it reaches
+`before_llm`, `after_llm` and `before_tool` as a call of the step the frame acts as (`LlmCall.path` / `ToolRequest.path`
+name the inner step).
+
 Each runtime loads its own copy: `load_file` executes hooks.py from its path under a module name of its own (with
 `__package__` set, so the file's relative imports work), never through a shared `sys.modules` entry. Two runtimes in
 one process therefore never share hooks or their module-level state.
@@ -106,6 +113,10 @@ class Hooks:
     def get(self, name: str, default: Any = None) -> Any:
         """A hook function or table by name, `default` when the hooks module does not define it."""
         return getattr(self.module, name, default) if self.module is not None else default
+
+    def inner_steps(self) -> bool:
+        """Whether hooks.py opts in to see the steps of a frame (`INNER_STEPS = True`)."""
+        return bool(self.get("INNER_STEPS", False))
 
     async def call(self, name: str, *args: Any, **kwargs: Any) -> Any:
         """Calls a hook (awaiting it when it is async) and returns its result; None when it is not defined. A hook that

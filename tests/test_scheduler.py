@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from typing import Any
 
 import pytest
 from core_support import activity, chain, control, fails, keys, record, run, without_order, writes
@@ -215,7 +216,7 @@ def test_a_caught_failure_finishes_the_node_once_with_the_error_and_its_handlers
 
 
 def test_node_finished_names_where_the_flow_goes_on():
-    """`next`: the IDE lights the edges taken from it - a route's choice, an edge, a caught failure's handler, the end."""
+    """`next`: names the target nodes the flow advances to - a route's choice, an edge, a caught failure's handler, the end."""
     seen = record("node_finished")
     nodes = [
         Node("a", lambda s: {"x": 1}, id="node_a"),
@@ -368,6 +369,6 @@ def test_a_stop_iteration_in_a_sync_step_is_a_failure_not_a_hang():
     ],
 )
 def test_a_broken_description_is_refused(options):
-    described = {"name": "Main", "keys": keys(), **options}
+    described: dict[str, Any] = {"name": "Main", "keys": keys(), **options}
     with pytest.raises(ValueError):
         Activity(**described)

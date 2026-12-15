@@ -2,7 +2,7 @@
 """The node-handler registry: one module and one entry per IR node kind.
 
 The IR loader (`mbse_runtime.ir.load`) builds each step of `model.json` into a `graph.Node` whose `fn` comes from
-`HANDLERS[node["kind"]]`. Every handler module exposes one builder with the same signature:
+the loader's registry (`HandlerRegistry`; one per `Runtime`, `Runtime.handlers`). Every handler module exposes one builder with the same signature:
 
     def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction
 
@@ -12,15 +12,22 @@ function: `fn(state) -> dict | None`, sync or async, exactly what `graph.Node.fn
 keys it writes; the scheduler, the pipeline's layers (step limit, debug, retry, catch, requirement check, commit,
 events) and the token flow never change per kind.
 
-Adding a node kind: one module here with `build`, one line in `_registry`, one `$defs` entry in
+A step whose function never changes, or hands to user code, a value it reads from the state can say so with
+`@reads_only` on its step function: the pipeline then hands it the token's state without copying it (see `reads_only`).
+A step whose `node_started` names more than the step (a tool call: the tool and its arguments) says what with
+`@announces(fields)` (see `announced`).
+
+Adding a node kind: one module here with `build`, one line in `builtin_kinds`, one `$defs` entry in
 `ir/schema.json` (see CONTRIBUTING.md).
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+import copy
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from types import MappingProxyType
+from typing import Any, TypeVar
 
 StepFunction = Callable[[Mapping[str, Any]], dict[str, Any] | Awaitable[dict[str, Any] | None] | None]
 Builder = Callable[[Mapping[str, Any], "LoadContext"], StepFunction]
@@ -48,9 +55,68 @@ class LoadContext:
     activities: dict[str, Any] = field(default_factory=dict)
 
 
-def _registry() -> dict[str, Builder]:
+READS_ONLY = "reads_only"
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def reads_only(function: _F) -> _F:
+    """Marks a step function as one that cannot change, or hand to user code, a value of the state it is given: its
+    update never holds an object of the state (the pipeline copies it) and nothing it calls keeps or changes one. Such a
+    step is run on the token's own state, not a copy of it - unless one of its ValueRefs is an expression, which is user
+    code and gets the state itself (`ir.load`). Only for handlers that have been read for this; the contract test
+    (`tests/test_reads_only.py`) runs every marked kind and compares the state before and after."""
+    setattr(function, READS_ONLY, True)
+    return function
+
+
+def is_reads_only(function: Callable[..., Any]) -> bool:
+    return getattr(function, READS_ONLY, False) is True
+
+
+ANNOUNCES = "announces"
+
+
+def announces(fields: Callable[[Mapping[str, Any]], Mapping[str, Any]]) -> Callable[[_F], _F]:
+    """Marks a step function whose `node_started` carries more than the step: `fields(state)`, read as the step starts
+    (`announced`)."""
+
+    def mark(function: _F) -> _F:
+        setattr(function, ANNOUNCES, fields)
+        return function
+
+    return mark
+
+
+def announced(function: Callable[..., Any], state: Mapping[str, Any], *, copy_state: bool = False) -> dict[str, Any]:
+    """The fields a step function announces on its `node_started` (`announces`), those that are set. Any exception while
+    reading them leaves them all out so the step itself runs inside retry, catch and finished events and handles that
+    error; `copy_state` isolates `state` when the step is not `reads_only`."""
+    fields = getattr(function, ANNOUNCES, None)
+    if fields is None:
+        return {}
+    try:
+        given = dict(fields(copy.deepcopy(state) if copy_state else state))
+    except Exception:
+        return {}
+    return {name: value for name, value in given.items() if value is not None}
+
+
+def builtin_kinds() -> dict[str, Builder]:
     """kind -> builder: one line per step kind (control nodes have no handler: the scheduler moves their tokens)."""
-    from mbse_runtime.handlers import agent, approval, assign, call, capability, code, passthrough, raise_, signals, team
+    from mbse_runtime.handlers import (
+        agent,
+        approval,
+        assign,
+        call,
+        capability,
+        code,
+        list_tools,
+        llm_call,
+        passthrough,
+        raise_,
+        signals,
+        team,
+    )
 
     return {
         "agent": agent.build,
@@ -67,13 +133,50 @@ def _registry() -> dict[str, Builder]:
         "wait": signals.build_wait,
         "call": call.build,
         "team": team.build,
+        "llm_call": llm_call.build,
+        "list_tools": list_tools.build,
     }
 
 
-HANDLERS: dict[str, Builder] = _registry()
+HANDLERS: Mapping[str, Builder] = MappingProxyType(builtin_kinds())
+"""The built-in kinds, read only: the table every `HandlerRegistry` starts from. Nothing registers into it."""
+
+
+class DuplicateKindError(ValueError):
+    """A node kind registered twice on one registry."""
+
+
+class HandlerRegistry(Mapping[str, Builder]):
+    """The node kinds one runtime knows: kind -> builder. It starts with the built-in kinds; `register` adds a kind.
+    The loader (`ir.load.load(handlers=...)`) builds each step with the builder registered for its kind."""
+
+    def __init__(self) -> None:
+        self._builders: dict[str, Builder] = dict(HANDLERS)
+
+    def register(self, kind: str, builder: Builder) -> None:
+        """Adds a kind. A kind that is already registered (a built-in too) is an error naming it."""
+        if kind in self._builders:
+            raise DuplicateKindError(f"node kind {kind!r} is already registered")
+        self._builders[kind] = builder
+
+    def builder_of(self, kind: str) -> Builder:
+        try:
+            return self._builders[kind]
+        except KeyError:
+            raise ValueError(f"no handler for node kind {kind!r} (known: {', '.join(sorted(self._builders))})") from None
+
+    def __getitem__(self, kind: str) -> Builder:
+        return self._builders[kind]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._builders)
+
+    def __len__(self) -> int:
+        return len(self._builders)
 
 
 def builder_of(kind: str) -> Builder:
+    """The built-in builder of a kind (a runtime's own kinds: `HandlerRegistry.builder_of`)."""
     try:
         return HANDLERS[kind]
     except KeyError:

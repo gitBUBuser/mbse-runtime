@@ -5,7 +5,7 @@ a tool of older generated code by its name), `server_approvals` by the tool's MC
 
 A call that is free, on the allowlist or remembered runs; any other asks a person through `approvals.ask` and waits for
 the answer (nothing replays). "Allow always" is remembered by adding the call text to the rule's memory key through the
-running node's `extra` update (the scheduler writes it when the node returns): a key with an append reducer gets only the
+acting step's `extra` update (`context.acting_step()`; the scheduler writes it when the step returns): a key with an append reducer gets only the
 new texts, any other key gets its whole list again.
 
 MBSE_APPROVAL answers through `approvals.ask` like an approval step's: it writes the audit record, and the gate's
@@ -73,17 +73,28 @@ async def tool_gate(
 ) -> bool:
     """Whether a call may run: free, known (allowlist, remembered), or a person's answer. `node_name`: the agent's title
     (the question); `tool`: the name the model called (the call text); `tool_id`: its capability id (the rule)."""
+    return await tool_verdict(rt, node_name, tool, args, server, tool_id=tool_id) != "denied"
+
+
+async def tool_verdict(
+    rt: Runtime, node_name: str, tool: str, args: dict[str, Any], server: str | None = None, *, tool_id: str | None = None
+) -> str:
+    """How the gate decided a call (`tool_gate`'s arguments): "free" (no rule), "allowlist" (a glob matches),
+    "remembered" (allowed always before), "once" or "always" (a person allowed it), "denied" (a person did not, or the
+    question's default did). The tool loop reports it on the call's `node_finished` (`approval`)."""
     tables = rt.llm.tables
     rule = tables.tool_approvals.get(tool_id or tool) or (tables.server_approvals.get(server) if server else None)
     if rule is None:
-        return True
+        return "free"
     mode, allowlist, memory = rule
     text = call_text(tool, args)
-    node = context.current_node()
+    node = context.acting_step()
     if mode == "unknown":
-        known = list(context.run_state().get(memory) or []) if memory else []
-        if any(glob_matches(p, text) for p in allowlist) or text in known or text in _remembered(node, memory):
-            return True
+        if any(glob_matches(p, text) for p in allowlist):
+            return "allowlist"
+        known = list(node.state.get(memory) or []) if memory and node is not None else []
+        if text in known or text in _remembered(node, memory):
+            return "remembered"
     question = f"{node_name} wants to call {text}. Allow once, allow always or deny?"
     answer = await rt.approvals.ask(
         node=node.id if node is not None else node_name,
@@ -97,4 +108,4 @@ async def tool_gate(
     decided = verdict(answer)
     if decided == "always":
         _remember(rt, node, memory, text)
-    return decided != "deny"
+    return "denied" if decided == "deny" else decided

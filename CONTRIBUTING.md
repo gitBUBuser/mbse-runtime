@@ -50,9 +50,11 @@ no module-level state, and the areas of the package.
   that reads their model differently. A change that would break existing models needs a new `ir_version` (or protocol
   number) instead, and a discussion first.
 - **Events.** A new event kind or field goes into both `PROTOCOL.md` and `events.schema.json`. The tests check every
-  event they see against the schema (`tests/conftest.py`).
-- **Handlers.** A new node kind gets its schema definition, its handler in `src/mbse_runtime/handlers/` and its
-  contract case.
+  event they see against the schema (`tests/conftest.py`). A step inside a loop or for_each region adds its place
+  (`path`, `round`, `rounds`, `item`) to its events through the scheduler's `_emit`; an event emitted elsewhere for a
+  running step adds `context.placed()`.
+- **Handlers.** A new node kind gets its schema definition, its handler in `src/mbse_runtime/handlers/`, its contract
+  case and its entry in `ir/regions.WRITES` (the keys it may write; a test checks that every kind of the schema has one).
 
 ## Style
 

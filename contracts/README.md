@@ -30,6 +30,14 @@ events, the end state and the errors. Nothing here reads scheduler internals, so
   never). A call step counts 1 for its caller, and the callee counts its own steps against its own limit. A wait, for a
   person or for the debugger, never resets the count. The step that would start beyond the limit raises
   `StepLimitError`, and no clause of its own catches it.
+- **Loops and for_each.** A loop region repeats its body one round after the other: a round ends once none of its
+  flows runs a step; a flow back at the head starts the next round, one that leaves goes on at the way out. When the last
+  round (`max_rounds`, default 10) goes back, nothing of another round runs: `fail` (the default) raises
+  `RoundsExhausted`, which the region's own clauses may catch, and `return_last` warns and leaves as the last round left
+  it. A for_each runs its body once per item, one after the other or side by side; a parallel one replays the items'
+  writes in item order, and its steps may write a plain key only when it is one of the item's own. The item's own keys
+  hold again what they held before once the for_each ends, and its results list each item's value in item order. A
+  clause whose handler lies outside stops the pass. Steps count against the step limit in every round and item.
 - **Explicit nodes.** Nothing is implicit: a step has one way out and one way in; only a merge or a join takes several
   flows into one node, and only a fork or a router sends one on to several. A description that relies on more is
   refused when it is built, naming the node.
@@ -41,9 +49,11 @@ events, the end state and the errors. Nothing here reads scheduler internals, so
 | `routes.py` | failures and routes, explicit nodes | a route runs after its step on its flow's state; routing failures (not retried, caught by `routing` / `any`, a list or nothing is an error) |
 | `failures.py` | failures and routes | categories, which clause catches what, clause order, handlers (a fork, a merge), the error dict, retries, `step_retrying` / `error_caught`, a join left short by a failure |
 | `regions.py` | failures and routes, token flow | a region clause cancels the other running flows in its region (`region_cancelled`) |
+| `loops.py` | loops and for_each, step limit | a loop's rounds, its guard exit and places on the events; rounds that run out (`fail`, caught by the region's clause, `return_last`); the step limit in every round; for_each in order with own keys restored and results; parallel replay order; a plain key written in a parallel item; a clause that leaves a for_each stops its pass |
 | `debug.py` | token flow, step limit | breakpoints hold a step at its gate; a wait never resets the step count |
 | `limits.py` | step limit | named step-limit cases and the matrix (`tests/test_contract_limits.py`): chain length 1..6 x limit 1..5 x a wait for a person or the debugger at the first / middle / last step x top level / called / caller / team activity worker. A run succeeds iff its own steps are within its own limit |
 | `calls.py` | failures and routes, step limit | calls (shared keys back, locals not; failures keep their type and step; own limits; recursion), maps (items, pins), sequential and hierarchical teams, team limits |
+| `frames.py` | failures and routes, step limit | a call of an activity that acts as one step is a frame, not a run: its steps are inner steps (`frame` on their node events, no run events), a retry is a new turn, a failure inside names the calling step and the inner path, its steps count against its own limit |
 | `graph.py` | explicit nodes | descriptions with an implicit fork, merge, join or decision are refused, naming the node |
 | `generate.py` | token flow, branch state, step limit | random explicit series-parallel activities and a sequential reference interpreter (`tests/test_contract_properties.py`): deterministic under any timing, terminates exactly at its step limit, join law (the state equals the sequential run), two parallel writers of one plain key always conflict. Seeds 0..199; `MBSE_CONTRACT_SEEDS=2000` raises it locally |
 

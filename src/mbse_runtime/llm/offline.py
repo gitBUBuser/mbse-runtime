@@ -11,9 +11,11 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
+from mbse_runtime import context, offline
 from mbse_runtime.failures import make_error
 from mbse_runtime.llm import schema as answers
 from mbse_runtime.llm.protocol import DRAFT_MARKER, Reply, ToolCall
+from mbse_runtime.offline import Entry
 from mbse_runtime.toolspec import ToolSpec
 
 if TYPE_CHECKING:
@@ -145,22 +147,24 @@ def _finished_turn(messages: list[dict[str, Any]]) -> int | None:
 
 
 class ScriptedClient(EchoClient):
-    """Offline (MBSE_LLM unset) with the model's dry-run answers (`offline.json`): an agent with answers takes its next
-    line on every call - the last one repeating, its fallback models one line each - and the others echo, as in
-    the IDE's dry run. A line is the answer (a structured call: a JSON object of its fields, or any other line for the
-    first field); `!error ...` fails the call; `!calls [...] => answer` calls the tools first (when the agent has
-    tools), then answers. A turn counts one use, however many tool rounds it takes - also the structured pass of an
-    agent with tools and output pins, which fills its fields from the draft its turn answered (the same line)."""
+    """Offline (MBSE_LLM unset) with the model's dry-run answers (`offline.json`): a step with replies (an agent's
+    `answers` lines or an `llm_call` step's `llm_calls`; `Offline.script_for` finds them) takes its next turn on every
+    use - the last one repeating, its fallback models one turn each - and the others echo, as in the IDE's dry run. A
+    turn is read by `offline.compile_line` / `compile_entries`: a reply with text, or `!error ...` which fails the call,
+    or `!calls [...] => answer` / replies with tool calls, which call the tools first (when the step offers tools) and
+    answer when their results are back. A turn counts one use, however many tool rounds it takes - also the structured
+    pass of an agent with tools and output pins, which fills its fields from the draft its turn answered."""
 
     def __init__(self, offline: Offline) -> None:
         self._offline = offline
-        self._answers: dict[str, str] = {}  # the answer of each turn whose tool calls are out, by its key
+        self._rest: dict[str, tuple[str, tuple[Entry, ...]]] = {}  # by turn key: the step and the replies still to give
         self._turns = 0
         self._drafts: dict[str, str] = {}  # by agent: what its last turn answered, for the structured pass after it
 
     def _agent(self, node: str, node_id: str) -> str | None:
-        """The node whose answers the agent takes: its own id, else the id offline.json names for its title."""
-        return self._offline.agent(node, node_id)
+        """The node whose replies the call takes: see `Offline.script_for`; the steps around the running one
+        (`context.enclosing_steps`) answer a call that has no replies of its own."""
+        return self._offline.script_for(node, node_id, context.enclosing_steps())
 
     async def complete(
         self,
@@ -173,29 +177,33 @@ class ScriptedClient(EchoClient):
         prompt: str | None = None,
         node_id: str = "",
     ) -> Reply:
-        from mbse_runtime import offline
-
         done = _scripted_turn(messages)
         agent = self._agent(node, node_id)
-        if done is not None and done in self._answers:  # the tool results of this turn are in: its answer
-            return self._answered(agent or node, self._answers.pop(done))
+        if done is not None and done in self._rest:  # the tool results of this turn are in: its next reply
+            owner, rest = self._rest.pop(done)
+            return self._reply(owner or agent or node, done, rest, tools)
         if agent is None:
             return await super().complete(node, model, system, messages, tools, prompt=prompt, node_id=node_id)
         self._drafts.pop(agent, None)
-        line = self._offline.next_line(agent) or ""
-        failure = offline.failure_of(line)
+        entries = self._offline.next_turn(agent) or (Entry(),)
+        if tools is None:  # no tools to call: the turn's last reply answers
+            entries = entries[-1:]
+        return self._reply(agent, "", entries, tools)
+
+    def _reply(self, agent: str, key: str, entries: tuple[Entry, ...], tools: list[ToolSpec] | None) -> Reply:
+        entry, rest = entries[0], entries[1:]
+        failure = entry.failure()
         if failure is not None:
             raise failure
-        turn = offline.turn_of(line)
-        if turn is None:
-            return self._answered(agent, line)
-        if not turn.calls or tools is None:
-            return self._answered(agent, turn.answer)
-        self._turns += 1
-        key = str(self._turns)
-        self._answers[key] = turn.answer
+        if not entry.calls or tools is None:
+            return self._answered(agent, entry.text)
+        if not key:  # the turn's first round of calls names it (`scripted:<key>:<i>`); a later round keeps the name
+            self._turns += 1
+            key = str(self._turns)
+        self._rest[key] = (agent, rest)
         return Reply(
-            tool_calls=[ToolCall(f"scripted:{key}:{i}", name, dict(args)) for i, (name, args) in enumerate(turn.calls)],
+            text=entry.text,
+            tool_calls=[ToolCall(f"scripted:{key}:{i}", name, dict(args)) for i, (name, args) in enumerate(entry.calls)],
             stop_reason="tool_calls",
         )
 
@@ -214,20 +222,18 @@ class ScriptedClient(EchoClient):
         prompt: str | None = None,
         node_id: str = "",
     ) -> dict[str, Any]:
-        from mbse_runtime import offline
-
         agent = self._agent(node, node_id)
         if agent is None:
             return await super().complete_structured(node, model, system, messages, schema, prompt=prompt, node_id=node_id)
         draft = self._drafts.pop(agent, None)
         # the structured pass of the turn that answered it: no answer of its own
-        line = draft if draft is not None and _structures_a_draft(messages) else self._offline.next_line(agent) or ""
-        failure = offline.failure_of(line)
-        if failure is not None:
-            raise failure
-        turn = offline.turn_of(line)
-        if turn is not None:
-            line = turn.answer
+        entries = offline.compile_line(draft) if draft is not None and _structures_a_draft(messages) else self._offline.next_turn(agent)
+        entries = entries or (Entry(),)
+        for entry in (entries[0], entries[-1]):
+            failure = entry.failure()
+            if failure is not None:
+                raise failure
+        line = entries[-1].text
         fields = answers.fields(schema)
         parsed = offline.parse_payload(line)
         if isinstance(parsed, dict):

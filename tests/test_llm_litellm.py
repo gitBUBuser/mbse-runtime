@@ -16,6 +16,9 @@ from llm_support import clean, message, real_settings, tool_spec, with_settings
 from mbse_runtime import llm
 from mbse_runtime.context import runtime as current
 from mbse_runtime.errors import LlmError
+from mbse_runtime.llm import engine
+from mbse_runtime.llm import schema as llm_schema
+from mbse_runtime.llm.protocol import LlmCall
 
 OUT = {  # a structured answer is a JSON Schema
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -130,6 +133,83 @@ def test_the_agents_extra_options_pass_through_unchanged(monkeypatch):
     assert mock.calls[0]["temperature"] == 0.2 and mock.calls[0]["max_tokens"] == 100
     assert mock.calls[0]["thinking"] == {"type": "enabled"}
     assert "temperature" not in mock.calls[1]
+
+
+def test_max_tokens_and_timeout_precedence(monkeypatch: pytest.MonkeyPatch):
+    mock = Mock(monkeypatch, message("x"))
+    run(llm.call_llm("Agent", "p", {}, node_id="n_none"))
+    assert (mock.calls[0]["max_tokens"], mock.calls[0]["timeout"]) == (16000, 120.0)
+    monkeypatch.setenv("MBSE_LLM_TIMEOUT", "30")
+    run(llm.call_llm("Agent", "p", {}, node_id="n_env"))
+    assert mock.calls[1]["timeout"] == 30.0  # no timeout of its own: MBSE_LLM_TIMEOUT
+    current().llm.configure(
+        agent_max_tokens={"n_own": 500, "n_both": 700},
+        agent_timeout={"n_own": 9.5, "n_both": 9.5},
+        agent_extra={"n_both": {"timeout": 3, "max_tokens": 1}},
+    )
+    run(llm.call_llm("Agent", "p", {}, node_id="n_own"))
+    run(llm.call_llm("Agent", "p", {}, node_id="n_both"))
+    assert (mock.calls[2]["max_tokens"], mock.calls[2]["timeout"]) == (500, 9.5)  # the agent's own beats the environment
+    assert (mock.calls[3]["max_tokens"], mock.calls[3]["timeout"]) == (1, 3)  # provider options beat both
+
+
+def test_a_model_call_inside_a_frame_takes_the_acting_steps_options_and_settings_under_its_own(monkeypatch: pytest.MonkeyPatch):
+    """Inside an activity that acts as one step the call's own id is the model-call step's: the acting step's provider
+    options and settings apply where the step sets none of its own (field by field)."""
+    mock = Mock(monkeypatch, message("x"), message('{"reply": "a", "count": 1}'))
+    current().llm.configure(
+        agent_extra={"n_agent": {"seed": 1, "top_p": 0.5}, "llm_tools": {"seed": 2}},
+        agent_max_tokens={"n_agent": 500},
+        agent_timeout={"n_agent": 9.5, "llm_tools": 4.0},
+        agent_strict={"n_agent": True},
+    )
+    asked = [{"role": "user", "content": "q"}]
+    run(engine.call(current(), LlmCall("Writer", "", "p", asked, node_id="llm_tools", acting_id="n_agent")))
+    run(engine.call(current(), LlmCall("Writer", "", "p", asked, schema=OUT, node_id="llm_schema", acting_id="n_agent")))
+    plain, structured = mock.calls
+    assert (plain["seed"], plain["top_p"], plain["max_tokens"], plain["timeout"]) == (2, 0.5, 500, 4.0)
+    assert (structured["seed"], structured["max_tokens"], structured["timeout"]) == (1, 500, 9.5)
+    assert structured["response_format"]["json_schema"]["strict"] is True
+
+
+def test_the_agents_strict_flag_reaches_the_response_format(monkeypatch: pytest.MonkeyPatch):
+    mock = Mock(monkeypatch, message('{"reply": "a", "count": 1}'), message('{"reply": "a", "count": 1}'))
+    current().llm.configure(agent_strict={"n_s": True})
+    run(llm.call_llm_structured("Agent", "p", {}, OUT, node_id="n_s"))
+    run(llm.call_llm_structured("Agent", "p", {}, OUT, node_id="n_o"))
+    assert mock.calls[0]["response_format"]["json_schema"]["strict"] is True
+    assert mock.calls[1]["response_format"]["json_schema"]["strict"] is False
+    strict_sent = mock.calls[0]["response_format"]["json_schema"]["schema"]
+    assert strict_sent["required"] == ["reply", "count"]
+    assert strict_sent["additionalProperties"] is False
+    assert all("default" not in field for field in strict_sent["properties"].values())
+    assert mock.calls[1]["response_format"]["json_schema"]["schema"]["properties"] == OUT["properties"]  # unchanged without strict
+
+
+def test_the_strict_shape_reaches_nested_records_and_keeps_names_and_values():
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "default": {"type": "string", "default": ""},  # a field may be called "default"
+            "note": {"$ref": "#/$defs/Note"},
+            "notes": {"type": "array", "items": {"$ref": "#/$defs/Note"}, "default": []},
+            "tags": {"type": "object", "additionalProperties": {"type": "string"}},  # a dict stays as it is
+            "level": {"enum": [{"default": 1}], "default": {"default": 1}},
+        },
+        "$defs": {"Note": {"type": "object", "properties": {"text": {"type": "string", "default": ""}}}},
+    }
+    shaped = llm_schema.strict(schema)
+    assert shaped["required"] == ["default", "note", "notes", "tags", "level"]
+    assert shaped["properties"]["default"] == {"type": "string"}
+    assert shaped["$defs"]["Note"] == {
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"],
+        "additionalProperties": False,
+    }
+    assert shaped["properties"]["tags"] == {"type": "object", "additionalProperties": {"type": "string"}}
+    assert shaped["properties"]["level"] == {"enum": [{"default": 1}]}
+    assert "default" in schema["properties"]["notes"]  # the original is unchanged
 
 
 def test_tools_go_out_openai_shaped_and_tool_calls_are_parsed(monkeypatch):

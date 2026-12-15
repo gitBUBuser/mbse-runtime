@@ -5,11 +5,11 @@ Each runtime has its own `McpManager` (`Runtime.mcp`): the servers the descripti
 mbse.toml's overrides). The module functions are the thin helpers generated steps call; they find it through the running
 step's runtime.
 
-Offline stubs and gating: `load_mcp_tools` needs MBSE_LLM=live (`claude` is an alias), the
-other three need MBSE_MCP=live; otherwise they answer from the server's modelled primitives' dry-run answers
-(`offline.json`), else with the strings the dry run returns, and an agent offline gets the server's modelled tools as
-stubs that answer the same way. The two switches are odd but kept: a live LLM run starts its agents' MCP servers even
-without MBSE_MCP=live, and generated comments say so.
+Offline stubs and gating: one switch, MBSE_MCP=live, decides whether any MCP I/O reaches the servers: Read Resource,
+Call Tool, Get Prompt and the tools a model is offered (`load_mcp_tools`: an agent's, a `list_tools` step's). Otherwise
+they answer from the server's modelled primitives' dry-run answers (`offline.json`), else with the strings the dry run
+returns, and a model offline gets the server's modelled tools as stubs that answer the same way. MBSE_LLM=live
+chooses real models only; a live model run without MBSE_MCP=live logs one warning that the tools are stubs.
 
 Sessions: inside a run there is one session per server per top-level run (nested calls and maps share it), opened on
 first use and closed when the run ends, failed runs included. Outside a run every call opens, uses and closes its own.
@@ -66,6 +66,7 @@ class McpManager:
         self._rt = rt
         self.connections: dict[str, dict[str, Any]] = {}
         self._local_processes: list[asyncio.subprocess.Process] = []
+        self._noted = False  # the "tools are stubs" warning went out this run
 
     def track_local_process(self, process: asyncio.subprocess.Process) -> None:
         self._local_processes.append(process)
@@ -96,6 +97,7 @@ class McpManager:
         (command, args, url, env, headers) overrides single fields; each one is recorded as an override."""
         settings = self._rt.settings
         self.connections.clear()
+        self._noted = False
         overrides = settings.table("mcp.servers") or {}
         for key, connection in connections.items():
             merged = dict(connection)
@@ -128,14 +130,20 @@ class McpManager:
         return _Use(self, key)
 
     @property
-    def tools_live(self) -> bool:
-        """Agents get their servers' tools only in a live LLM run (MBSE_LLM=live)."""
-        return self._rt.config.llm_mode == "live"
-
-    @property
     def live(self) -> bool:
-        """Read Resource, Call Tool and prompts reach the servers only with MBSE_MCP=live."""
+        """All MCP I/O (Read Resource, Call Tool, prompts and the tools a model is offered) reaches the servers only
+        with MBSE_MCP=live."""
         return self._rt.config.mcp_live
+
+    def note_stub_tools(self) -> None:
+        """A real model is offered stub tools (MBSE_LLM=live without MBSE_MCP=live): one `log` warning per run."""
+        if self._noted or self._rt.config.llm_mode != "live":
+            return
+        self._noted = True
+        message = "The MCP tools offered to the model are offline stubs: set MBSE_MCP=live to use the MCP servers."
+        if self._rt.ide is None:
+            log.warning(message)  # stderr: what a standalone command-line run shows (it never sees `log` events)
+        self._rt.events.emit("log", run_path="", level="warning", message=message)
 
 
 def _import_sdk() -> None:
@@ -354,11 +362,13 @@ def _spec(manager: McpManager, server: str, tool: Any) -> ToolSpec:
 
 
 async def load_mcp_tools(server_names: list[str]) -> list[ToolSpec]:
-    """The agent's MCP tools as ToolSpecs (tagged `metadata["mbse_server"]`). Unless MBSE_LLM=claude|live no server is
-    started: the servers' modelled tools are stubs (`offline.ScriptedTool`), none for a server without any."""
+    """The MCP tools offered to a model as ToolSpecs (tagged `metadata["mbse_server"]`). Unless MBSE_MCP=live no server
+    is started: the servers' modelled tools are stubs (`offline.ScriptedTool`), none for a server without any."""
     rt = context.runtime()
     manager = rt.mcp
-    if not manager.tools_live:
+    if not manager.live:
+        if server_names:
+            manager.note_stub_tools()
         return [
             offline.ScriptedTool(tool, rt.offline.server_tool(name, tool)[1], {"mbse_server": name})
             for name in server_names

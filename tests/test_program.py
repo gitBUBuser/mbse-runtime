@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A package's program as data (`Manifest`), run by the runtime: start runs, triggers, selection, ⚡ Fire, the
+"""A package's program as data (`Manifest`), run by the runtime: start runs, triggers, selection, `fire`, the
 command line (this used to be generated code)."""
 
 from __future__ import annotations
@@ -145,7 +145,7 @@ def test_the_selected_activity_runs_alone(monkeypatch):
 
 def test_a_called_activity_runs_by_itself_only_when_selected_alone(monkeypatch):
     """An activity that is only called never starts on its own, also when selected (`python -m <pkg> <activity>`); with
-    `alone` (the IDE's dry run of the diagram on screen) one without triggers runs once."""
+    `alone` (single-activity dry-run mode) one without triggers runs once."""
     from mbse_runtime import Runtime
     from mbse_runtime.config import RuntimeConfig
 
@@ -213,7 +213,7 @@ def test_a_live_run_fills_the_fire_table(monkeypatch, capsys):
 
 
 def test_a_fire_before_the_program_ran_is_run_1_before_any_timer(monkeypatch, capsys):
-    """The IDE's dry run: ⚡ Fire pressed before Play (`load {fire}`) starts the first run, even beside an Every
+    """Dry-run mode: an initial `fire` (`load {fire}`) starts the first run, even beside an Every
     trigger that would otherwise run at once."""
     from mbse_runtime import program
 

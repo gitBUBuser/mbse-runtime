@@ -1,0 +1,11 @@
+{
+  "llm_calls": {
+    "n_llm": [
+      {"text": "", "tool_calls": [{"name": "lookup", "args": {"q": "bees"}}]},
+      "done"
+    ]
+  },
+  "answers": {
+    "cap_lookup": ["2 bees"]
+  }
+}

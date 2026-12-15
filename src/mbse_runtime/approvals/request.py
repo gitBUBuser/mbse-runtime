@@ -23,6 +23,7 @@ class ApprovalRequest:
     default: the answer on expiry (None = no / deny), expires_at: epoch seconds or None (waits forever).
     calls: the model ids of the call and team steps the asking run was started from, outermost first (the IDE shows the
     question on each diagram on the way down).
+    path: the asking step's place when it runs inside a loop or for_each region ("Main#1/tool_calls[1]"); "" otherwise.
     """
 
     id: str
@@ -38,6 +39,7 @@ class ApprovalRequest:
     token: str = field(repr=False)
     created_at: float = 0.0
     calls: tuple[str, ...] = ()
+    path: str = ""
 
 
 class ApprovalChannel(Protocol):
@@ -53,7 +55,7 @@ class ApprovalChannel(Protocol):
 
 
 def parse_answer(text: str) -> Any:
-    """JSON when it parses (42, true, {"id": 7}), else the text; empty = None - like the IDE's Fire box."""
+    """JSON when it parses (42, true, {"id": 7}), else the text; empty = None."""
     text = text.strip()
     if not text:
         return None

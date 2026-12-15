@@ -320,7 +320,7 @@ def _cmd_debug(rt: Runtime, method: str, params: dict[str, Any], seq: int) -> di
     if method == "pause":
         rt.debug.pause()
         return {"seq": seq}
-    if method == "focus":  # the IDE's run switcher: step this held run next
+    if method == "focus":  # switch stepping focus to this held run
         try:
             return {"node": rt.debug.focus_on(params["run_path"]), "seq": seq}
         except LookupError as error:

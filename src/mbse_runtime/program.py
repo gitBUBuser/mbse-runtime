@@ -3,12 +3,12 @@
 
 A generated package describes its program as data: its activities, how each one starts (a run at startup, the triggers
 `Every`, `After`, `Webhook`, `OnSignal`, `FileChanged`, `ResourceChanged`), the model's LLM and MCP tables, its hooks
-file, and what a live run's ⚡ Fire answers. Importing the package runs nothing; `cli.main(manifest)` (or
+file, and what a live run's `fire` command handles. Importing the package runs nothing; `cli.main(manifest)` (or
 `Runtime.run_program`) builds one `ActivityRunner` per activity, wires the triggers, starts the webhook server when a
 webhook trigger needs it, and returns every selected activity's final state.
 
-Live runs (an IDE attached, `RuntimeConfig.events_live`): ⚡ Fire on a timer runs once more, on an event trigger
-queues the payload, on a signal trigger or wait sends the signal, on an asker answers its oldest question. The IDE's
+Live runs (client attached, `RuntimeConfig.events_live`): `fire` on a timer runs once more, on an event trigger
+queues the payload, on a signal trigger or wait sends the signal, on an asker answers its oldest question. The
 `fire` command looks the node up in `rt.fire` (`ide.command`).
 """
 
@@ -55,7 +55,7 @@ class Every:
     seconds: float
     payload_key: str | None = None
     entry: tuple[str, ...] | None = None  # the trigger's own start nodes; None = the activity's
-    id: str = ""  # the model's node id (live events, ⚡ Fire)
+    id: str = ""  # the model's node id (live events, `fire` command)
     label: str = ""  # what the model calls it ("Proactive check: every 30 min")
 
 
@@ -159,8 +159,8 @@ class Manifest:
     llm: the model's LLM tables (`LlmLayer.configure`'s arguments); None = no agents.
     mcp: the model's MCP servers (`McpManager.configure`).
     breakpoints: node names a live run pauses before.
-    askers: node ids whose questions a live run answers with ⚡ Fire (approval steps, agents whose tools ask).
-    signal_waits: node id of a signal wait -> its signal (⚡ Fire sends it).
+    askers: node ids whose questions a live run can answer via `fire` (approval steps, agents whose tools ask).
+    signal_waits: node id of a signal wait -> its signal (`fire` sends it).
     before: functions run before the first run (static block requirements, local SSE servers).
     offline: the path of its offline.json: the model's dry-run answers (`offline.OfflineData`); None = none.
     plain: the program is one unannounced run of its only activity (no trigger, wait or second activity).
@@ -243,10 +243,10 @@ def _resource_job(rt: Runtime, runner: ActivityRunner, trigger: ResourceChanged,
 def _jobs(
     rt: Runtime, plan: ActivityPlan, runner: ActivityRunner, alone: bool = False, listening: bool = False, first: str | None = None
 ) -> list[Any]:
-    """The coroutines that drive one activity: its startup run and one per trigger. Also fills the live ⚡ Fire table.
-    `alone` (`RuntimeConfig.alone`: the IDE's dry run of the diagram on screen): one without triggers runs once, even
+    """The coroutines that drive one activity: its startup run and one per trigger. Also fills the live `fire` table.
+    `alone` (`RuntimeConfig.alone`: single-activity run mode): one without triggers runs once, even
     when it is otherwise only called. `listening`: another activity of such a run: only its signal triggers, so that a
-    Send Signal of the activity on screen starts the listener's own run, as in the program (no start run, no timer).
+    Send Signal of the selected activity starts the listener's own run, as in the program (no start run, no timer).
     `first`: the trigger fired before the program ran (`Runtime.fire_first`): its job goes first, so its run is run 1."""
     jobs: list[Any] = []
     lead: list[Any] = []

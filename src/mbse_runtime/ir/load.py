@@ -5,7 +5,7 @@
 of `graph.Activity` objects that a package's own Python could build. Each step's `fn` comes from its handler
 (`mbse_runtime.handlers`), bound to that step's config, so the scheduler, the pipeline and the token flow never see the
 IR. What the IR leaves out on purpose is derived here, once: route functions from guarded edges, the askers and signal
-waits ⚡ Fire answers, MCP commands for the package's own servers.
+waits the `fire` command handles, MCP commands for the package's own servers.
 
 Every reference in the IR is an id; the runtime's graph uses node names, so ids are mapped to names here and nowhere
 else.
@@ -19,7 +19,7 @@ import importlib.util
 import json
 import os
 import sys
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import lru_cache, partial
 from importlib import resources
 from typing import Any, cast
@@ -27,11 +27,17 @@ from typing import Any, cast
 from mbse_runtime import context as run_context
 from mbse_runtime import handlers as handler_registry
 from mbse_runtime import mcp
-from mbse_runtime.graph import END, Activity, Catch, Control, Node, Region, RequirementCheck, Retry, RouteFn, StepFn
+from mbse_runtime.graph import END, Activity, Catch, Control, Node, RequirementCheck, Retry, RouteFn, StepFn
 from mbse_runtime.handlers import LoadContext
+from mbse_runtime.handlers.llm_call import fallbacks as call_fallbacks
+from mbse_runtime.handlers.llm_call import model_choice
+from mbse_runtime.handlers.tool_call import uses_handles
+from mbse_runtime.ir import regions as ir_regions
 from mbse_runtime.ir.code import code_provider
+from mbse_runtime.ir.text import PLACEHOLDER
 from mbse_runtime.ir.values import Value, compile_value
 from mbse_runtime.keys import Key, table
+from mbse_runtime.llm.config import PROVIDER_FAILURES
 from mbse_runtime.program import ActivityPlan, After, Every, FileChanged, Manifest, OnSignal, ResourceChanged, Trigger, Webhook
 from mbse_runtime.requirements import holds, verify_requirement
 
@@ -135,7 +141,8 @@ def build(
     handlers: Mapping[str, HandlerBuilder] | None = None,
 ) -> Manifest:
     """Compiles a checked model into a Manifest. `handlers`: kind -> builder (default: the registry)."""
-    registry = handlers if handlers is not None else handler_registry.HANDLERS
+    registry = handlers if handlers is not None else handler_registry.HandlerRegistry()
+    model = resolve_values(model, folder)
     root = os.path.dirname(os.path.abspath(folder))  # the folder holding pyproject.toml, mbse.toml and servers/
     code = code_provider(package, scripted)
     built: dict[str, Activity] = {}
@@ -146,7 +153,7 @@ def build(
             root=root,
             model=model,
             activity=activity,
-            keys=_keys(activity),
+            keys=_keys(activity, expressions),
             expressions=expressions,
             code=code,
             prompts=_prompt_reader(folder),
@@ -180,7 +187,7 @@ def build(
     )
 
 
-def _keys(activity: Mapping[str, Any]) -> dict[str, Key]:
+def _keys(activity: Mapping[str, Any], expressions: Any = None) -> dict[str, Key]:
     return table(
         Key(
             k["name"],
@@ -190,9 +197,24 @@ def _keys(activity: Mapping[str, Any]) -> dict[str, Key]:
             per_run=k["per_run"],
             shared=k["shared"],
             read_only=k.get("read_only", False),
+            initial=_initial(activity, k, expressions),
         )
         for k in activity["keys"]
     )
+
+
+def _initial(activity: Mapping[str, Any], key: Mapping[str, Any], expressions: Any) -> Value | None:
+    """A key's initial value (`Key.initial`, SysML `:=`), compiled: only on a local key (not shared, not read_only: a run
+    or a caller gives those their value) whose default is null (one start value)."""
+    ref = key.get("initial")
+    if ref is None:
+        return None
+    where = f"{activity['name']}: key {key['name']}"
+    if key["default"] is not None:
+        raise IrError(f"{where} has a default and an initial value: give it one start value (its default is null)")
+    if key["shared"] or key.get("read_only", False):
+        raise IrError(f"{where}: only a local key has an initial value (it is {'shared' if key['shared'] else 'read_only'})")
+    return compile_value(ref, expressions, where=f"{where}: initial")
 
 
 def _prompt_reader(folder: str) -> Callable[[str], str]:
@@ -214,6 +236,65 @@ def _prompt_reader(folder: str) -> Callable[[str], str]:
     return read
 
 
+# --- prompt files and record_from_keys named_in: resolved once, on the loader's copy of the model ----------------------
+
+
+def resolve_values(model: Mapping[str, Any], folder: str) -> Mapping[str, Any]:
+    """The model with every `prompt_file` ValueRef replaced by a `lit` of its text (read once, here; the path must name an
+    existing file inside `prompts/`) and every `record_from_keys` `named_in` by the `keys` it names (the `{{key}}` tokens
+    of the text that are keys of the activity, in the activity's key order). The caller's model is never changed; a model
+    that uses neither is returned as it is."""
+    used = json.dumps(model)
+    if '"prompt_file"' not in used and '"named_in"' not in used:
+        return model
+    read = _prompt_reader(folder)
+    prompts = os.path.realpath(os.path.join(folder, "prompts"))
+
+    def text_of(ref: Mapping[str, Any], where: str) -> str:
+        if ref.get("kind") == "lit" and isinstance(ref.get("value"), str):
+            return ref["value"]
+        if ref.get("kind") != "prompt_file":
+            raise IrError(f"{where}: record_from_keys named_in needs a prompt_file or a constant text")
+        path = str(ref["path"])
+        target = os.path.realpath(os.path.join(folder, path))
+        try:
+            inside = not os.path.isabs(path) and os.path.commonpath([prompts, target]) == prompts and target != prompts
+        except ValueError:
+            inside = False
+        if not inside:
+            raise IrError(f"{where}: prompt_file {path!r} is not inside the package's prompts folder")
+        try:
+            return read(path)
+        except OSError:
+            raise IrError(f"{where}: prompt_file {path!r} does not exist") from None
+
+    def walk(value: Any, where: str, keys: Sequence[str]) -> Any:
+        if isinstance(value, list):
+            return [walk(item, where, keys) for item in cast(list[Any], value)]
+        if not isinstance(value, Mapping):
+            return value
+        node = cast(Mapping[str, Any], value)
+        if node.get("kind") == "prompt_file" and "path" in node:
+            return {"kind": "lit", "value": text_of(node, where)}
+        if node.get("kind") == "record_from_keys" and "named_in" in node:
+            named = {m.group(1) for m in PLACEHOLDER.finditer(text_of(node["named_in"], where))}
+            return {"kind": "record_from_keys", "keys": [{"kind": "key", "key": k} for k in keys if k in named]}
+        return {k: (v if k == "schema" else walk(v, where, keys)) for k, v in node.items()}
+
+    activities: list[dict[str, Any]] = []
+    for activity in model["activities"]:
+        keys = [k["name"] for k in activity["keys"]]
+        changed = dict(activity)
+        changed["nodes"] = [walk(node, node["title"], keys) for node in activity["nodes"]]
+        changed["keys"] = [
+            {**key, "initial": walk(key["initial"], f"key {key['name']}", keys)} if "initial" in key else key for key in activity["keys"]
+        ]
+        for field in ("edges", "triggers", "regions"):
+            changed[field] = walk(activity[field], activity["name"], keys)
+        activities.append(changed)
+    return {**model, "activities": activities}
+
+
 def _activity(activity: Mapping[str, Any], context: LoadContext, registry: Mapping[str, HandlerBuilder]) -> Activity:
     names = {node["id"]: node["name"] for node in activity["nodes"]}
     regions = {region["id"]: region["name"] for region in activity["regions"]}
@@ -227,7 +308,18 @@ def _activity(activity: Mapping[str, Any], context: LoadContext, registry: Mappi
         except KeyError:
             raise IrError(f"{where}: {what} names {node_id!r}, which is not a node of the activity") from None
 
+    def catch_of(clause: Mapping[str, Any]) -> Catch:
+        region = clause["region"]
+        return Catch(
+            tuple(clause["types"]),
+            name_of(clause["goto"], "a catch clause"),
+            clause["key"],
+            regions[region] if region is not None else None,
+        )
+
     _check_keys(activity, context.keys)
+    _check_frame(activity, context.keys)
+    ir_regions.check_parallel_writes(activity, context.model, context.keys)
     nodes: list[Node | Control] = []
     for node in activity["nodes"]:
         kind = node["kind"]
@@ -238,26 +330,21 @@ def _activity(activity: Mapping[str, Any], context: LoadContext, registry: Mappi
         if builder is None:
             raise IrError(f"{where}: no handler for node kind {kind!r} ({node['title']})")
         retry = node.get("retry")
+        function = builder(node, context)
         nodes.append(
             Node(
                 node["name"],
-                builder(node, context),
+                function,
                 title=node["title"],
                 kind=node["category"],
                 id=node["id"],
                 retry=Retry(retry["attempts"], retry["interval"], retry["backoff"], tuple(retry["on"])) if retry else None,
-                catch=tuple(
-                    Catch(
-                        tuple(c["types"]),
-                        name_of(c["goto"], "a catch clause"),
-                        c["key"],
-                        regions[c["region"]] if c["region"] is not None else None,
-                    )
-                    for c in node.get("catch", ())
-                ),
+                catch=tuple(catch_of(c) for c in node.get("catch", ())),
                 guard=node["guard"],
                 requirements=_requirements(node, context),
                 output_key=node.get("key") if kind in OUTPUT_KEY_KINDS else None,
+                reads_only=handler_registry.is_reads_only(function) and not has_expression(node),
+                decision=kind == "router",
             )
         )
     edges = [(name_of(e["from"], "an edge"), name_of(e["to"], "an edge")) for e in activity["edges"]]
@@ -270,10 +357,42 @@ def _activity(activity: Mapping[str, Any], context: LoadContext, registry: Mappi
         entries=tuple(name_of(n, "entries") for n in activity["entries"]),
         max_steps=activity["max_steps"],
         regions=tuple(
-            Region(r["name"], frozenset(name_of(n, f"region {r['title']}") for n in r["nodes"]), title=r["title"])
+            ir_regions.parse(r, name_of=name_of, catch_of=catch_of, expressions=context.expressions, where=where)
             for r in activity["regions"]
         ),
+        acts_as_one_step=bool(activity.get("acts_as_one_step", False)),
+        answer=activity.get("answer") if activity.get("acts_as_one_step", False) else None,
     )
+
+
+FRAME_REFUSED = ("agent", "team")  # their turns are not frames of their own yet: not supported inside a frame
+
+
+def _check_frame(activity: Mapping[str, Any], keys: Mapping[str, Key]) -> None:
+    """An activity that acts as one step: its `answer` names one of its keys, and it has no `agent` or `team` step
+    (their turns do not nest inside a frame yet)."""
+    answer = activity.get("answer")
+    if answer is not None and answer not in keys:
+        raise IrError(f"{activity['name']}: answer names {answer!r}, which is not a key of the activity")
+    if not activity.get("acts_as_one_step", False):
+        return
+    for node in activity["nodes"]:
+        if node["kind"] in FRAME_REFUSED:
+            raise IrError(
+                f"{activity['name']}: step {node['title']!r} is an {node['kind']} step, which is not supported inside an activity "
+                "that acts as one step yet"
+            )
+
+
+def has_expression(value: object) -> bool:
+    """Whether a ValueRef of kind `expr` is anywhere in `value` (a node's IR object), nested ones included: an expression
+    is user code and gets the state itself, so a step that holds one is run on a copy of the state."""
+    if isinstance(value, dict):
+        fields = cast("dict[str, object]", value)
+        return fields.get("kind") == "expr" or any(has_expression(item) for item in fields.values())
+    if isinstance(value, (list, tuple)):
+        return any(has_expression(item) for item in cast("Sequence[object]", value))
+    return False
 
 
 def _requirements(node: Mapping[str, Any], context: LoadContext) -> tuple[RequirementCheck, ...]:
@@ -337,8 +456,18 @@ def _check_keys(activity: Mapping[str, Any], keys: Mapping[str, Key]) -> None:
         visit(node, node["title"])
     for edge in activity["edges"]:
         visit(edge, f"the flow {edge['from']} -> {edge['to']}")
+    for region in activity["regions"]:
+        visit(region, f"region {region['title']}")
+    for key in activity["keys"]:
+        visit(key.get("initial"), f"key {key['name']}'s initial value")
     if missing:
         raise IrError(f"{activity['name']}: reads keys the activity does not have: " + "; ".join(missing))
+    for trigger in activity["triggers"]:
+        given = trigger.get("payload_key")
+        if given is not None and given in keys and keys[given].initial is not None:
+            raise IrError(
+                f"{activity['name']}: trigger {trigger['label']} writes its payload to {given!r}, which starts at its initial value"
+            )
 
 
 def _routes(activity: Mapping[str, Any], name_of: Callable[[str, str], str], context: LoadContext) -> dict[str, RouteFn]:
@@ -457,12 +586,17 @@ def _steps(model: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
 
 
 def _askers(model: Mapping[str, Any]) -> tuple[str, ...]:
-    """Node ids whose questions ⚡ Fire answers: approval steps, and agents with a tool or server that asks."""
+    """Node ids whose pending questions the `fire` command can answer: approval steps, agents with a tool or server that asks, and `call_tool`
+    steps with a tool handle when any tool or server of the model asks (the handle is data: any of them may come)."""
     asking_tools = {c["id"] for c in model["capabilities"] if c.get("approval")}
     asking_servers = {key for key, s in model["mcp"].items() if s.get("approval") or s.get("tool_approvals")}
     found: list[str] = []
+    frames = _asking_frames(model, asking_tools or asking_servers)
+    for node_id, _ in _frame_callers(model):
+        if node_id in frames:
+            found.append(node_id)  # the step an activity that acts as one step with a tool call acts as
     for node in _steps(model):
-        if node["kind"] == "approval":
+        if node["kind"] == "approval" or (node["kind"] == "call_tool" and uses_handles(node) and (asking_tools or asking_servers)):
             found.append(node["id"])
             continue
         agents = (
@@ -480,34 +614,58 @@ def _askers(model: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(found)
 
 
+def _asking_frames(model: Mapping[str, Any], asks: Any) -> set[str]:
+    """The ids of the call steps (and call workers) whose activity acts as one step and reaches a `call_tool` step with
+    a tool handle (directly or through nested frames), when any tool or server of the model asks."""
+    if not asks:
+        return set()
+    frames = {a["id"]: a for a in model["activities"] if a.get("acts_as_one_step", False)}
+    asking = {aid for aid, a in frames.items() if any(n["kind"] == "call_tool" and uses_handles(n) for n in a["nodes"])}
+    while True:
+        added = {
+            aid
+            for aid, a in frames.items()
+            if aid not in asking and any(n["kind"] == "call" and n.get("activity") in asking for n in a["nodes"])
+        }
+        if not added:
+            break
+        asking |= added
+
+    def named(node: Mapping[str, Any]) -> Iterator[str]:
+        if node["kind"] == "call" and node.get("activity") in asking:
+            yield node["id"]
+        elif node["kind"] == "team":
+            for worker in node["workers"]:
+                yield from named(worker)
+
+    return {found for step in _steps(model) for found in named(step)}
+
+
 def _signal_waits(model: Mapping[str, Any]) -> dict[str, str]:
     return {n["id"]: n["signal"] for n in _steps(model) if n["kind"] == "wait" and n["event"] == "signal"}
 
 
 def llm_tables(model: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The LLM layer's tables (`LlmLayer.configure`), built from the agents. None = the model has no agents.
+    """The LLM layer's tables (`LlmLayer.configure`), built from the agents and the `llm_call` steps. None = the model
+    has neither, nor a step that lists or calls tools by handle.
 
-    Every table is keyed by id - agents (steps, team leads, agent workers) by node id, with `titles`
+    Every table is keyed by id - agents (steps, team leads, agent workers) and `llm_call` steps by node id, with `titles`
     mapping each id to the title mbse.toml names it by; tool approvals and failing tools by capability id; server
-    approvals by server key (a server's id in the IR). The memory keys of the approvals map to whether the key appends."""
-    if model["default_model"] is None:
+    approvals by server key (a server's id in the IR). The memory keys of the approvals map to whether the key appends.
+    An `llm_call` step's constant model and fallback models are its own, as an agent's are."""
+    calls = [node for node in _steps(model) if node["kind"] == "llm_call"]
+    handled = any(node["kind"] == "list_tools" or (node["kind"] == "call_tool" and uses_handles(node)) for node in _steps(model))
+    if model["default_model"] is None and not calls and not handled:
         return None
-    titles: dict[str, str] = {}
-    agent_models: dict[str, str] = {}
-    fallbacks: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
-    for node_id, title, config in _agent_configs(model):
-        titles[node_id] = title
-        if config.get("model"):
-            agent_models[node_id] = config["model"]
-        if config.get("fallbacks"):
-            fallbacks[node_id] = (tuple(config["fallbacks"]["models"]), tuple(config["fallbacks"]["on"]))
-    tables: dict[str, Any] = {"default_model": model["default_model"]}
+    titles, agent_models, fallbacks = _models(model, calls)
+    tables: dict[str, Any] = {"default_model": model["default_model"]} if model["default_model"] is not None else {}
     if titles:
         tables["titles"] = titles
     if agent_models:
         tables["agent_models"] = dict(sorted(agent_models.items()))
     if fallbacks:
         tables["fallbacks"] = fallbacks
+    tables.update(_call_settings(model))
     tool_approvals = {c["id"]: _rule(c["approval"]) for c in model["capabilities"] if c.get("approval")}
     for server in model["mcp"].values():
         per_tool: Mapping[str, Mapping[str, Any]] = server.get("tool_approvals") or {}
@@ -535,6 +693,84 @@ def llm_tables(model: Mapping[str, Any]) -> dict[str, Any] | None:
     if memory:
         tables["memory_keys"] = memory
     return tables
+
+
+def _models(
+    model: Mapping[str, Any], calls: list[Mapping[str, Any]]
+) -> tuple[dict[str, str], dict[str, str], dict[str, tuple[tuple[str, ...], tuple[str, ...]]]]:
+    """(titles, own models, fallbacks) of the agents and the `llm_call` steps, by node id."""
+    titles: dict[str, str] = {}
+    agent_models: dict[str, str] = {}
+    fallbacks: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+    for node_id, title, config in _agent_configs(model):
+        titles[node_id] = title
+        if config.get("model"):
+            agent_models[node_id] = config["model"]
+        if config.get("fallbacks"):
+            fallbacks[node_id] = (tuple(config["fallbacks"]["models"]), tuple(config["fallbacks"]["on"]))
+    for node_id, title in _frame_callers(model):  # mbse.toml names the step an activity that acts as one step acts as
+        titles[node_id] = title
+    for node in calls:
+        titles[node["id"]] = node["title"]
+        own = model_choice(node.get("model")).own
+        if own:
+            agent_models[node["id"]] = own
+        chain = call_fallbacks(node)
+        if chain is not None:
+            fallbacks[node["id"]] = (chain[0], chain[1] if chain[1] is not None else PROVIDER_FAILURES)
+    return titles, agent_models, fallbacks
+
+
+def _frame_callers(model: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+    """(node id, title) of every `call` step and call worker whose activity acts as one step."""
+    frames = {a["id"] for a in model["activities"] if a.get("acts_as_one_step", False)}
+    if not frames:
+        return
+
+    def walk(node: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+        if node["kind"] == "call" and node.get("activity") in frames:
+            yield node["id"], node["title"]
+        elif node["kind"] == "team":
+            for worker in node["workers"]:
+                yield from walk(worker)
+
+    for step in _steps(model):
+        yield from walk(step)
+
+
+def _call_settings(model: Mapping[str, Any]) -> dict[str, Any]:
+    """The per-agent call settings tables (rounds, output tokens, timeout, strict, provider options) of the agent steps
+    and team workers that set them; a team lead's own calls do not read them."""
+    leads = _lead_ids(model)
+    fields = (
+        ("agent_rounds", "max_rounds"),
+        ("agent_max_tokens", "max_output_tokens"),
+        ("agent_timeout", "timeout_s"),
+        ("agent_strict", "strict_schema"),
+        ("agent_extra", "provider_options"),
+    )
+    found: dict[str, dict[str, Any]] = {}
+    for node_id, _, config in _agent_configs(model):
+        for table_name, field_name in fields:
+            if node_id not in leads and config.get(field_name) is not None:
+                found.setdefault(table_name, {})[node_id] = config[field_name]
+    return {name: dict(sorted(found[name].items())) for name, _ in fields if name in found}
+
+
+def _lead_ids(model: Mapping[str, Any]) -> set[str]:
+    """The node ids of the team steps (a lead has its team's id), at any depth."""
+    found: set[str] = set()
+
+    def walk(team: Mapping[str, Any]) -> None:
+        found.add(team["id"])
+        for worker in team["workers"]:
+            if worker["kind"] == "team":
+                walk(worker)
+
+    for node in _steps(model):
+        if node["kind"] == "team":
+            walk(node)
+    return found
 
 
 def _agent_configs(model: Mapping[str, Any]) -> Iterator[tuple[str, str, Mapping[str, Any]]]:

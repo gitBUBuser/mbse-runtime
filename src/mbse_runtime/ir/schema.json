@@ -47,7 +47,7 @@
       "oneOf": [
         {
           "type": "string",
-          "description": "The model's default LLM as typed; null = no agents."
+          "description": "The model's default LLM as typed; null = no agents and no llm_call steps."
         },
         {
           "type": "null"
@@ -123,6 +123,15 @@
         },
         {
           "$ref": "#/$defs/ExprRef"
+        },
+        {
+          "$ref": "#/$defs/CalcRef"
+        },
+        {
+          "$ref": "#/$defs/PromptFileRef"
+        },
+        {
+          "$ref": "#/$defs/RecordFromKeysRef"
         }
       ]
     },
@@ -204,6 +213,231 @@
         "id"
       ],
       "additionalProperties": false
+    },
+    "PromptFileRef": {
+      "type": "object",
+      "description": "A prompt text kept in the package's prompts/ folder (never inline in model.json). The loader reads it once, at load; the path is relative to the package folder and must name an existing file inside prompts/.",
+      "properties": {
+        "kind": {
+          "const": "prompt_file"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "For example prompts/main/writer.md."
+        }
+      },
+      "required": [
+        "kind",
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "RecordFromKeysRef": {
+      "type": "object",
+      "description": "A dict of whole state keys: exactly one of keys, named_in or all. keys: those keys in that order (a key the state lacks gives null); each is a KeyRef, so every read is visible to static analysis. named_in: the keys of the activity named as {{key}} in a static text (a prompt_file or a constant text), in the activity's key order; the loader turns it into keys. all: every key of the state.",
+      "properties": {
+        "kind": {
+          "const": "record_from_keys"
+        },
+        "keys": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/KeyRef"
+          }
+        },
+        "named_in": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "A prompt_file or a constant text (static)."
+        },
+        "all": {
+          "const": true
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "keys"
+          ]
+        },
+        {
+          "required": [
+            "named_in"
+          ]
+        },
+        {
+          "required": [
+            "all"
+          ]
+        }
+      ]
+    },
+    "MessageTextEntry": {
+      "type": "object",
+      "description": "A text part of a compose_messages request, in order. An entry whose text is empty is left out.",
+      "properties": {
+        "kind": {
+          "const": "text"
+        },
+        "role": {
+          "enum": [
+            "system",
+            "user"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "description": "Where the part came from (instructions, persona, «resource» uri, ...); absent = unlabelled."
+        },
+        "text": {
+          "$ref": "#/$defs/ValueRef"
+        },
+        "cache_control": {
+          "type": "string",
+          "description": "A cache marker of the part (for example ephemeral)."
+        }
+      },
+      "required": [
+        "kind",
+        "role",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "MessageDataEntry": {
+      "type": "object",
+      "description": "Where the data section of the user message stands; the first data entry of a request counts. A null value makes no section.",
+      "properties": {
+        "kind": {
+          "const": "data"
+        },
+        "source": {
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/ValueRef"
+        }
+      },
+      "required": [
+        "kind",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "MessageEntry": {
+      "description": "One entry of a compose_messages request.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/MessageTextEntry"
+        },
+        {
+          "$ref": "#/$defs/MessageDataEntry"
+        }
+      ]
+    },
+    "CalcInputs": {
+      "type": "object",
+      "description": "The inputs of a calculation (each name belongs to one calculation). template: text (required), values (a mapping name -> value), blocks (a mapping block name -> {property: value}). compose_messages: entries (required), history (a list of messages), draft (text), layout (a mapping: data, indent, draft, empty; absent = the default layout). Every input is a ValueRef.",
+      "properties": {
+        "text": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "template: the text with {{name}} and {{Block.prop}} tokens."
+        },
+        "values": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "template: the values of the {{name}} tokens."
+        },
+        "blocks": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "template: the block properties of the {{Block.prop}} tokens."
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MessageEntry"
+          },
+          "description": "compose_messages: the parts, in order."
+        },
+        "history": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "compose_messages: earlier messages (between the system message and the user message)."
+        },
+        "draft": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "compose_messages: a draft text, the last part of the user message."
+        },
+        "layout": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "compose_messages: the layout data (data, indent, draft, empty)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "CalcRef": {
+      "type": "object",
+      "description": "A pure calculation (ir/calc.py): evaluated where the value is read; no step, no events, no state write.",
+      "properties": {
+        "kind": {
+          "const": "calc"
+        },
+        "name": {
+          "enum": [
+            "template",
+            "compose_messages"
+          ]
+        },
+        "inputs": {
+          "$ref": "#/$defs/CalcInputs"
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "inputs"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "name": {
+                "const": "template"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "inputs": {
+                "required": [
+                  "text"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "name": {
+                "const": "compose_messages"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "inputs": {
+                "required": [
+                  "entries"
+                ]
+              }
+            }
+          }
+        }
+      ]
     },
     "Binding": {
       "type": "object",
@@ -363,10 +597,14 @@
         },
         "type": {
           "type": "string",
-          "description": "IDE data: the declared type (str, int, list, a «dataType» name ...)."
+          "description": "The declared type (str, int, list, a «dataType» name ...): checked at call boundaries for arguments and results (setting checks.call_types: error | warn | off). No type, Any or text that is not a type is never checked; a named type is checked as a dict only."
         },
         "description": {
           "type": "string"
+        },
+        "initial": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "The key's initial value (SysML ':='), computed from the other keys once when a run or a call of the activity starts, after its arguments are bound; it sends no event. Only on a local key (not shared, not read_only) whose default is null; a call may not pass it an argument. Written only when set."
         }
       },
       "required": [
@@ -405,7 +643,7 @@
     },
     "Region": {
       "type": "object",
-      "description": "graph.Region: a try region.",
+      "description": "graph.Region: a try region, or with loop a loop region and with for_each a for_each region (loops.py): its body repeats, and each round or item is a place of the flows inside it, not a run. Regions nest or stay apart; a loop's or for_each's name is a path segment of its rounds (<name>#<k>) and items (<name>[<i>]), so no node has it. Absent loop, for_each and catch: a try region, as before.",
       "properties": {
         "id": {
           "type": "string",
@@ -426,6 +664,19 @@
             "minLength": 1,
             "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
           }
+        },
+        "loop": {
+          "$ref": "#/$defs/Loop"
+        },
+        "for_each": {
+          "$ref": "#/$defs/ForEach"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          },
+          "description": "A loop's or for_each's own clauses, for its own failures (rounds that run out, an input it cannot use): its own exception flows first, then the try regions around it. A try region has none (its clauses are on its steps)."
         }
       },
       "required": [
@@ -433,6 +684,95 @@
         "name",
         "title",
         "nodes"
+      ],
+      "additionalProperties": false
+    },
+    "Loop": {
+      "type": "object",
+      "description": "graph.Loop: what makes a region a loop. Its body repeats one round after the other; a round ends once none of its flows runs a step. An edge from inside the loop to head is a back edge (another round); the edges that leave the region go to one node, its way out, and their guards are its exit condition.",
+      "properties": {
+        "head": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The id of the merge at the loop's entry, inside the region: every way into the loop goes to it."
+        },
+        "max_rounds": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "The most rounds, a whole number of at least 1, read when a flow enters. Absent: 10."
+        },
+        "when_rounds_run_out": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "What happens when a round goes back after the last one, read when a flow enters: fail (RoundsExhausted, category rounds-exhausted, through the region's catch) or return_last (a warn_rounds warning; the flow leaves the loop as the last round left it). Absent: fail."
+        },
+        "round_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "A plain key set to the round number (from 1) as each round starts."
+        }
+      },
+      "required": [
+        "head"
+      ],
+      "additionalProperties": false
+    },
+    "ForEach": {
+      "type": "object",
+      "description": "graph.ForEach: what makes a region a for_each. Its body runs once per item of a list, entered at one node; an item ends once none of its flows runs a step. The item's own keys (item_key, index_key, locals) hold again what they held before once the for_each ends; in a parallel one, they are the only plain keys its steps may write (the loader checks it).",
+      "properties": {
+        "items": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "The list, read when a flow enters; null: no items. An empty list goes straight on, with empty results."
+        },
+        "parallel": {
+          "type": "boolean",
+          "description": "true: the items run side by side, their writes replayed in item order; false: one after the other, each going on from where the one before ended."
+        },
+        "concurrency": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "parallel only: how many items run at once, a whole number of at least 1, read when a flow enters (also capped by limits.map_concurrency). Absent: all."
+        },
+        "item_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "A plain key that gets the item as it starts."
+        },
+        "index_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "A plain key that gets the item's index (from 0) as it starts."
+        },
+        "locals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "description": "More of the item's own plain keys, set to their defaults as each item starts."
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "An output, written after the last item: key gets the list, in item order, of each item's last value of its own key param (an append key gets the items appended).",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "param": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "param"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "items",
+        "parallel"
       ],
       "additionalProperties": false
     },
@@ -988,6 +1328,29 @@
         },
         "output": {
           "$ref": "#/$defs/AgentOutput"
+        },
+        "max_rounds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Model calls per tool loop (absent = 10): only an agent turn with tools loops."
+        },
+        "max_output_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Output tokens per answer (absent = 16000)."
+        },
+        "timeout_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Seconds per model call (absent = the runtime's default: MBSE_LLM_TIMEOUT, else 120)."
+        },
+        "strict_schema": {
+          "type": "boolean",
+          "description": "The structured answer's JSON Schema is sent in strict mode: every field required, no other fields (absent = false)."
+        },
+        "provider_options": {
+          "type": "object",
+          "description": "Options passed to the model call unchanged (e.g. temperature); they win over max_output_tokens and timeout_s."
         }
       },
       "required": [
@@ -1001,6 +1364,20 @@
         "tools",
         "mcp_servers",
         "output"
+      ],
+      "additionalProperties": false
+    },
+    "ResponseFormat": {
+      "type": "object",
+      "description": "The structure an llm_call step's answer takes: the JSON Schema of its fields.",
+      "properties": {
+        "schema": {
+          "type": "object",
+          "description": "A self-contained JSON Schema object: one property per field, in order, with defaults."
+        }
+      },
+      "required": [
+        "schema"
       ],
       "additionalProperties": false
     },
@@ -1843,7 +2220,7 @@
     },
     "CallToolNode": {
       "type": "object",
-      "description": "«call»: calls a tool without an LLM.",
+      "description": "«call»: calls a tool without an LLM. With a tool handle (call or handle set), one call of a tool a list_tools step offered, as an agent's tool loop makes it: source, tool and key are then null, \"\" and null, and arguments is empty with call (the loader checks the form).",
       "properties": {
         "kind": {
           "const": "call_tool"
@@ -1917,6 +2294,57 @@
               "type": "null"
             }
           ]
+        },
+        "call": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "With a tool handle: a tool call a model asked for ({id, name, args}: an llm_call step's tool_calls item); tools are the handles it was offered."
+        },
+        "tools": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "With call: the tool handles the model was offered."
+        },
+        "handle": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "With a tool handle: the one tool to call, with the arguments."
+        },
+        "on_failure": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "With a tool handle: report_to_model (absent: the default) or fail_step, for a tool that raises."
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "With a tool handle: an output of the call and the key it is written to (an append key gets one item).",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "param": {
+                "enum": [
+                  "result",
+                  "message",
+                  "error",
+                  "approval"
+                ]
+              },
+              "path": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ]
+                },
+                "description": "Walks the output (dict keys, list indexes): the key gets that field. A path the output does not have fails the step. Written only when set."
+              }
+            },
+            "required": [
+              "key",
+              "param"
+            ],
+            "additionalProperties": false
+          }
         }
       },
       "required": [
@@ -2275,6 +2703,16 @@
               },
               "param": {
                 "type": "string"
+              },
+              "path": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ]
+                },
+                "description": "Walks the value of param (dict keys, list indexes): the key gets that field. A path the value does not have fails the step."
               }
             },
             "required": [
@@ -2412,6 +2850,16 @@
                   },
                   "param": {
                     "type": "string"
+                  },
+                  "path": {
+                    "type": "array",
+                    "items": {
+                      "type": [
+                        "string",
+                        "integer"
+                      ]
+                    },
+                    "description": "Walks the value of param (dict keys, list indexes): the key gets that field. A path the value does not have fails the step."
                   }
                 },
                 "required": [
@@ -2659,6 +3107,269 @@
       ],
       "additionalProperties": false
     },
+    "LlmCallNode": {
+      "type": "object",
+      "description": "llm_call: one model call; its inputs from data, its outputs written to keys.",
+      "properties": {
+        "kind": {
+          "const": "llm_call"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        },
+        "messages": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "The conversation: a list of messages (role, parts; or OpenAI's role, content). The system messages are the system text."
+        },
+        "model": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "A constant: the step's own model (mbse.toml models.agents.\"<title>\" wins over it). A key or an expression: a model from data, which wins over mbse.toml. Absent: the default model."
+        },
+        "fallback_models": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "A constant list of the models to try when the call fails (mbse.toml models.fallbacks wins over it)."
+        },
+        "fallback_on": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "A constant list of the failures that move to the next model: rate-limit, overloaded, server-error, timeout, any. Absent: all but any."
+        },
+        "tools": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "The tools offered: tool handles a list_tools step made."
+        },
+        "tool_choice": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "auto, none or required (only with tools; absent: not sent)."
+        },
+        "parallel_tool_calls": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "Whether the model may ask for several tools at once (only with tools; absent: not sent)."
+        },
+        "response_format": {
+          "$ref": "#/$defs/ResponseFormat"
+        },
+        "strict": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "The response_format's schema is sent in strict mode (absent: false)."
+        },
+        "max_tokens": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "Output tokens of the answer (absent: 16000)."
+        },
+        "timeout": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "Seconds the call may take (absent: MBSE_LLM_TIMEOUT, else 120)."
+        },
+        "temperature": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "Sampling temperature (absent: not sent)."
+        },
+        "reasoning_effort": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "The provider's reasoning effort (absent: not sent)."
+        },
+        "provider_options": {
+          "$ref": "#/$defs/ValueRef",
+          "description": "Options passed to the model call unchanged; they win over every other option."
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "An output of the call and the key it is written to (an append key gets one item).",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "param": {
+                "enum": [
+                  "reply",
+                  "text",
+                  "tool_calls",
+                  "stop_reason",
+                  "structured",
+                  "usage",
+                  "model_used",
+                  "reasoning"
+                ]
+              },
+              "path": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ]
+                },
+                "description": "Walks the output (dict keys, list indexes): the key gets that field. A path the output does not have fails the step. Written only when set."
+              }
+            },
+            "required": [
+              "key",
+              "param"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard",
+        "messages",
+        "results"
+      ],
+      "additionalProperties": false
+    },
+    "ListToolsNode": {
+      "type": "object",
+      "description": "list_tools: the tools a model may be offered, as tool handles.",
+      "properties": {
+        "kind": {
+          "const": "list_tools"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A stable model element id (node or activity id): every reference between IR objects uses ids."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Unique in the program: run paths, the command line."
+        },
+        "title": {
+          "type": "string",
+          "description": "The model's name of the step (error dicts, events, tables by name in mbse.toml)."
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "tool",
+            "python"
+          ],
+          "description": "What an untagged failure of the step is classed as."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Tag a failure with this step where it is raised (false for routers, assigns and waits outside regions)."
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "catch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Catch"
+          }
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequirementCheck"
+          }
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ToolRef"
+          },
+          "description": "Capability and activity tools, in order."
+        },
+        "mcp_servers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Server keys whose tools are listed (after the other tools)."
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "The tool handles and the key they are written to.",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "param": {
+                "enum": [
+                  "tools"
+                ]
+              },
+              "path": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ]
+                },
+                "description": "Walks the output (dict keys, list indexes): the key gets that field. A path the output does not have fails the step. Written only when set."
+              }
+            },
+            "required": [
+              "key",
+              "param"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "name",
+        "title",
+        "category",
+        "guard",
+        "tools",
+        "mcp_servers",
+        "results"
+      ],
+      "additionalProperties": false
+    },
     "Node": {
       "description": "A node of an activity: a closed hierarchy discriminated by `kind`; one runtime handler per step kind (mbse_runtime.handlers).",
       "oneOf": [
@@ -2718,6 +3429,12 @@
         },
         {
           "$ref": "#/$defs/TeamNode"
+        },
+        {
+          "$ref": "#/$defs/LlmCallNode"
+        },
+        {
+          "$ref": "#/$defs/ListToolsNode"
         }
       ]
     },
@@ -3183,6 +3900,15 @@
           "items": {
             "$ref": "#/$defs/Trigger"
           }
+        },
+        "acts_as_one_step": {
+          "type": "boolean",
+          "description": "A call of this activity is a frame, not a nested run: its body acts as the calling step (the step's title, models, budgets, approvals and dry-run answers) and its steps report as inner steps of that step, with the event field `frame`. Written only when true."
+        },
+        "answer": {
+          "type": "string",
+          "minLength": 1,
+          "description": "With acts_as_one_step: the key of the activity whose final value is the answer the calling step's requirements check. It must be a key of the activity. Written only when set."
         }
       },
       "required": [

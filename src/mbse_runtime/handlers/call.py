@@ -6,21 +6,31 @@
 
 The arguments are computed from the state in order; the call returns what the callee changed in the shared keys, and
 each result then writes the callee's final value of its parameter to the caller's key (an append key gets it as one
-item), in order, over that update. `max_depth` 0 = the export does not manage the callee's `depth`. `activity` null =
+item), in order, over that update. A result with a `path` writes the field of that value the path names (several results
+may read several fields of one parameter; `outputs.read_result`); a path the value does not have fails the step. No
+argument goes to a key of the callee that has an initial value (`Key.initial`): the loader refuses it. `max_depth` 0 = the export does not manage the callee's `depth`. `activity` null =
 nothing to call (the callee is missing, has no steps, or recurses without a limit): the step writes nothing.
 
 The callee is looked up by id when the step runs, not when it is built: an activity may call itself or one the loader
 builds after it. Team workers that call an activity run the same step (`step`).
+
+A callee that acts as one step (`acts_as_one_step`) is not a nested run: its body runs as a frame of this step (`compose.call`),
+and the call step is the step its model calls, tool calls and approvals act for. Its `answer` (a key of the callee) is the
+call step's output, which the step's requirements check. Where each argument comes from (a constant of this step, or
+data) goes into the frame, so the model a frame's `llm_call` step reads from a key is this step's own model when the
+caller gave a constant (`handlers.llm_call.model_choice`).
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
-from mbse_runtime import compose
+from mbse_runtime import compose, context, pipeline, typecheck
 from mbse_runtime import keys as keys_mod
 from mbse_runtime.handlers import LoadContext, StepFunction
+from mbse_runtime.handlers.llm_call import origin_of
+from mbse_runtime.handlers.outputs import read_result
 from mbse_runtime.ir.values import compile_value
 
 
@@ -48,15 +58,80 @@ def step(spec: Mapping[str, Any], load: LoadContext) -> StepFunction:
         (arg["param"], compile_value(arg["value"], load.expressions, where=f"{spec['title']}: arguments.{arg['param']}"))
         for arg in spec["args"]
     ]
-    results = [(r["key"], r["param"]) for r in spec["results"]]
+    results = [(r["key"], r["param"], tuple(r.get("path") or ())) for r in spec["results"]]
     keys = load.keys
     options: dict[str, Any] = {"max_depth": spec["max_depth"], "recursive": spec["recursive"]}
+    checks = _boundary_checks(spec, load)
+    callee_spec = next(a for a in load.model["activities"] if a["id"] == activity_id)
+    parameters = [k["name"] for k in callee_spec.get("keys", ()) if k.get("read_only", False)]
+    started = {k["name"] for k in callee_spec.get("keys", ()) if k.get("initial") is not None}
+    for arg in spec["args"]:
+        if arg["param"] in started:
+            from mbse_runtime.ir.load import IrError
+
+            raise IrError(f"{spec['title']} passes {arg['param']!r} to {callee_spec['name']}, which starts that key at its initial value")
+    frame_callee = bool(callee_spec.get("acts_as_one_step", False))
+    answer = callee_spec.get("answer") if frame_callee else None
 
     async def call(state: Mapping[str, Any]) -> dict[str, Any]:
         args = {param: value(state) for param, value in arguments}
-        update, final = await compose.call(activities[activity_id], state, args=args, **options)
-        for key, param in results:
-            update[key] = keys_mod.wrap_write(keys, key, final.get(param))
+        _check_arguments(spec["title"], checks, args)
+        given: dict[str, Any] = {}
+        if frame_callee:
+            caller = context.current_frame()
+            given["origins"] = _origins(spec["args"], parameters, caller.origins if caller is not None else None)
+        update, final = await compose.call(activities[activity_id], state, args=args, **given, **options)
+        if answer is not None:
+            pipeline.set_output(final.get(answer))  # the answer the step's requirements check
+        _check_results(spec["title"], checks, results, final)
+        for key, param, path in results:
+            value = read_result(spec["title"], key, param, path, final.get(param), "the called activity's value")
+            update[key] = keys_mod.wrap_write(keys, key, value)
         return update
 
     return call
+
+
+def _origins(args: list[Mapping[str, Any]], parameters: list[str], outer: Mapping[str, str] | None) -> dict[str, str]:
+    """Where each in parameter of the callee comes from: a parameter left at its default is the callee's own constant; an
+    argument is a constant of this step, or data (`outer`: the origins of the keys when this step is inside a frame)."""
+    return {**dict.fromkeys(parameters, "own"), **{arg["param"]: origin_of(arg["value"], outer) for arg in args}}
+
+
+# --- the boundary's type checks (`typecheck`) ---------------------------------------------------------------------------
+
+
+class _Checks:
+    """The callee's name and the check of each of its declared key types, by key name (untyped keys have none)."""
+
+    def __init__(self, callee: str, by_key: dict[str, Callable[[Any], str | None]]) -> None:
+        self.callee = callee
+        self.by_key = by_key
+
+
+def _boundary_checks(spec: Mapping[str, Any], load: LoadContext) -> _Checks:
+    callee = next(a for a in load.model["activities"] if a["id"] == spec["activity"])
+    names = load.model.get("data_types", {})
+    wanted = {arg["param"] for arg in spec["args"]} | {r["param"] for r in spec["results"]}
+    by_key: dict[str, Callable[[Any], str | None]] = {}
+    for key in callee.get("keys", ()):
+        check = typecheck.compile_type(key.get("type"), names) if key.get("name") in wanted else None
+        if check is not None:
+            by_key[key["name"]] = check
+    return _Checks(callee.get("name", spec["activity"]), by_key)
+
+
+def _check_arguments(step: str, checks: _Checks, args: Mapping[str, Any]) -> None:
+    """Each argument against the type its parameter (a key of the callee) declares."""
+    rt = context.runtime()
+    for param, value in args.items():
+        if param in checks.by_key:
+            typecheck.check_boundary(rt, step, "argument", param, param, checks.callee, checks.by_key[param], value)
+
+
+def _check_results(step: str, checks: _Checks, results: list[tuple[str, str, Any]], final: Mapping[str, Any]) -> None:
+    """Each result (the callee's final value of its parameter) against the type that parameter declares."""
+    rt = context.runtime()
+    for key, param, _path in results:  # a result with a path: the whole value of the parameter is checked, then the path is read
+        if param in checks.by_key:
+            typecheck.check_boundary(rt, step, "result", param, key, checks.callee, checks.by_key[param], final.get(param))

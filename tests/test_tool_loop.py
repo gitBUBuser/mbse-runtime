@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The tool loop and its approval gate: today's `_call_tool` / `_tool_gate` semantics on the awaited approval broker."""
+"""The tool loop and its approval gate: today's `call_tool` (llm/tool_call.py) / `_tool_gate` semantics on the awaited approval broker."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from llm_support import clean, in_run, tool_spec, with_hooks
 from mbse_runtime import llm
 from mbse_runtime.context import runtime as current
 from mbse_runtime.llm import agent, gate
-from mbse_runtime.llm.agent import _call_tool
+from mbse_runtime.llm.tool_call import call_tool
 
 
 class Scripted:
@@ -82,13 +82,13 @@ def test_rounds_are_limited_and_the_last_text_is_returned():
     current().llm.configure(max_tool_rounds=3)
     seen: list = []
     assert run(llm.call_llm_with_tools("Agent", "p", {}, [tool_spec("t", calls=seen)])) == "again"
-    assert len(seen) == 3
+    assert len(seen) == 2  # the last round's tools are not run: no model would see their results
 
 
 def test_unknown_tool_failure_and_bad_arguments_are_told_to_the_model():
     by_name = {"boom": tool_spec("boom", ValueError("bad thing"))}
-    assert run(_call_tool(current(), "A", by_name, "nope", {})) == "Unknown tool 'nope'"
-    assert run(_call_tool(current(), "A", by_name, "boom", {})) == "Tool 'boom' failed: bad thing"
+    assert run(call_tool(current(), "A", by_name, "nope", {})) == "Unknown tool 'nope'"
+    assert run(call_tool(current(), "A", by_name, "boom", {})) == "Tool 'boom' failed: bad thing"
     client = Scripted(llm.Reply("", [llm.ToolCall("c", "boom", {}, error="its arguments were not a JSON object")]), llm.Reply("fine"))
     current().llm.set_client(client)
     assert run(llm.call_llm_with_tools("A", "p", {}, [tool_spec("boom")])) == "fine"
@@ -99,7 +99,7 @@ def test_a_failing_tool_fails_the_step_tagged():
     current().llm.configure(failing_tools=["boom"])
     by_name = {"boom": tool_spec("boom", ValueError("bad thing"))}
     with pytest.raises(ValueError) as caught:
-        run(_call_tool(current(), "Agent", by_name, "boom", {}))
+        run(call_tool(current(), "Agent", by_name, "boom", {}))
     assert (caught.value.mbse_type, caught.value.mbse_step) == ("tool", "Agent")
 
 
@@ -108,7 +108,7 @@ def test_a_failing_tool_keeps_an_existing_tag():
     error = ValueError("x")
     error.mbse_type = "other"
     with pytest.raises(ValueError) as caught:
-        run(_call_tool(current(), "Agent", {"boom": tool_spec("boom", error)}, "boom", {}))
+        run(call_tool(current(), "Agent", {"boom": tool_spec("boom", error)}, "boom", {}))
     assert caught.value.mbse_type == "other"
 
 
@@ -173,7 +173,7 @@ def test_always_mode_asks_every_time_with_the_agents_id_and_name(asks):
 
 def test_a_denied_call_tells_the_model(asks):
     current().llm.configure(tool_approvals={"git": ("always", (), "")})
-    assert run(_call_tool(current(), "A", {"git": tool_spec("git")}, "git", {})) == "Tool 'git': the call was denied by a person."
+    assert run(call_tool(current(), "A", {"git": tool_spec("git")}, "git", {})) == "Tool 'git': the call was denied by a person."
 
 
 def test_a_server_rule_applies_to_the_tools_of_that_server(asks):
@@ -182,8 +182,8 @@ def test_a_server_rule_applies_to_the_tools_of_that_server(asks):
     answers.append("yes")
     calls: list = []
     by_name = {"run": tool_spec("run", "out", calls, mbse_server="exec"), "plain": tool_spec("plain", "p", calls)}
-    assert run(_call_tool(current(), "A", by_name, "run", {"a": 1})) == "out"
-    assert run(_call_tool(current(), "A", by_name, "plain", {})) == "p"
+    assert run(call_tool(current(), "A", by_name, "run", {"a": 1})) == "out"
+    assert run(call_tool(current(), "A", by_name, "plain", {})) == "p"
     assert len(log) == 1
 
 
@@ -191,7 +191,7 @@ def test_a_tools_own_rule_comes_before_its_servers(asks):
     log, answers = asks
     current().llm.configure(tool_approvals={"run": ("always", (), "")}, server_approvals={"exec": ("unknown", ("run*",), "")})
     answers.append("yes")
-    run(_call_tool(current(), "A", {"run": tool_spec("run", mbse_server="exec")}, "run", {}))
+    run(call_tool(current(), "A", {"run": tool_spec("run", mbse_server="exec")}, "run", {}))
     assert len(log) == 1
 
 
@@ -274,8 +274,8 @@ def test_the_before_tool_hook_can_block_a_call(monkeypatch, asks):
 
     with_hooks(monkeypatch, before_tool=before_tool)
     by_name = {"run": tool_spec("run", "ran", mbse_server="exec")}
-    assert run(_call_tool(current(), "A", by_name, "run", {"danger": 1})) == "Tool 'run': the call was blocked by a policy."
-    assert run(_call_tool(current(), "A", by_name, "run", {})) == "ran"
+    assert run(call_tool(current(), "A", by_name, "run", {"danger": 1})) == "Tool 'run': the call was blocked by a policy."
+    assert run(call_tool(current(), "A", by_name, "run", {})) == "ran"
     assert (seen[0].node, seen[0].name, seen[0].server) == ("A", "run", "exec")
     assert log == []
 
@@ -286,4 +286,36 @@ def test_a_hook_that_fails_stops_the_call(monkeypatch):
 
     with_hooks(monkeypatch, before_tool=before_tool)
     with pytest.raises(RuntimeError, match="policy broke"):
-        run(_call_tool(current(), "A", {"t": tool_spec("t")}, "t", {}))
+        run(call_tool(current(), "A", {"t": tool_spec("t")}, "t", {}))
+
+
+def test_an_agents_own_rounds_win_over_the_global_count():
+    current().llm.set_client(Scripted(llm.Reply("again", [llm.ToolCall("c", "t", {})])))
+    current().llm.configure(max_tool_rounds=5, agent_rounds={"n_a": 2})
+    seen: list[Any] = []
+    run(llm.call_llm_with_tools("Agent", "p", {}, [tool_spec("t", calls=seen)], node_id="n_a"))
+    assert len(seen) == 1  # 2 rounds: the tools of the first; the second's are not run
+    seen.clear()
+    run(llm.call_llm_with_tools("Other", "p", {}, [tool_spec("t", calls=seen)], node_id="n_b"))
+    assert len(seen) == 4
+
+
+def test_a_team_workers_turn_honours_its_own_settings_and_the_lead_has_none():
+    from mbse_runtime.ir.load import llm_tables
+
+    own = {"max_rounds": 3, "max_output_tokens": 50, "timeout_s": 7.5, "strict_schema": True, "provider_options": {"temperature": 0.1}}
+    lead = {"kind": "team", "id": "n_t", "title": "Team", "lead": {"max_rounds": 9}, "workers": []}
+    lead["workers"] = [{"kind": "agent", "id": "n_w", "title": "Worker", "agent": own}]
+    model = {"default_model": "d/m", "capabilities": [], "mcp": {}, "activities": [{"keys": [], "nodes": [lead]}]}
+    tables = llm_tables(model)
+    assert tables is not None
+    assert tables["agent_rounds"] == {"n_w": 3} and tables["agent_timeout"] == {"n_w": 7.5}
+    assert tables["agent_extra"] == {"n_w": {"temperature": 0.1}}
+    current().llm.configure(**tables)
+    current().llm.set_client(Scripted(llm.Reply("again", [llm.ToolCall("c", "t", {})])))
+    seen: list[Any] = []
+    run(llm.call_llm_with_tools("Worker", "p", {}, [tool_spec("t", calls=seen)], node_id="n_w"))
+    assert len(seen) == 2  # its own 3 rounds; the last round's tools are not run
+    settings = current().llm.call_settings("n_w")
+    assert (settings.max_tokens, settings.timeout, settings.strict) == (50, 7.5, True)
+    assert current().llm.rounds_for("n_t") == 10 and current().llm.call_settings("n_t").max_tokens == 16000

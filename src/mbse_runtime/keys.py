@@ -8,7 +8,7 @@ list of new items, a trigger's payload (`apply_payload`) is one item.
 from __future__ import annotations
 
 import copy
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -27,6 +27,8 @@ class Key:
     shared: a shared key (the project's data store) rather than a local variable or parameter of the activity.
     read_only: an `in` parameter of the activity: the caller's input stays as it was passed, so a step's write to it
     raises `ReadOnlyKeyError`. A trigger's payload and a call's arguments (the callee's input) still set it.
+    initial: the key's initial value (SysML `:=`), computed from the state once when a run or a call of the activity
+    starts, after its arguments are bound (`start`); None = the key starts at its default. Only on a local key.
     """
 
     name: str
@@ -36,6 +38,7 @@ class Key:
     per_run: bool = False
     shared: bool = True
     read_only: bool = False
+    initial: Callable[[Mapping[str, Any]], Any] | None = None
 
 
 def table(keys: Iterable[Key]) -> dict[str, Key]:
@@ -46,6 +49,15 @@ def table(keys: Iterable[Key]) -> dict[str, Key]:
 def initial(keys: Mapping[str, Key]) -> dict[str, Any]:
     """Every key at a deep copy of its default, so no two runs share a mutable default."""
     return {name: copy.deepcopy(key.default) for name, key in keys.items()}
+
+
+def start(keys: Mapping[str, Key], values: dict[str, Any]) -> dict[str, Any]:
+    """A run's starting state with each key's initial value (`Key.initial`) computed, in key order: each sees the state
+    with its arguments bound and the initial values before it. It changes `values` and returns it."""
+    for name, key in keys.items():
+        if key.initial is not None:
+            values[name] = copy.deepcopy(key.initial(copy.deepcopy(values)))
+    return values
 
 
 def apply_write(key: Key | None, current: Any, value: Any) -> Any:

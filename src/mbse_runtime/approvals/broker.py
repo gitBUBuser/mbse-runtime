@@ -198,6 +198,9 @@ class ApprovalBroker:
         number = self._next_number(path, node)
         request_id = secrets.token_urlsafe(16)
         run = context.current_run()
+        # inside a frame (an activity that acts as one step) the question is the acting step's: its run path (above),
+        # its place (`placed`) and the call chain of its run
+        acting = run.frame.acting if run is not None and run.frame is not None else None
         return ApprovalRequest(
             id=request_id,
             key=(path, node, number),
@@ -211,7 +214,8 @@ class ApprovalBroker:
             channels=tuple(names),
             token=self._tokens.sign(request_id, expires_at),
             created_at=time.time(),
-            calls=run.calls if run is not None else (),
+            calls=acting.calls if acting is not None else (run.calls if run is not None else ()),
+            path=context.placed().get("path", ""),
         )
 
     def _register_pending(self, request: ApprovalRequest, names: list[str], fail: bool) -> _Pending:

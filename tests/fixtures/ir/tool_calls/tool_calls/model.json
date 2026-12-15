@@ -1,0 +1,110 @@
+{
+  "generated_by": "Written by hand: a model call that asks for a tool, the tool call, and the model call that answers",
+  "ir_version": 1,
+  "name": "tool_calls",
+  "project": "Tool calls",
+  "plain": false,
+  "single": null,
+  "requirement_line": null,
+  "default_model": "openai/gpt-4o-mini",
+  "mcp": {},
+  "capabilities": [
+    {
+      "id": "cap_search",
+      "kind": "tool",
+      "name": "search",
+      "code": {"module": "capabilities.search", "function": "search"},
+      "description": "Search the field guide.",
+      "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}
+    }
+  ],
+  "data_types": {},
+  "blocks": [],
+  "block_checks": [],
+  "activities": [
+    {
+      "id": "act_main",
+      "name": "Main",
+      "module": "main",
+      "description": "",
+      "start": true,
+      "max_steps": 50,
+      "keys": [
+        {
+          "name": "messages",
+          "default": [
+            {"role": "system", "parts": [{"kind": "text", "text": "Answer in one line.", "source": "instructions"}]},
+            {"role": "user", "parts": [{"kind": "text", "text": "Which bees live here?"}]}
+          ],
+          "reducer": "append",
+          "window": 0,
+          "per_run": true,
+          "shared": false
+        },
+        {"name": "tools", "default": [], "reducer": "last", "window": 0, "per_run": true, "shared": false},
+        {"name": "calls", "default": [], "reducer": "last", "window": 0, "per_run": true, "shared": false},
+        {"name": "found", "default": null, "reducer": "last", "window": 0, "per_run": true, "shared": false},
+        {"name": "answer", "default": "", "reducer": "last", "window": 0, "per_run": true, "shared": false}
+      ],
+      "entries": ["n_list"],
+      "nodes": [
+        {
+          "kind": "list_tools",
+          "id": "n_list",
+          "name": "list_tools",
+          "title": "List tools",
+          "category": "tool",
+          "guard": true,
+          "tools": [{"kind": "capability", "id": "cap_search"}],
+          "mcp_servers": [],
+          "results": [{"key": "tools", "param": "tools"}]
+        },
+        {
+          "kind": "llm_call",
+          "id": "n_ask",
+          "name": "ask",
+          "title": "Ask",
+          "category": "llm",
+          "guard": true,
+          "messages": {"kind": "key", "key": "messages"},
+          "tools": {"kind": "key", "key": "tools"},
+          "results": [{"key": "messages", "param": "reply"}, {"key": "calls", "param": "tool_calls"}]
+        },
+        {
+          "kind": "call_tool",
+          "id": "n_run",
+          "name": "run_tool",
+          "title": "Run tool",
+          "category": "tool",
+          "guard": true,
+          "source": null,
+          "tool": "",
+          "arguments": [],
+          "key": null,
+          "call": {"kind": "key", "key": "calls", "path": [0]},
+          "tools": {"kind": "key", "key": "tools"},
+          "results": [{"key": "messages", "param": "message"}, {"key": "found", "param": "result"}]
+        },
+        {
+          "kind": "llm_call",
+          "id": "n_answer",
+          "name": "answer",
+          "title": "Answer",
+          "category": "llm",
+          "guard": true,
+          "messages": {"kind": "key", "key": "messages"},
+          "results": [{"key": "messages", "param": "reply"}, {"key": "answer", "param": "text"}]
+        },
+        {"kind": "flow_final", "id": "n_end", "name": "end", "title": "End"}
+      ],
+      "edges": [
+        {"from": "n_list", "to": "n_ask"},
+        {"from": "n_ask", "to": "n_run"},
+        {"from": "n_run", "to": "n_answer"},
+        {"from": "n_answer", "to": "n_end"}
+      ],
+      "regions": [],
+      "triggers": []
+    }
+  ]
+}

@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from mbse_runtime import context
 from mbse_runtime.context import runtime as current
-from mbse_runtime.llm.agent import _call_tool
+from mbse_runtime.llm.tool_call import call_tool
 from mbse_runtime.tools import tool
 from mbse_runtime.toolspec import ToolSpec, check_arguments
 
@@ -178,7 +178,7 @@ def test_arguments_are_checked_without_coercion_and_a_mismatch_is_what_the_model
         with pytest.raises(jsonschema.ValidationError, match=text):
             run(take.ainvoke(wrong))
         # the model reads it as an activity tool's: both kinds go through toolspec.check_arguments
-        told = run(_call_tool(current(), "A", {"take": take}, "take", wrong))
+        told = run(call_tool(current(), "A", {"take": take}, "take", wrong))
         with pytest.raises(jsonschema.ValidationError) as same:
             check_arguments(wrong, take.parameters)
         assert told == f"Tool 'take' failed: {same.value}"

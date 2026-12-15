@@ -106,7 +106,8 @@ VOLATILE = {"duration", "time", "ts", "at", "seq", "elapsed", "started", "run_id
 
 
 def play(fn, keys, inputs, *, name="lead", title="Lead", node_id="lead", environ=None, client=None):
-    """One run of `fn` as the only step of an activity, on a runtime of its own: (final state, node events, model calls)."""
+    """One run of `fn` as the only step of an activity, on a runtime of its own: (final state, node events, model calls).
+    The node events are the model's steps: an agent turn's inner steps (`frame`, test_tool_events.py) are left out."""
     runtime = Runtime(RuntimeConfig(environ=environ if environ is not None else os.environ))
     client = client or Recorder()
     runtime.llm.set_client(client)
@@ -118,7 +119,11 @@ def play(fn, keys, inputs, *, name="lead", title="Lead", node_id="lead", environ
             final = asyncio.run(scheduler.run_activity(runtime, activity, dict(inputs)))
     finally:
         runtime.approvals.close()
-    kept = [{k: v for k, v in e.items() if k not in VOLATILE} for e in events if e["type"] in ("node_started", "node_finished")]
+    kept = [
+        {k: v for k, v in e.items() if k not in VOLATILE}
+        for e in events
+        if e["type"] in ("node_started", "node_finished") and "frame" not in e
+    ]
     return dict(final), kept, client.calls
 
 
@@ -367,7 +372,7 @@ def test_a_maps_aggregation_lists_the_results_by_item_and_answers_the_leads_key(
     ((kind, name, system, _),) = client.calls
     assert (kind, name) == ("text", "Spawn")
     assert system == (
-        "Role: Announce\n\nPass on what the sub-agents announced.\n\nTeam results:\n"
+        "Pass on what the sub-agents announced.\n\nRole: Announce\n\nTeam results:\n"
         "- Sub session: out 0\n- Sub session: out 1\n- Sub session: out 2"
     )
     assert update == {"announcements": f"[Spawn] {system}", "team_updates": [{"announcements": f"[Spawn] {system}"}]}
@@ -400,7 +405,7 @@ def test_a_map_of_activity_workers_calls_each_item_on_a_run_path_of_its_own(monk
     ]
     assert [c[1] for c in calls] == ["Spawn"]
     assert final["announcements"] == (
-        "[Spawn] Role: Announce\n\nPass on what the sub-agents announced.\n\nTeam results:\n"
+        "[Spawn] Pass on what the sub-agents announced.\n\nRole: Announce\n\nTeam results:\n"
         "- Sub session: done: read the docs\n- Sub session: done: write the tests\n- Sub session: done: ship"
     )
     assert final["rounds"] == 0  # a map worker's writes go to the lead only
@@ -504,7 +509,7 @@ def run_agent_team(ir, keys, inputs=None, **options):
 
 
 def lead_text(topics, *lines):
-    return f"Role: Editor\nGoal: One verdict\n\nSummarize the team's work on {topics}.\n\nTeam results:\n" + "\n".join(lines)
+    return f"Summarize the team's work on {topics}.\n\nRole: Editor\nGoal: One verdict\n\nTeam results:\n" + "\n".join(lines)
 
 
 ANALYST_TEXT = "Role: Analyst role\nGoal: Find\n\nAnalyse ."  # outside a map `topic` stays empty
@@ -558,7 +563,7 @@ def test_fake_llm_mode_keeps_the_offline_order(monkeypatch, agent_stub):
 def supervisor_text(rounds_done):
     so_far = "\n".join(["- Analyst: [Analyst] finding"] * rounds_done) or "(none)"
     return (
-        "Role: Editor\nGoal: One verdict\n\nSummarize the team's work on ['tides', 'wind'].\n\nYou lead this team:\n"
+        "Summarize the team's work on ['tides', 'wind'].\n\nRole: Editor\nGoal: One verdict\n\nYou lead this team:\n"
         f"- Analyst (role: Analyst role; goal: Find)\n- Scribe\n\nResults so far:\n{so_far}\n\n"
         "Reply with the name of the worker to delegate to next, or FINISH when the goal is met."
     )

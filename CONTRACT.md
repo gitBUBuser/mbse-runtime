@@ -9,7 +9,9 @@ a run; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to set up, test and send a 
 - **The semantics contract** (what a run does): [`contracts/`](contracts/README.md), cases written from the rules and run
   by `tests/test_contracts*.py`; `contracts/README.md` says how to add a case.
 - **The IR**: `src/mbse_runtime/ir/schema.json` (the contract with whatever produces `model.json`), `ir/load.py`,
-  `handlers/`. The hand-written golden `tests/fixtures/ir/milestone_committer` is what a producer writes for one model.
+  `handlers/`. The hand-written golden `tests/fixtures/ir/milestone_committer` is what a producer writes for one model;
+  `tests/fixtures/ir/tool_calls` is a hand-written model of the model-call steps (`list_tools`, `llm_call`, `call_tool`
+  with a tool handle).
 - **The IDE channel**: `src/mbse_runtime/protocol/PROTOCOL.md` and `protocol/events.schema.json`.
 - **The dry run** is this runtime offline: `MBSE_CODE=scripted`, the virtual clock, `offline.py`.
 
@@ -27,7 +29,8 @@ a run; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to set up, test and send a 
 6. **Logging** through `logging.getLogger("mbse_runtime.<area>")`. Never print secrets (approval tokens, API keys).
 7. **No module-level state.** Everything a program's runs share belongs to its `Runtime`. Infrastructure is
    handed its runtime (`__init__(self, rt)`, `run_activity(rt, ...)`); only the thin helpers step code calls read
-   `context.CURRENT` (through `context.runtime()`). Nothing reads `os.environ` except `RuntimeConfig` (through its
+   `context.CURRENT` (through `context.runtime()`). The node kinds a program is built from are a `Runtime`'s `handlers`
+   registry, not a module global (`handlers.HANDLERS` is an immutable table of the built-ins). Nothing reads `os.environ` except `RuntimeConfig` (through its
    `environ`), and nothing writes it. Importing a module runs nothing.
 8. **Tests:** pytest, one file per area (`tests/test_<area>.py`), plain `asyncio.run(...)` inside sync tests (no
    pytest-asyncio). No skipped tests in CI. `ruff check .` must pass.
@@ -40,12 +43,12 @@ a run; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to set up, test and send a 
 | `runtime`, `config`, `program`, `cli` | the container (`Runtime`), `RuntimeConfig`, the `Manifest` and its triggers, the command line |
 | `errors`, `context`, `events`, `clock`, `keys`, `toolspec`, `_version`, `__init__` | shared primitives; additive changes only |
 | `ide`, `protocol/` (`PROTOCOL.md`, `events.schema.json`) | the IDE channel (hello, commands, a lost connection stops the runtime), the events file, the bounded writer; the protocol and the event schema |
-| `ir/`, `handlers/` | loading `model.json`: validation, one handler per node kind, the user-code provider |
-| `graph`, `scheduler`, `pipeline`, `failures`, `compose` | descriptions, token flow, the step pipeline, reducers, scoped state, retry / handlers, try regions, `call`, `map` and teams, step limit, node events |
+| `ir/`, `handlers/` | loading `model.json`: validation, one handler per node kind, the user-code provider, the regions (`ir/regions.py`: parsing, and the parallel for_each write check with one `WRITES` entry per node kind) |
+| `graph`, `scheduler`, `pipeline`, `failures`, `compose`, `loops` | descriptions, token flow, the step pipeline, reducers, scoped state, retry / handlers, try regions, loop and for_each regions (rounds, items, places; the round count an agent's tool loop shares), `call`, `map` and teams, step limit (a step in a loop or for_each counts in every round and item; a region never), node events |
 | `debug`, `offline`, `warm` | breakpoints and stepping, the dry run's answers, the warm process |
 | `approvals/` (broker, channels, console, tokens, audit), `webhooks`, `settings`, `hooks`, `logs` | the approval broker and channels, the HTTP server, `mbse.toml`, `<pkg>/hooks.py`, logging setup |
-| `runner`, `store` | `ActivityRunner`, `every`, `after`, `on_event`, `supervise`, what ⚡ Fire does (`fire_*`), run events; the state store |
-| `llm/`, `tools` | `LLMClient` + LiteLLM / Echo / Fake clients, the agent helpers, the tool loop and tool gate, structured output, fallbacks, usage and budgets, the `@tool` decorator |
+| `runner`, `store` | `ActivityRunner`, `every`, `after`, `on_event`, `supervise`, `fire` command handlers (`fire_*`), run events; the state store |
+| `llm/`, `tools` | `LLMClient` + LiteLLM / Echo / Fake clients, the one model call (`engine`), the agent helpers, the tool loop, the one tool call (`tool_call`) and the tool gate, messages as data (`messages`), tool handles (`handles`), structured output, fallbacks, the call defaults (`defaults`), usage and budgets, the `@tool` decorator |
 | `mcp`, `fastmcp` | MCP client sessions (one per server per run), `load_mcp_tools`, `mcp_read_resource`, `mcp_get_prompt`, `mcp_call_tool`, offline stubs; helpers for generated FastMCP servers |
 
 ## How the parts meet
@@ -63,7 +66,18 @@ a run; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to set up, test and send a 
   them at the end, failed runs too; `call` / `map` create child `RunInfo`s that share them. Anything per run (MCP
   sessions, tool listings, budget counters) lives in `RunResources.values` and registers a closer.
 - **Helper updates** (`NodeInfo.extra`): helpers add updates on the node's behalf (the tool gate's "allow always"
-  memory); the scheduler merges `{**update, **extra}` through the reducers when the node returns.
+  memory); the scheduler merges `{**update, **extra}` through the reducers when the node returns. They go to the acting
+  step (`context.acting_step()`: the step a model or tool call acts for; today the running step).
+- **Step reports** (`NodeInfo.report`, `pipeline.report(**fields)`): a step adds fields to its `node_finished` when it
+  succeeds, besides its keys (an `llm_call` step's `text` and `stop_reason`, a `call_tool` step's `tool` and
+  `approval`, ...); fields that are None are left out. Each field is named in `events.schema.json`. A step function
+  marked `@handlers.announces(fields)` also names fields on its `node_started` (`pipeline.debug_gate`: a `call_tool`
+  step's tool and arguments); one it cannot read leaves them out, and the step then fails as it would without them.
+- **Keys** (`keys.Key`): a key's `initial` value (the IR's `Key.initial`, SysML `:=`) is computed once when a run, call
+  or frame of its activity starts, after its arguments are bound (`keys.start`, from `scheduler` `go`), and sends no
+  event of its own. The loader refuses it beside a default, on a shared or read_only key, as a call's argument
+  (`handlers/call.py`) and as a trigger's payload key. **Results**: a result of a `call`, `llm_call`, `list_tools` or
+  `call_tool` step with a `path` writes that field of the output (`handlers.outputs.read_result`, one failure text).
 - **Run path** format: see `context.RunInfo`. Approval requests are keyed by `(path, node id, call number)`.
 - **Events** (`rt.events.emit`): `{type, seq, run_path, ...}`, protocol 1. Every kind and field is in
   `protocol/PROTOCOL.md` and `protocol/events.schema.json`: a new kind or field goes into both, and the tests check every
@@ -73,6 +87,14 @@ a run; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to set up, test and send a 
   program's root task; `stopped {reason}` is the last event and `run_program` raises `errors.Stopped`.
 - **The scheduler entry point** `scheduler.run_activity(rt, activity, state, *, entry, path, info)`: the
   runner's only way to run an activity.
+- **Acts as one step** (`Activity.acts_as_one_step`, optional `answer` key): a call (or an activity tool, or a call
+  worker) of such an activity opens a frame, not a nested run (`RunInfo.frame`). No `run_started` / `run_finished` /
+  `state` / `flow` are sent for it, its inner steps are reported with `frame`, and no `on_run_start` / `on_run_end` fire.
+  `hooks.py` opts in to `on_node_start` / `on_node_end` for the inner steps with a module constant `INNER_STEPS = True`.
+  The loader refuses an `agent` or `team` step inside such an activity, and an `answer` that is not one of its keys.
+  A model call inside the frame takes the acting step's mbse.toml extras and call settings (`[agents."<name>"]`) with
+  the inner step's own over them (`LlmLayer.extra_for` / `call_settings` with the acting id, `llm/litellm_client.py`).
+  A loop region's warning and failure, and a region's failure, name the acting step and the region's path.
 - **Budget stops**: `errors.BudgetExceeded` (the process budget `MBSE_MAX_LLM_CALLS`) ends the program: "Stopped: ...",
   exit 3. Its subclass `RunBudgetExceeded` (`llm_calls_per_run`, `tokens_per_run`, `cost_per_run`) ends only the run:
   `ActivityRunner.run` catches it, prints `[<name>] run <n> stopped: <message>`, emits `run_finished` with the kept state
@@ -86,7 +108,16 @@ a run; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to set up, test and send a 
   `approval_settled` / `approval_rejected` report every settlement, from any channel, by request id.
 - **Webhooks** (`rt.webhooks.register / paths / serve`): the program registers trigger paths and serves. A runtime built
   in code binds port 0 unless one is configured; `python -m <pkg>` uses 8765. `rt.webhooks.address` is the bound one.
-- **Tools** (`toolspec.ToolSpec`): `@tool` functions, MCP tools and activity-tools all become `ToolSpec`s.
+- **Tools** (`toolspec.ToolSpec`): `@tool` functions, MCP tools and activity-tools all become `ToolSpec`s. A
+  `list_tools` step lists them as an agent does (`handlers/toolset.py`) and writes them as tool handles: JSON values
+  that only the run's `list_tools` steps make (`llm/handles.py`); an `llm_call` or `call_tool` step refuses a handle that
+  none made or that was changed. Every tool call, an agent's or a `call_tool` step's, goes through `llm/tool_call.py`.
+- **Model calls** (`llm/engine.py`): every model call goes through `engine.call` (budget, model chain, fallbacks, hooks,
+  `llm_usage`). A client implements the two methods of `llm.protocol.LLMClient` with their parameters; the options of
+  one call that they have no parameter for (`tool_choice`, `parallel_tool_calls`, `reasoning_effort`, `temperature`,
+  `max_tokens`, `timeout`, `strict`, `provider_options`, the system text's cache marker) are fields of `LlmCall`, which
+  the `before_llm` / `after_llm` hooks see, and reach the client through `llm.protocol.in_flight()`. A client that does
+  not read them ignores them; the defaults are `llm/defaults.py`'s.
 - **Settings** (`rt.settings.setting / table / lookup / overrides / reload`) and **hooks** (`rt.hooks.load_file / get
   / call`): read and called by every area through its runtime. Precedence: the command line, the environment
   (`RuntimeConfig.environ`), mbse.toml, the model. `Runtime.read_settings()` reads every lazily read setting before

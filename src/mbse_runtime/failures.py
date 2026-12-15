@@ -20,7 +20,17 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     from mbse_runtime.clock import Clock
 
-CATEGORIES: tuple[str, ...] = ("any", "timeout", "tool", "llm", "python", "recursion-limit", "requirement-violated", "routing")
+CATEGORIES: tuple[str, ...] = (
+    "any",
+    "timeout",
+    "tool",
+    "llm",
+    "python",
+    "recursion-limit",
+    "requirement-violated",
+    "routing",
+    "rounds-exhausted",
+)
 
 MAX_RETRY_WAIT = 128.0  # real seconds: the longest wait between two tries
 
@@ -64,23 +74,29 @@ def attach(error: BaseException, **attrs: Any) -> None:
         setattr(error, name, value)
 
 
-def tag(error: BaseException, kind: str, step: str) -> None:
+def tag(error: BaseException, kind: str, step: str, path: str | None = None) -> None:
     """Marks a failure with its category and step. The first tag wins, so the step that raised it stays named on the
-    way out of every call around it (an untaggable one stays as it is)."""
+    way out of every call around it (an untaggable one stays as it is). `path`: the inner step's full path, for a
+    failure inside a frame (`step` is then the step the frame acts as)."""
     if getattr(error, "mbse_type", None) is None:
         with contextlib.suppress(AttributeError):
             attach(error, mbse_type=category(error, kind), mbse_step=step)
+            if path:
+                attach(error, mbse_path=path)
 
 
 def error_info(error: BaseException, kind: str, step: str, attempts: int = 1) -> dict[str, Any]:
     """What a handler finds in its error key: the type, the message, the step that raised it and how often the
-    catching step was tried; a failure of a <<code>> step's code adds that code, its inputs and the traceback."""
+    catching step was tried; a failure inside a frame adds the inner step's `path`; a failure of a <<code>> step's code adds that code, its inputs and the traceback."""
     info: dict[str, Any] = {
         "type": category(error, kind),
         "message": str(error),
         "step": getattr(error, "mbse_step", step),
         "attempts": max(attempts, 1),
     }
+    path = getattr(error, "mbse_path", None)
+    if path:
+        info["path"] = path  # a failure inside a frame: the step it acts as is `step`, the inner step's full path this
     code = getattr(error, "mbse_code", None)
     if code is not None:
         info["code"] = code

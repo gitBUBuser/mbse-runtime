@@ -18,6 +18,11 @@ def on_run_end(run: Any, state: Any, error: BaseException | None) -> None:
     """A run ended. `error` is None when it finished normally."""
 
 
+# Uncomment to also see the steps of an activity that acts as one step (a frame) in on_node_start / on_node_end;
+# `run.frame` is then set. Without it these hooks see the outer steps only. A frame sends no on_run_start / on_run_end.
+# INNER_STEPS = True
+
+
 def on_node_start(run: Any, node: Any) -> None:
     """A step starts (`node.name`, `node.id`)."""
 

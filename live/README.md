@@ -8,7 +8,7 @@ A live run sends real model calls on your API key. These steps keep it cheap and
    [mcp.servers.exec]
    args = ["<path>/stub_mcp_server.py", "exec"]
    ```
-   A live LLM run starts the agents' MCP servers even without `MBSE_MCP=live` (`load_mcp_tools`).
+   The agents' MCP tools reach servers only with `MBSE_MCP=live` (`load_mcp_tools`), so run with `MBSE_LLM=live MBSE_MCP=live`.
    The stub stands in for a personal assistant's `workspace`, `memory`, `exec` and `web` servers. A real `exec` server
    could run `python`, `dotnet` or `git` with any arguments the model picks, an `approved` flag on a tool is an argument
    the model can set itself, and `web_fetch` opens any URL. The stub has the same tool names and parameters, but only

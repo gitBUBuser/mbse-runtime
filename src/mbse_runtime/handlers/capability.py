@@ -13,6 +13,8 @@ Argument rules, as the generated code had them:
 - call: the arguments are the raw values, no `str`;
 - prompt: every argument is `str(value)`.
 
+A «call» step with a tool handle (`call` or `handle` set) is the other form of `call_tool`: `handlers.tool_call`.
+
 `capability_tool` is a tool capability as an agent or a «call» step runs it: a tool whose body is a pinned «code» step
 runs that body as the step itself would (`usercode.run_tool_code`), so its failure carries the code and the call's
 inputs and its code may come from data (the tool-repair loop).
@@ -25,7 +27,7 @@ from typing import Any
 
 from mbse_runtime import context, mcp, usercode
 from mbse_runtime import keys as keys_mod
-from mbse_runtime.handlers import LoadContext, StepFunction
+from mbse_runtime.handlers import LoadContext, StepFunction, reads_only
 from mbse_runtime.ir.text import bound_text, uri_filler
 from mbse_runtime.ir.values import Value, compile_value
 from mbse_runtime.toolspec import ToolSpec
@@ -43,6 +45,7 @@ def build_read(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         server = source["server"]
         fill = uri_filler(node["uri"], bindings)
 
+        @reads_only
         async def read_from_server(state: Mapping[str, Any]) -> dict[str, Any]:
             return keys_mod.write_entry(keys, key, await mcp.mcp_read_resource(server, fill(state)))
 
@@ -51,6 +54,7 @@ def build_read(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     function = load.code.resource(capability)
     values = {name: bindings.get(name) or _state_text(name) for name in _parameters(capability)}
 
+    @reads_only
     async def read_from_function(state: Mapping[str, Any]) -> dict[str, Any]:
         kwargs = {name: str(value(state)) for name, value in values.items()}
         result = await context.call_fn(function, **kwargs)
@@ -60,6 +64,10 @@ def build_read(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
 
 
 def build_call(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
+    from mbse_runtime.handlers import tool_call
+
+    if tool_call.uses_handles(node):
+        return tool_call.build(node, load)
     arguments = _arguments(node, load)
     key = node["key"]
     keys = load.keys
@@ -93,6 +101,7 @@ def build_prompt(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     if "server" in source:
         server = source["server"]
 
+        @reads_only
         async def prompt_from_server(state: Mapping[str, Any]) -> dict[str, Any]:
             return keys_mod.write_entry(
                 keys, key, await mcp.mcp_get_prompt(server, prompt, {name: str(value(state)) for name, value in arguments})
@@ -101,6 +110,7 @@ def build_prompt(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         return prompt_from_server
     function = load.code.prompt(_capability(load, source["capability"]))
 
+    @reads_only
     async def prompt_from_function(state: Mapping[str, Any]) -> dict[str, Any]:
         kwargs = {name: str(value(state)) for name, value in arguments}
         result = await context.call_fn(function, **kwargs)
