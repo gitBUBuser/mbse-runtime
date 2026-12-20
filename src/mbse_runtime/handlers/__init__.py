@@ -141,6 +141,26 @@ def builtin_kinds() -> dict[str, Builder]:
 HANDLERS: Mapping[str, Builder] = MappingProxyType(builtin_kinds())
 """The built-in kinds, read only: the table every `HandlerRegistry` starts from. Nothing registers into it."""
 
+EFFECTS: Mapping[str, str] = MappingProxyType(
+    {
+        "pass": "pure",
+        "router": "pure",
+        "assign": "pure",
+        "raise": "pure",
+        "llm_call": "read",
+        "list_tools": "read",
+        "read_resource": "read",
+        "get_prompt": "read",
+        "code": "write",
+        "call_tool": "write",
+        "send_signal": "write",
+        "approval": "wait",
+        "wait": "wait",
+    }
+)
+"""What each built-in kind that does one thing does outside the run (`graph.Node.effect`): "pure", "read", "write" or
+"wait". The kinds that run other steps (`call`, `agent`, `team`) have none."""
+
 
 class DuplicateKindError(ValueError):
     """A node kind registered twice on one registry."""
@@ -152,12 +172,20 @@ class HandlerRegistry(Mapping[str, Builder]):
 
     def __init__(self) -> None:
         self._builders: dict[str, Builder] = dict(HANDLERS)
+        self._effects: dict[str, str] = dict(EFFECTS)
 
-    def register(self, kind: str, builder: Builder) -> None:
-        """Adds a kind. A kind that is already registered (a built-in too) is an error naming it."""
+    def register(self, kind: str, builder: Builder, effect: str | None = None) -> None:
+        """Adds a kind. A kind that is already registered (a built-in too) is an error naming it. `effect`: what its
+        steps do outside the run ("pure", "read", "write" or "wait"), reported on their `node_finished`."""
         if kind in self._builders:
             raise DuplicateKindError(f"node kind {kind!r} is already registered")
         self._builders[kind] = builder
+        if effect is not None:
+            self._effects[kind] = effect
+
+    def effect_of(self, kind: str) -> str | None:
+        """What the steps of `kind` do outside the run (None: not stated)."""
+        return self._effects.get(kind)
 
     def builder_of(self, kind: str) -> Builder:
         try:

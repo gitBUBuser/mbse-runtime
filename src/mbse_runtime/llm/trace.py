@@ -36,10 +36,10 @@ import logging
 import time
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from mbse_runtime import context, failures, loops
+from mbse_runtime import context, failures, loops, stepio
 from mbse_runtime.context import FrameField
 
 if TYPE_CHECKING:
@@ -51,6 +51,17 @@ BODY = "StandardAgent"
 """The `activity` of an inner step: the body whose steps they are."""
 
 
+INNER_EFFECTS = {
+    "list_tools": "read",
+    "llm_text": "read",
+    "llm_tools": "read",
+    "llm_schema": "read",
+    "llm_schema_draft": "read",
+    "call_tool": "write",
+}
+"""What each inner step of an agent turn does outside the run (`graph.Node.effect`)."""
+
+
 @dataclass(frozen=True)
 class InnerStep:
     """The inner step that runs: the acting step it works for (`owner`, the running step's `NodeInfo`), its frame, its
@@ -60,6 +71,7 @@ class InnerStep:
     frame: Mapping[str, str]
     path: str
     node: str = ""
+    notes: dict[str, Any] = field(default_factory=dict)  # facts a helper noted for the step (`stepio.note`)
 
 
 INNER_STEP: FrameField[InnerStep | None] = FrameField("inner_step")  # a field of the Frame
@@ -68,7 +80,7 @@ INNER_STEP: FrameField[InnerStep | None] = FrameField("inner_step")  # a field o
 def inner_where(
     frame: Mapping[str, str],
     activity: str,
-    node: str,
+    node: str | None,
     run_path: str,
     *,
     round_no: int | None = None,
@@ -79,7 +91,10 @@ def inner_where(
     a round of its loop, a tool call or item of that round), `activity` (the body), `node` (the step), `frame` (the step
     the frame acts as and its own path), then `round` / `rounds` (the innermost loop's) and `item` (the innermost
     for_each's) as they apply. The one builder of that shape, for real frames and synthesized ones alike."""
-    where: dict[str, Any] = {"run_path": run_path, "activity": activity, "node": node, "frame": dict(frame)}
+    where: dict[str, Any] = {"run_path": run_path, "activity": activity}
+    if node is not None:
+        where["node"] = node
+    where["frame"] = dict(frame)
     if round_no is not None:
         where["round"] = round_no
         where["rounds"] = rounds
@@ -176,7 +191,8 @@ class Trace:
         self._rt.events.emit("node_started", **where, **_given(started))
         began = time.perf_counter()
         finished: dict[str, Any] = {}
-        running = INNER_STEP.set(InnerStep(self._owner, where["frame"], where["run_path"], node))
+        inner = InnerStep(self._owner, where["frame"], where["run_path"], node)
+        running = INNER_STEP.set(inner)
         try:
             yield finished
         except asyncio.CancelledError:
@@ -187,12 +203,33 @@ class Trace:
                     failures.attach(error, mbse_path=f"{where['run_path']}/{node}")
             finished.pop("error", None)
             duration = time.perf_counter() - began
-            self._rt.events.emit("node_finished", **where, **_given(finished), keys=[], error=str(error), duration=duration)
+            io = self._io(node, where, started, finished, inner)
+            self._rt.events.emit("node_finished", **where, **_given(finished), keys=[], error=str(error), duration=duration, **io)
             raise
         finally:
             INNER_STEP.reset(running)
+        io = self._io(node, where, started, finished, inner)
         error = finished.pop("error", None)
-        self._rt.events.emit("node_finished", **where, **_given(finished), keys=[], error=error, duration=time.perf_counter() - began)
+        self._rt.events.emit("node_finished", **where, **_given(finished), keys=[], error=error, duration=time.perf_counter() - began, **io)
+
+    def _io(
+        self, node: str, where: Mapping[str, Any], started: Mapping[str, Any], finished: Mapping[str, Any], inner: InnerStep
+    ) -> dict[str, Any]:
+        """The `io` field of an inner step's `node_finished` (`{}` when nobody listens), built from what the step
+        announced and reported, and the facts its helpers noted."""
+        if not self._rt.events.observed:
+            return {}
+        recorded = stepio.start()
+        if node == "call_tool":
+            recorded["inputs"] = {"tool": where.get("tool"), "arguments": stepio.snapshot(started.get("args"))}
+            recorded["inputs"].update({name: started[name] for name in ("server", "tool_id") if started.get(name) is not None})
+            names = ("result", "approval", "error")
+        else:
+            names = ("tools", "text", "tool_calls", "stop_reason", "fields")
+        recorded["outputs"] = {name: stepio.snapshot(finished[name]) for name in names if finished.get(name) is not None}
+        recorded["outputs"].update(inner.notes)
+        io = stepio.finish(recorded, INNER_EFFECTS.get(node), self._rt)
+        return {"io": io} if io is not None else {}
 
     def rounds_ran_out(self, asked: Sequence[str], text: str) -> None:
         """The tool loop used all its rounds and its last reply still asked for tools: a `log` warning (`loops.ran_out`).

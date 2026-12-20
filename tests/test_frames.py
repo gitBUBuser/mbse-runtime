@@ -119,7 +119,14 @@ def test_a_frame_reports_its_steps_as_inner_steps_of_the_calling_step_and_opens_
     ]  # the router and the merge report nothing
     assert [e["node"] for e in inner(seen, "node_finished")] == ["n_list", "n_llm", "n_tool", "n_llm", "n_answer"]
     assert all(e["frame"] == FRAME and e["activity"] == "TinyAgent" for e in seen if "frame" in e and e["type"] != "llm_usage")
-    assert not [e for e in seen if e["type"] in ("run_started", "run_finished", "state", "flow") and e["run_path"].startswith("Main#1/")]
+    assert not [e for e in seen if e["type"] in ("run_started", "run_finished", "flow") and e["run_path"].startswith("Main#1/")]
+    states = inner(seen, "state")
+    assert states[0]["run_path"] == FRAME["path"] and states[0]["seq"] < inner(seen, "node_started")[0]["seq"]
+    assert states[0]["snapshot"] and "messages" in states[0]["values"]
+    assert all("node" not in state for state in states)
+    (second_round,) = [state for state in states if state["run_path"] == LOOP2 and state.get("snapshot")]
+    assert second_round["round"] == 2 and len(second_round["values"]["messages"]) > len(states[0]["values"]["messages"])
+    assert states[-1]["values"]["answer"] == "done"
     finished = {(e["node"], e["run_path"]): e for e in inner(seen, "node_finished")}
     assert all("next" not in e for e in finished.values())
     assert finished[("n_llm", LOOP1)]["keys"] == ["calls", "messages", "text"] and finished[("n_llm", LOOP1)]["round"] == 1
@@ -484,10 +491,9 @@ def test_node_hooks_see_inner_steps_only_when_the_hooks_file_opts_in(tmp_path: P
     assert "start n_tool Main#1/writer#1 frame=True" in opted_starts
 
 
-def test_step_holds_the_acting_step_once_and_ignores_a_breakpoint_on_an_inner_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    def stepping(runtime: Runtime) -> None:
+def test_step_over_holds_outer_step_and_inner_breakpoint_enters_frame(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def step_over(runtime: Runtime) -> None:
         runtime.debug.stepping = True
-        runtime.debug.set_breakpoints(["n_llm"])  # an inner step: ignored
 
         def release(event: dict[str, Any]) -> None:
             if event["type"] == "paused":
@@ -495,10 +501,107 @@ def test_step_holds_the_acting_step_once_and_ignores_a_breakpoint_on_an_inner_st
 
         runtime.events.add_sink(release)
 
-    final, seen = run_frames(tmp_path, monkeypatch, configure=stepping)
+    final, seen = run_frames(tmp_path / "over", monkeypatch, configure=step_over)
     assert final["summary"] == "done"
     assert [(e["run_path"], e["node"]) for e in seen if e["type"] == "paused"] == [("Main#1", "n_write")]
-    assert len(inner(seen, "node_started")) == 5  # the frame ran through, step by step of the acting step only
+
+    def inner_bp(runtime: Runtime) -> None:
+        runtime.debug.stepping = True
+        runtime.debug.set_breakpoints(["n_llm"])
+
+        def release(event: dict[str, Any]) -> None:
+            if event["type"] == "paused":
+                ide.command(runtime, "step", {})
+
+        runtime.events.add_sink(release)
+
+    final, seen = run_frames(tmp_path / "bp", monkeypatch, configure=inner_bp)
+    assert final["summary"] == "done"
+    paused = [e for e in seen if e["type"] == "paused"]
+    assert paused[0]["run_path"] == "Main#1" and paused[0]["node"] == "n_write"
+    assert paused[1]["node"] == "n_llm" and paused[1]["reason"] == "breakpoint"
+    assert paused[1]["frame"]["node"] == "n_write"
+    assert paused[1]["frame"]["path"] == "Main#1/writer#1"
+    assert len(inner(seen, "node_started")) == 5
+
+
+def test_step_into_enters_frame_and_pause_waits_for_outer_step_unless_entered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def step_into(runtime: Runtime) -> None:
+        runtime.debug.stepping = True
+
+        def release(event: dict[str, Any]) -> None:
+            if event["type"] == "paused":
+                ide.command(runtime, "step_into" if event["node"] == "n_write" else "step", {})
+
+        runtime.events.add_sink(release)
+
+    final, seen = run_frames(tmp_path / "into", monkeypatch, configure=step_into)
+    assert final["summary"] == "done"
+    paused = [e for e in seen if e["type"] == "paused"]
+    assert [(e["run_path"], e["node"], e["reason"]) for e in paused[:2]] == [
+        ("Main#1", "n_write", "step"),
+        ("Main#1/writer#1", "n_list", "step"),
+    ]
+    assert paused[1]["frame"]["path"] == "Main#1/writer#1"
+
+    def pause_mid_frame(runtime: Runtime) -> None:
+        def on_event(event: dict[str, Any]) -> None:
+            if event["type"] == "node_started" and event.get("node") == "n_list":
+                ide.command(runtime, "pause", {})
+            elif event["type"] == "paused":
+                ide.command(runtime, "resume", {})
+
+        runtime.events.add_sink(on_event)
+
+    final, seen = run_frames(tmp_path / "pause", monkeypatch, configure=pause_mid_frame)
+    assert final["summary"] == "done"
+    assert not any(e["type"] == "paused" for e in seen)  # no outer step follows n_write in Main
+
+
+def test_pause_mid_frame_stops_at_following_outer_step_and_inside_entered_frame_holds_next_inner_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    def pause_mid_frame(runtime: Runtime) -> None:
+        def on_event(event: dict[str, Any]) -> None:
+            if event["type"] == "node_started" and event.get("node") == "n_list":
+                ide.command(runtime, "pause", {})
+            elif event["type"] == "paused":
+                ide.command(runtime, "resume", {})
+
+        runtime.events.add_sink(on_event)
+
+    def add_outer_after(model: dict[str, Any]) -> None:
+        main = activity(model, "Main")
+        main["nodes"].append({"kind": "pass", "id": "n_after", "name": "after", "title": "After", "category": "python", "guard": True})
+        for edge in main["edges"]:
+            if edge["from"] == "n_write" and edge["to"] == "n_end":
+                edge["to"] = "n_after"
+        main["edges"].append({"from": "n_after", "to": "n_end"})
+
+    final, seen = run_frames(tmp_path / "pause_outer", monkeypatch, edit=add_outer_after, configure=pause_mid_frame)
+    assert final["summary"] == "done"
+    assert [(e["run_path"], e["node"], e["reason"]) for e in seen if e["type"] == "paused"] == [("Main#1", "n_after", "step")]
+
+    def pause_inside_entered_frame(runtime: Runtime) -> None:
+        runtime.debug.stepping = True
+
+        def on_event(event: dict[str, Any]) -> None:
+            if event["type"] == "paused" and event["node"] == "n_write":
+                ide.command(runtime, "step_into", {})
+            elif event["type"] == "node_started" and event["node"] == "n_list":
+                ide.command(runtime, "pause", {})
+            elif event["type"] == "paused":
+                ide.command(runtime, "step", {})
+
+        runtime.events.add_sink(on_event)
+
+    final, seen = run_frames(tmp_path / "pause_entered", monkeypatch, configure=pause_inside_entered_frame)
+    assert final["summary"] == "done"
+    inner_paused = [(e["run_path"], e.get("path", e["run_path"]), e["node"]) for e in seen if e["type"] == "paused" and "frame" in e]
+    assert inner_paused[:2] == [
+        ("Main#1/writer#1", "Main#1/writer#1", "n_list"),
+        ("Main#1/writer#1", "Main#1/writer#1/loop#1", "n_llm"),
+    ]
 
 
 def test_pace_waits_at_the_acting_step_and_not_at_each_inner_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

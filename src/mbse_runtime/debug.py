@@ -31,10 +31,10 @@ counts as running until each signal it sent has started its run or was dropped. 
 
 Holding a step, at a breakpoint or while stepping, never resets its run's step count.
 
-An activity that acts as one step (a frame, `context.ActingFrame`) is one step to the debugger: its inner steps have no
-gate, so a breakpoint on one is ignored, Step over it runs the whole frame (and the runs its steps start), Step into it
-does not enter the body, `held` never lists an inner step, and `pace` waits once, at the acting step. A Pause takes
-effect at the next outer step after a running frame. Stop ends a frame as it ends any run (the task is cancelled).
+An activity that acts as one step (a frame, `context.ActingFrame`) acts as one step unless entered: Step over runs the
+whole frame, `pace` waits once at the acting step, and a Pause during Play waits for the next outer step. Step into
+enters the frame and holds its first non-decision inner step; a breakpoint on an inner step holds there and enters its
+frame so subsequent Steps stay inside. Stop ends a frame as it ends any run (the task is cancelled).
 
 `pace` (`resume {pace}`, `load {pace}`): real seconds every step waits at its gate before it starts while the program
 runs in paced playback. Model time does not pass meanwhile.
@@ -74,6 +74,10 @@ class Held:
     reason: str  # "breakpoint" or "step"
     released: asyncio.Future[Flight | None] = field(repr=False)
     path: str = ""  # its place inside loop and for_each regions ("Main#1/loop#2"); "" outside them
+    frame: dict[str, str] | None = None
+    round_no: int | None = None
+    rounds: int | None = None
+    item: int | None = None
 
 
 @dataclass(eq=False)
@@ -110,7 +114,9 @@ class DebugController:
         self.running = 0  # steps running now, everywhere (`scheduler`): `idle` needs none but those that wait
         self.waits = 0  # of them, those waiting for a person or a signal (`waiting`)
         self.focus: str | None = None  # the run stepping follows (module docstring)
+        self.focus_path: str | None = None  # optional place path within the focused run
         self.alive: set[str] = set()  # run paths of the runs going on (top-level and nested)
+        self._entered_frames: set[str] = set()  # frames entered by step_into or an inner breakpoint
         self._blocked: dict[str, int] = {}  # run path -> its steps waiting for a person or a signal right now
         self._announced: Held | None = None
         self._announcements = 0
@@ -129,15 +135,24 @@ class DebugController:
 
     # --- the gate -------------------------------------------------------------------------------------------------
 
-    async def gate(self, run_path: str, activity: str, node: str, name: str) -> Flight | None:
+    async def gate(
+        self,
+        run_path: str,
+        activity: str,
+        node: str,
+        name: str,
+        *,
+        frame: dict[str, str] | None = None,
+        place: context.Place | None = None,
+    ) -> Flight | None:
         """Called right before a step starts. Returns the flight to end (`done`) when a `step` / `step_into` released
         it, else None. Raises nothing of its own; a cancelled run stops waiting here."""
-        reason = self._reason(run_path, node, name)
+        reason = self._reason(run_path, node, name, frame)
         delivery = self._starting.pop(run_path, None)
         if reason is None:
             if delivery is not None:
                 self.settle(delivery)
-            if self.pace > 0 and not any(f.holds(run_path) for f in self.flights):
+            if self.pace > 0 and frame is None and not any(f.holds(run_path) for f in self.flights):
                 self.running += 1  # a step waiting for its turn at the IDE's speed is not idle
                 try:
                     await asyncio.sleep(self.pace)  # playing at the IDE's speed
@@ -145,7 +160,20 @@ class DebugController:
                     self.running -= 1
             return None
         loop = asyncio.get_running_loop()
-        held = Held(run_path, activity, node, name, reason, loop.create_future(), context.placed().get("path", ""))
+        held_path = place.path(run_path) if place is not None else ("" if frame is not None else context.placed().get("path", ""))
+        held = Held(
+            run_path,
+            activity,
+            node,
+            name,
+            reason,
+            loop.create_future(),
+            held_path,
+            frame=frame,
+            round_no=place.round if place is not None else None,
+            rounds=place.rounds if place is not None else None,
+            item=place.item if place is not None else None,
+        )
         self.held.append(held)
         if delivery is not None:
             self.settle(delivery)  # announces
@@ -160,14 +188,21 @@ class DebugController:
                 self._announced = None
         return flight
 
-    def _reason(self, run_path: str, node: str, name: str) -> str | None:
+    def _reason(self, run_path: str, node: str, name: str, frame: dict[str, str] | None = None) -> str | None:
         over = [f for f in self.flights if not f.into and f.holds(run_path)]
+        frame_path = frame["path"] if frame is not None else None
         if node in self.breakpoints or name in self.breakpoints:
             for flight in over:  # a breakpoint inside a step stepped over: it is stepped into after all
                 flight.into = True
+            if frame_path is not None:
+                self._entered_frames.add(frame_path)
             return "breakpoint"
         if not self.stepping or over:
             return None
+        if frame_path is not None:
+            if frame_path not in self._entered_frames and not any(f.into and f.holds(frame_path) for f in self.flights):
+                return None
+            self._entered_frames.add(frame_path)
         return "step"
 
     def done(self, flight: Flight | None) -> None:
@@ -202,12 +237,14 @@ class DebugController:
         if not flight.followed:
             flight.followed = True
             self.focus = run_path
+            self.focus_path = None
         self._starting[run_path] = delivery  # settled at its first gate (or at the run's end, `settle`)
 
     def ended(self, run_path: str) -> None:
         """A run ended: a focus on it moves on to the next held step."""
         self.alive.discard(run_path)
         self._blocked.pop(run_path, None)
+        self._entered_frames.discard(run_path)
         self._announce()
 
     def settle(self, delivery: object | None) -> None:
@@ -226,30 +263,50 @@ class DebugController:
     def waiting(self) -> Generator[None, None, None]:
         """Around a wait for a person or a signal inside a step: while it waits, a step it was released by does not
         keep the next held step from being announced."""
-        flight = self._flight_here()
-        path = context.run_path()  # inside a frame: the acting step's run
+        flights = self._flights_here()
+        paths = self._blocked_paths_here()
         self.waits += 1
-        self._blocked[path] = self._blocked.get(path, 0) + 1
-        if flight is not None:
+        for path in paths:
+            self._blocked[path] = self._blocked.get(path, 0) + 1
+        for flight in flights:
             flight.waits += 1
         self._announce()  # a focused run that blocks lets another run's held step be announced
         try:
             yield
         finally:
             self.waits -= 1
-            if path in self._blocked:
-                self._blocked[path] -= 1
-                if self._blocked[path] <= 0:
-                    del self._blocked[path]
-            if flight is not None:
+            for path in paths:
+                if path in self._blocked:
+                    self._blocked[path] -= 1
+                    if self._blocked[path] <= 0:
+                        del self._blocked[path]
+            for flight in flights:
                 flight.waits -= 1
 
-    def _flight_here(self) -> Flight | None:
+    def _blocked_paths_here(self) -> tuple[str, ...]:
+        acting_path = context.run_path()
+        frame = context.current_frame()
+        if frame is not None and frame.path != acting_path:
+            return (acting_path, frame.path)
+        return (acting_path,)
+
+    def _flights_here(self) -> list[Flight]:
+        found: list[Flight] = []
         acting = context.acting()  # inside a frame: the step the frame acts as, the one that was released
-        if acting is None or not acting.run_path:
-            return None
-        path = acting.placed().get("path", "")
-        return next((f for f in self.flights if f.run_path == acting.run_path and f.node == acting.node.id and f.path == path), None)
+        if acting is not None and acting.run_path:
+            path = acting.placed().get("path", "")
+            for flight in self.flights:
+                if flight.run_path == acting.run_path and flight.node == acting.node.id and flight.path == path:
+                    found.append(flight)
+        frame = context.current_frame()
+        inner = context.current_node()
+        if frame is not None and inner is not None:
+            place = context.PLACE.get()
+            inner_path = place.path(frame.path) if place is not None else ""
+            for flight in self.flights:
+                if flight not in found and flight.run_path == frame.path and flight.node == inner.id and flight.path == inner_path:
+                    found.append(flight)
+        return found
 
     def _running(self, flight: Flight) -> bool:
         if flight.deliveries:
@@ -262,18 +319,30 @@ class DebugController:
         return not (flight.into and any(flight.holds(h.run_path) for h in self.held))
 
     def _rank(self, held: Held) -> int:
-        """How close a held step is to the focus: its own run 0, a run it started 1, the run that called it 2, other 3."""
+        """How close a held step is to the focus:
+        0: exact match on focus (and focus_path when set)
+        1: run/frame started below focus_path (when set)
+        2: other place in focus, or child run of focus
+        3: run that called focus
+        4: other unrelated run."""
         focus = self.focus
-        if not focus or held.run_path == focus:
+        if not focus:
             return 0
-        if held.run_path.startswith(focus + "/"):
+        focus_path = self.focus_path
+        if held.run_path == focus:
+            if focus_path is not None and (held.path or held.run_path) != focus_path:
+                return 2
+            return 0
+        if focus_path is not None and held.run_path.startswith(focus_path + "/"):
             return 1
-        if focus.startswith(held.run_path + "/"):
+        if held.run_path.startswith(focus + "/"):
             return 2
-        return 3
+        if focus.startswith(held.run_path + "/"):
+            return 3
+        return 4
 
     def _head(self) -> Held:
-        """The held step to announce: the focus's own, a run it started, the run that called it, else the first."""
+        """The held step to announce: the focus's own, a child below focus_path, another place/child of focus, the caller, else the first."""
         return min(self.held, key=self._rank)  # the first of the best
 
     def _focus_busy(self) -> bool:
@@ -285,7 +354,7 @@ class DebugController:
         if (self._announced is not None and not again) or not self.held or any(self._running(f) for f in self.flights):
             return
         head = self._head()
-        if self._rank(head) == 3 and self._focus_busy() and not again:
+        if self._rank(head) == 4 and self._focus_busy() and not again:
             return  # only other runs' steps are held, and the focused run is about to reach its next one
         self._announced = head
         self._announcements += 1
@@ -342,6 +411,8 @@ class DebugController:
             self.pace = max(0.0, pace)
         self.stepping = False
         self.focus = None  # Play: no run is followed
+        self.focus_path = None
+        self._entered_frames.clear()
         held, self.held = list(self.held), []
         self._announced = None
         for item in held:
@@ -360,18 +431,24 @@ class DebugController:
         self.held.remove(head)
         self._announced = None
         self.focus = head.run_path
+        self.focus_path = head.path or head.run_path
         flight = Flight(head.run_path, head.node, head.name, into=into, path=head.path)
         self.flights.append(flight)  # at once: nothing is announced while it has not run yet
         if not head.released.done():
             head.released.set_result(flight)
         return head.node
 
-    def focus_on(self, run_path: str) -> str:
-        """Switches stepping focus to a held run and announces its held step. Returns the
-        node; raises LookupError when nothing of that run is held."""
-        if not any(h.run_path == run_path or h.run_path.startswith(run_path + "/") for h in self.held):
+    def focus_on(self, run_path: str, path: str | None = None) -> str:
+        """Switches stepping focus to a held run (and optional place path) and announces its held step. Returns the
+        node; raises LookupError when nothing of that run/place is held."""
+        target_path = path if path else None
+        if target_path is not None:
+            if not any(h.run_path == run_path and (h.path or h.run_path) == target_path for h in self.held):
+                raise LookupError(f"nothing of {target_path} is held")
+        elif not any(h.run_path == run_path or h.run_path.startswith(run_path + "/") for h in self.held):
             raise LookupError(f"nothing of {run_path} is held")
         self.focus = run_path
+        self.focus_path = target_path
         self._announce(again=True)
         return self._announced.node if self._announced is not None else ""
 
@@ -396,8 +473,19 @@ class DebugController:
                 await watch
 
 
-def _placed(held: Held) -> dict[str, str]:
-    return {"path": held.path} if held.path else {}
+def _placed(held: Held) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    if held.path:
+        fields["path"] = held.path
+    if held.frame is not None:
+        fields["frame"] = dict(held.frame)
+    if held.round_no is not None:
+        fields["round"] = held.round_no
+    if held.rounds is not None:
+        fields["rounds"] = held.rounds
+    if held.item is not None:
+        fields["item"] = held.item
+    return fields
 
 
 __all__ = ["DebugController", "Flight", "Held"]

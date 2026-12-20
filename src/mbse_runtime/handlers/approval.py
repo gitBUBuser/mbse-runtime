@@ -3,8 +3,8 @@
 
 The question is the node's text with its `{{key}}` placeholders filled (`ir.text.filler`); the answer goes to the step's
 key (an append key gets it as one item). `options`, `default`, `timeout` and `channels` are passed to `ask` only when
-the model gives them, `fail_on_timeout` only when a catch clause or the retry listens for a timeout, so an expired
-question raises (category `timeout`) instead of answering the default.
+the model gives them, `fail_on_timeout` only when the step's "on timeout" setting is "fail", so an expired question
+raises (category `timeout`) instead of answering the default.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from mbse_runtime import approvals
+from mbse_runtime import approvals, stepio
 from mbse_runtime import keys as keys_mod
 from mbse_runtime.handlers import LoadContext, StepFunction, reads_only
 from mbse_runtime.ir.text import filler
@@ -37,7 +37,14 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
 
     @reads_only
     async def approval(state: Mapping[str, Any]) -> dict[str, Any]:
-        answer = await approvals.ask(node_id, title, question(state), **options)
+        asked = question(state)
+        stepio.inputs(question=asked, **{name: value for name, value in options.items() if name != "fail_on_timeout"})
+        detail: dict[str, Any] = {}
+        try:
+            answer = await approvals.ask(node_id, title, asked, **({"detail": detail} if stepio.recording() else {}), **options)
+        finally:
+            stepio.outputs(detail)  # who answered, from where, after how long; also when the question timed out
+        stepio.outputs(answer=answer)
         return keys_mod.write_entry(keys, key, answer)
 
     return approval

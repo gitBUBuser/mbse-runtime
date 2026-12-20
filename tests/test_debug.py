@@ -321,3 +321,111 @@ def test_a_broadcast_goes_to_the_first_listener_and_focus_picks_another(monkeypa
         "Consumer#1",
         "Producer#1",
     ]
+
+
+def test_focus_accepts_optional_path_to_pick_between_held_places_in_one_run():
+    seen = record("paused")
+    debug = current().debug
+
+    async def go() -> None:
+        loop = asyncio.get_running_loop()
+        from mbse_runtime.debug import Held
+
+        first = Held("Main#1", "Main", "work", "work", "step", loop.create_future(), path="Main#1/items[0]", item=0)
+        second = Held("Main#1", "Main", "work", "work", "step", loop.create_future(), path="Main#1/items[1]", item=1)
+        debug.held.extend([first, second])
+        assert ide.command(current(), "focus", {"run_path": "Main#1", "path": "Main#1/items[1]"})["node"] == "work"
+        assert seen[-1]["path"] == "Main#1/items[1]"
+        assert seen[-1]["item"] == 1
+        assert {h["path"] for h in seen[-1]["held"]} == {"Main#1/items[0]", "Main#1/items[1]"}
+        try:
+            ide.command(current(), "focus", {"run_path": "Main#1", "path": "Main#1/items[9]"})
+        except ide.RpcError as error:
+            assert error.code == ide.INVALID_PARAMS
+        else:
+            raise AssertionError("focus on a place with nothing held")
+        debug.close()
+
+    asyncio.run(go())
+
+
+def test_parallel_for_each_step_into_focuses_child_over_sibling_item():
+    seen = record("paused")
+    debug = current().debug
+
+    async def go() -> None:
+        loop = asyncio.get_running_loop()
+        from mbse_runtime.debug import Held
+
+        item0 = Held("Main#1", "Main", "call", "call", "step", loop.create_future(), path="Main#1/items[0]", item=0)
+        item1 = Held("Main#1", "Main", "call", "call", "step", loop.create_future(), path="Main#1/items[1]", item=1)
+        debug.held.extend([item0, item1])
+        # Step into item 0: focus moves to ("Main#1", "Main#1/items[0]")
+        assert ide.command(current(), "step_into", {})["node"] == "call"
+        assert (debug.focus, debug.focus_path) == ("Main#1", "Main#1/items[0]")
+        # A child call/frame started below items[0] arrives while sibling items[1] is still held.
+        child = Held("Main#1/items[0]/call#1", "Body", "inner", "inner", "step", loop.create_future())
+        debug.held.append(child)
+        debug.pause()
+        assert seen[-1]["run_path"] == "Main#1/items[0]/call#1"
+        assert seen[-1]["node"] == "inner"
+        debug.close()
+
+    asyncio.run(go())
+
+
+def test_step_into_send_signal_from_region_focuses_listener_at_rank_0():
+    seen = record("paused")
+    debug = current().debug
+
+    async def go() -> None:
+        loop = asyncio.get_running_loop()
+        from mbse_runtime.debug import Held
+
+        sender = Held("Producer#1", "Producer", "send", "send", "step", loop.create_future(), path="Producer#1/items[0]", item=0)
+        sibling = Held("Producer#1", "Producer", "send", "send", "step", loop.create_future(), path="Producer#1/items[1]", item=1)
+        debug.held.extend([sender, sibling])
+        ide.command(current(), "step_into", {})
+        assert (debug.focus, debug.focus_path) == ("Producer#1", "Producer#1/items[0]")
+        delivery = object()
+        debug.sent(delivery, ("Producer#1", "send"))
+        debug.began("Consumer#1", delivery)
+        assert (debug.focus, debug.focus_path) == ("Consumer#1", None)
+        listener = Held("Consumer#1", "Consumer", "log1", "log1", "step", loop.create_future())
+        debug.held.append(listener)
+        debug.settle(delivery)
+        debug.done(sender.released.result())
+        assert seen[-1]["run_path"] == "Consumer#1"
+        assert seen[-1]["node"] == "log1"
+        debug.close()
+
+    asyncio.run(go())
+
+
+def test_focus_distinguishes_bare_run_path_from_placed_sibling():
+    seen = record("paused")
+    debug = current().debug
+
+    async def go() -> None:
+        loop = asyncio.get_running_loop()
+        from mbse_runtime.debug import Held
+
+        placed = Held("Main#1", "Main", "work", "work", "step", loop.create_future(), path="Main#1/items[1]", item=1)
+        bare = Held("Main#1", "Main", "after", "after", "step", loop.create_future(), path="")
+        debug.held.extend([placed, bare])
+        assert ide.command(current(), "focus", {"run_path": "Main#1", "path": "Main#1"})["node"] == "after"
+        assert seen[-1]["node"] == "after"
+        assert "path" not in seen[-1]
+        assert debug.focus_path == "Main#1"
+        # A child call started from the bare run ranks ahead of the placed sibling.
+        child = Held("Main#1/sub", "Sub", "child_step", "child_step", "step", loop.create_future())
+        debug.held.append(child)
+        assert ide.command(current(), "step", {})["node"] == "after"
+        assert (debug.focus, debug.focus_path) == ("Main#1", "Main#1")
+        # Finish the released bare step: the child run is announced ahead of placed sibling Main#1/items[1].
+        debug.done(bare.released.result())
+        assert seen[-1]["run_path"] == "Main#1/sub"
+        assert seen[-1]["node"] == "child_step"
+        debug.close()
+
+    asyncio.run(go())

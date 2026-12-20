@@ -39,7 +39,7 @@ from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from mbse_runtime import context, offline
+from mbse_runtime import context, offline, stepio
 from mbse_runtime.toolspec import ToolSpec, check_arguments
 
 if TYPE_CHECKING:
@@ -108,6 +108,11 @@ class McpManager:
                     settings.record(f"mcp.servers.{key}.{field}", "<changed>", "mbse.toml")
                     log.info("MCP server %s: %s taken from mbse.toml", key, field)
             self.connections[key] = merged
+
+    def hidden_values(self) -> list[str]:
+        """The connection values of every server (command, arguments, URL, working folder, environment, headers): what a
+        report of a step never shows (`stepio`)."""
+        return [value for connection in self.connections.values() for value in stepio.connection_values(connection)]
 
     def connection(self, server: str) -> dict[str, Any]:
         try:
@@ -181,7 +186,7 @@ class _Server:
             if self.session is not None:
                 return self.session
             if self.error is not None:  # not retried within this run
-                raise McpError(f"MCP server {self.key!r} failed to start: {self.error}") from self.error
+                raise McpError(f"MCP server {self.key!r} failed to start: {self._shown(self.error)}") from self.error
             ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             self._task = asyncio.create_task(self._own(ready), name=f"mcp-{self.key}")
             try:
@@ -191,9 +196,11 @@ class _Server:
             except BaseException as exc:
                 self._closing.set()
                 self.error = exc
-                message = str(exc) or type(exc).__name__
-                raise McpError(f"MCP server {self.key!r} failed to start: {message}") from exc
+                raise McpError(f"MCP server {self.key!r} failed to start: {self._shown(exc)}") from exc
             return self.session
+
+    def _shown(self, error: BaseException) -> str:
+        return shown_without(error, self.connection)
 
     async def _own(self, ready: asyncio.Future[None]) -> None:
         try:
@@ -306,6 +313,12 @@ class _Use:
             await self.private.close()
 
 
+def shown_without(error: BaseException, connection: Mapping[str, Any]) -> str:
+    """A start failure's text without the connection's values: the command line, the URL (a login may be in it), the
+    environment and headers, as the SDK or the operating system quotes them."""
+    return stepio.hide(str(error) or type(error).__name__, stepio.connection_values(connection))
+
+
 def _text_of(blocks: Any) -> str:
     """Text blocks joined by newlines; other blocks (image, audio, links, blobs) as short placeholders."""
     parts: list[str] = []
@@ -327,9 +340,21 @@ def _result_text(result: Any) -> str:
     """A tool result as the model sees it. An `isError` result is returned as text too: the adapters surfaced it to
     the model as a failed tool output instead of failing the run; an error with no content gets a placeholder."""
     text = _text_of(result.content)
+    blocks = list(result.content or [])
+    stepio.note(
+        is_error=bool(getattr(result, "isError", False)),
+        content_kinds=[getattr(block, "type", "") for block in blocks],
+        lossy=any(_lossy(block) for block in blocks),
+    )
     if getattr(result, "isError", False) and not text:
         return "MCP tool returned an error with empty content."
     return text
+
+
+def _lossy(block: Any) -> bool:
+    """Whether `_text_of` replaced this block by a placeholder (an image, audio, a link, a resource without text)."""
+    kind = getattr(block, "type", "")
+    return not (kind == "text" or (kind == "resource" and getattr(block.resource, "text", None)))
 
 
 async def _rpc(server: str, timeout: float, call: Any) -> Any:
@@ -391,6 +416,10 @@ async def mcp_read_resource(server: str, uri: str) -> str:
         return rt.offline.answer(rt.offline.server_resource(server, uri), offline.stub_read(uri), text=True)
     async with manager.use(server) as srv:
         result = await _rpc(server, srv.call_timeout, srv.session.read_resource(uri))
+    stepio.note(
+        content_kinds=["text" if getattr(c, "text", None) is not None else "blob" for c in result.contents],
+        lossy=any(getattr(c, "text", None) is None for c in result.contents),
+    )
     return "\n".join(getattr(c, "text", None) or "" for c in result.contents)
 
 
@@ -413,6 +442,7 @@ async def mcp_get_prompt(server: str, name: str, arguments: dict[str, str]) -> s
     async with manager.use(server) as srv:
         result = await _rpc(server, srv.call_timeout, srv.session.get_prompt(name, arguments))
     messages = [(str(m.role), getattr(m.content, "text", None) or "") for m in result.messages]
+    stepio.note(roles=[role for role, _ in messages], lossy=any(getattr(m.content, "text", None) is None for m in result.messages))
     if all(role == "user" for role, _ in messages):
         return "\n\n".join(text for _, text in messages)
     return "\n\n".join(f"{role}: {text}" for role, text in messages)

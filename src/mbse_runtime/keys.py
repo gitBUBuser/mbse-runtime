@@ -8,9 +8,10 @@ list of new items, a trigger's payload (`apply_payload`) is one item.
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Iterable, Mapping
+import heapq
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 Reducer = Literal["last", "append", "merge"]
 REDUCERS: tuple[Reducer, ...] = ("last", "append", "merge")
@@ -51,11 +52,130 @@ def initial(keys: Mapping[str, Key]) -> dict[str, Any]:
     return {name: copy.deepcopy(key.default) for name, key in keys.items()}
 
 
-def start(keys: Mapping[str, Key], values: dict[str, Any]) -> dict[str, Any]:
-    """A run's starting state with each key's initial value (`Key.initial`) computed, in key order: each sees the state
-    with its arguments bound and the initial values before it. It changes `values` and returns it."""
-    for name, key in keys.items():
-        if key.initial is not None:
+def initial_reads(ref: Any, *, all_keys: Collection[str] = ()) -> set[str]:
+    """Static key reads of an IR ValueRef (for ordering key initializers)."""
+    if not isinstance(ref, Mapping):
+        return set()
+    mapping = cast(Mapping[str, Any], ref)
+    kind = mapping.get("kind")
+    if kind == "key":
+        name = mapping.get("key")
+        return {name} if isinstance(name, str) else set()
+    if kind in ("lit", "prompt_file"):
+        return set()
+    if kind == "expr":
+        reads = mapping.get("reads")
+        if isinstance(reads, Sequence) and not isinstance(reads, str):
+            return {name for name in cast(Sequence[Any], reads) if isinstance(name, str)}
+        return set()
+    if kind == "record_from_keys":
+        if mapping.get("all"):
+            return set(all_keys)
+        items = mapping.get("keys")
+        if isinstance(items, Sequence):
+            return {
+                cast(Mapping[str, Any], entry)["key"]
+                for entry in cast(Sequence[Any], items)
+                if isinstance(entry, Mapping) and isinstance(cast(Mapping[str, Any], entry).get("key"), str)
+            }
+        return set()
+    if kind == "calc":
+        return _calc_reads(mapping.get("inputs"), all_keys)
+    return set()
+
+
+def _calc_reads(inputs: Any, all_keys: Collection[str]) -> set[str]:
+    if not isinstance(inputs, Mapping):
+        return set()
+    found: set[str] = set()
+    for slot, value in cast(Mapping[str, Any], inputs).items():
+        if slot == "entries" and isinstance(value, Sequence):
+            for entry in cast(Sequence[Any], value):
+                if isinstance(entry, Mapping):
+                    item = cast(Mapping[str, Any], entry)
+                    for field in ("text", "data"):
+                        if field in item:
+                            found |= initial_reads(item[field], all_keys=all_keys)
+        else:
+            found |= initial_reads(value, all_keys=all_keys)
+    return found
+
+
+def init_order(entries: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+    """Evaluation order of keys with `initial`: topological dependency order, preserving declaration order on ties.
+    Raises ValueError naming the exact cycle on a self-reference or dependency cycle."""
+    by_name: dict[str, Mapping[str, Any]] = {str(entry["name"]): entry for entry in entries}
+    initialized = [name for name, entry in by_name.items() if entry.get("initial") is not None]
+    if not initialized:
+        return ()
+    index = {name: pos for pos, name in enumerate(initialized)}
+    init_set = set(initialized)
+    deps: dict[str, list[str]] = {}
+    dependents: dict[str, list[str]] = {name: [] for name in initialized}
+    indegree: dict[str, int] = {}
+    for name in initialized:
+        others = [other for other in initialized if other != name]
+        reads = initial_reads(by_name[name].get("initial"), all_keys=others)
+        if name in reads:
+            raise ValueError(f"initial value cycle: {name} -> {name}")
+        needed = sorted(reads & init_set, key=index.__getitem__)
+        deps[name] = needed
+        indegree[name] = len(needed)
+        for dep in needed:
+            dependents[dep].append(name)
+    ready = [index[name] for name in initialized if indegree[name] == 0]
+    heapq.heapify(ready)
+    order: list[str] = []
+    while ready:
+        name = initialized[heapq.heappop(ready)]
+        order.append(name)
+        for dependent in dependents[name]:
+            indegree[dependent] -= 1
+            if indegree[dependent] == 0:
+                heapq.heappush(ready, index[dependent])
+    if len(order) < len(initialized):
+        cycle = _find_cycle([name for name in initialized if indegree[name] > 0], deps)
+        raise ValueError(f"initial value cycle: {' -> '.join(cycle)}")
+    return tuple(order)
+
+
+def _find_cycle(remaining: Sequence[str], deps: Mapping[str, Sequence[str]]) -> list[str]:
+    in_remaining = set(remaining)
+    visited: set[str] = set()
+    for start in remaining:
+        if start in visited:
+            continue
+        stack: list[str] = []
+        positions: dict[str, int] = {}
+        node: str | None = start
+        while node is not None:
+            if node in positions:
+                return [*stack[positions[node] :], node]
+            if node in visited:
+                break
+            visited.add(node)
+            positions[node] = len(stack)
+            stack.append(node)
+            node = next((dep for dep in deps[node] if dep in in_remaining), None)
+    return list(remaining[:1]) * 2
+
+
+def start(
+    keys: Mapping[str, Key],
+    values: dict[str, Any],
+    *,
+    order: Sequence[str] | None = None,
+    skip: Collection[str] = (),
+) -> dict[str, Any]:
+    """A run's starting state with each key's initial value (`Key.initial`) computed, in `order` (or key order when
+    empty): each sees the state with its arguments bound and the initial values before it. Keys in `skip` keep their
+    existing values. It changes `values` and returns it."""
+    names: Iterable[str] = order if order else keys
+    for name in names:
+        if name in skip:
+            continue
+        key = keys.get(name)
+        if key is not None and key.initial is not None:
             values[name] = copy.deepcopy(key.initial(copy.deepcopy(values)))
     return values
 

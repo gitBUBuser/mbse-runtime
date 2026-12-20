@@ -56,6 +56,7 @@ class IdeChannel:
             answer=outcome.get("answer"),
             by=outcome.get("by", ""),
             channel=outcome.get("channel", ""),
+            **({"path": request.path} if request.path else {}),
             **({"then": outcome["then"]} if "then" in outcome else {}),
             **({"default": outcome["default"]} if "default" in outcome else {}),
         )

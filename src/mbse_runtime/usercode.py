@@ -22,7 +22,7 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
-from mbse_runtime import context
+from mbse_runtime import context, stepio
 from mbse_runtime import keys as keys_mod
 from mbse_runtime.errors import CodeRejected
 from mbse_runtime.failures import CATEGORIES, attach, make_error
@@ -61,9 +61,17 @@ def pin_result(node_name: str, result: Any, pins: Mapping[str, str]) -> dict[str
     return {key: result[pin] for pin, key in pins.items() if pin in result}
 
 
+def normalize_code(code: str) -> str:
+    """Line-ending normalized source without leading or trailing blank lines."""
+    return code.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+
+
+_normalize_code = normalize_code
+
+
 def strip_fences(code: str) -> str:
     """Code as a model writes it, without the ``` fence around it (the dry run's rule)."""
-    lines = code.replace("\r\n", "\n").replace("\r", "\n").strip("\n").split("\n")
+    lines = normalize_code(code).split("\n")
     if lines and lines[0].lstrip().startswith("```"):
         lines = lines[1:]
     if lines and lines[-1].strip() == "```":
@@ -95,13 +103,24 @@ def run_code(
     signature: str = "",
     pins: tuple[str, ...] = (),
     examples: tuple[Any, ...] = (),
+    node_id: str = "",
 ) -> Any:
     """Runs a <<code>> step's function: its own code in this process, or - when its code comes from data - the patch,
     once it passed the safety gate, in a separate process."""
     source = strip_fences(patch) if patch else code
     try:
-        if _runs_patch(step, source, code, signature, pins):
-            return _run_patched(step, source, signature, pins, dict(inputs), examples)
+        patched = _runs_patch(step, source, code, signature, pins, node_id=node_id)
+        if patched:
+            try:
+                return _run_patched(
+                    step, source, signature, pins, dict(inputs), examples, node_id=node_id, record_version=patch is not None
+                )
+            except CodeRejected:
+                if patch is not None:
+                    stepio.outputs(patched=False)
+                raise
+        if patch is not None:
+            stepio.outputs(patched=False, patch_version="model")
         return function(**inputs)
     except Exception as error:
         code_failed(error, source, inputs)
@@ -117,29 +136,44 @@ async def run_tool_code(
     signature: str = "",
     pins: tuple[str, ...] = (),
     examples: tuple[Any, ...] = (),
+    node_id: str = "",
 ) -> Any:
     """`run_code` for a tool whose body is a <<code>> step: `run` is the tool's own run (called with the model's
     arguments), the patch runs as a step's does - through the same gate, in a separate process (waited for in the
     step executor) - and a failure is marked with the code and its inputs the same way."""
     source = strip_fences(patch) if patch else code
     try:
-        if _runs_patch(step, source, code, signature, pins):
-            return await context.run_sync(_run_patched, step, source, signature, pins, dict(inputs), examples)
+        if _runs_patch(step, source, code, signature, pins, node_id=node_id):
+            return await context.run_sync(_run_patched, step, source, signature, pins, dict(inputs), examples, node_id, False)
         return await run(dict(inputs))
     except Exception as error:
         code_failed(error, source, inputs)
         raise
 
 
-def _runs_patch(step: str, source: str, code: str, signature: str, pins: tuple[str, ...]) -> bool:
+def _runs_patch(step: str, source: str, code: str, signature: str, pins: tuple[str, ...], *, node_id: str = "") -> bool:
     """Whether a call runs patched code: its code comes from data and differs from the model's. The dry run never runs
     it: the patch passes the gate's checks that run nothing, then the step's own (scripted) function answers."""
-    if not source or source == code:
+    norm_source = _normalize_code(source)
+    if not norm_source or norm_source == _normalize_code(code):
         return False
     from mbse_runtime import offline
 
     if offline.scripted_code():
-        _gate(step, _patched_function(source, signature), pins, ())
+        try:
+            _gate(step, _patched_function(source, signature), pins, ())
+        except CodeRejected as rejected:
+            current = context.CURRENT.get()
+            attempt = _next_patch_attempt(current, node_id or step)
+            _emit_patch_log(
+                current,
+                level="warning",
+                node_id=node_id,
+                patch_status="rejected",
+                patch_attempt=attempt,
+                message=f"fix #{attempt} rejected: {_reject_reason(str(rejected))}",
+            )
+            raise
         return False
     return True
 
@@ -162,16 +196,12 @@ _ISOLATED_KEEP_ENV = (
     "PYTHONIOENCODING",
 )
 
-_ISOLATED_SECRET_PREFIXES = ("MBSE_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "AZURE_", "AWS_", "GITHUB_")
-_ISOLATED_SECRET_SUFFIXES = ("_API_KEY", "_KEY", "_TOKEN", "_SECRET")
-
 
 def _isolated_env() -> dict[str, str]:
     """Minimal environment for isolated patched code: OS essentials only, never provider keys or runtime tokens."""
     env: dict[str, str] = {}
     for key, value in os.environ.items():
-        upper = key.upper()
-        if upper in _ISOLATED_KEEP_ENV and not (upper.startswith(_ISOLATED_SECRET_PREFIXES) or upper.endswith(_ISOLATED_SECRET_SUFFIXES)):
+        if key.upper() in _ISOLATED_KEEP_ENV:  # an allowlist of exact names: secrets are never on it
             env[key] = value
     env["PYTHONUTF8"] = "1"
     return env
@@ -231,7 +261,8 @@ def _invoke_isolated(step: str, function_source: str, name: str, inputs: Mapping
     if marker < 0:
         raise RuntimeError(f"the patched code of {step} ended without an answer: {run.stderr.strip()[-500:]}")
     if run.stdout[:marker].strip():
-        logging.getLogger("mbse_runtime.model").warning(run.stdout[:marker].strip())  # what the patched code printed
+        printed = _scrub_capped(context.CURRENT.get(), run.stdout[:marker].strip())
+        logging.getLogger("mbse_runtime.model").warning(printed)  # what the patched code printed
     return json.loads(run.stdout[marker + len("\n@@mbse-code ") :])
 
 
@@ -290,23 +321,106 @@ def _gate(step: str, function_source: str, pins: tuple[str, ...], examples: tupl
     return functions[0].name
 
 
-def _gate_cache_key(function_source: str, pins: tuple[str, ...], examples: tuple[Any, ...]) -> tuple[str, tuple[str, ...], str]:
-    return function_source, tuple(pins), json.dumps(examples, sort_keys=True, default=str)
+_PATCH_LOG_MAX_CHARS = 500
+
+
+def _gate_cache_key(
+    node_key: str,
+    function_source: str,
+    pins: tuple[str, ...],
+    examples: tuple[Any, ...],
+) -> tuple[str, str, tuple[str, ...], str]:
+    return node_key, function_source, tuple(pins), json.dumps(examples, sort_keys=True, default=str)
+
+
+def _next_patch_attempt(current: Any, node_key: str) -> int:
+    if current is None or not hasattr(current, "patch_attempts"):
+        return 1
+    attempt = current.patch_attempts.get(node_key, 0) + 1
+    current.patch_attempts[node_key] = attempt
+    return attempt
+
+
+def _reject_reason(message: str) -> str:
+    prefix = "patched code rejected: "
+    return message[len(prefix) :] if message.startswith(prefix) else message
+
+
+def _scrub_capped(current: Any, text: str) -> str:
+    """`text` without connection values and credentials, cut to the patch-log cap."""
+    scrubbed = stepio.hide(text, stepio.hidden_values(current))
+    return scrubbed if len(scrubbed) <= _PATCH_LOG_MAX_CHARS else scrubbed[: _PATCH_LOG_MAX_CHARS - 3] + "..."
+
+
+def _emit_patch_log(
+    current: Any,
+    *,
+    level: str,
+    node_id: str,
+    patch_status: str,
+    patch_attempt: int,
+    message: str,
+) -> None:
+    if current is None or not hasattr(current, "events"):
+        return
+    scrubbed = _scrub_capped(current, message)
+    extra: dict[str, Any] = {"patch_status": patch_status, "patch_attempt": patch_attempt}
+    if node_id:
+        extra["node"] = node_id
+    current.events.emit("log", run_path=context.run_path(), level=level, message=scrubbed, **extra)
 
 
 def _run_patched(
-    step: str, source: str, signature: str, pins: tuple[str, ...], inputs: Mapping[str, Any], examples: tuple[Any, ...]
+    step: str,
+    source: str,
+    signature: str,
+    pins: tuple[str, ...],
+    inputs: Mapping[str, Any],
+    examples: tuple[Any, ...],
+    node_id: str = "",
+    record_version: bool = False,
 ) -> Any:
-    """Patched code: through the gate once per runtime/(source, pins, examples), then run in a separate process."""
+    """Patched code: through the gate once per runtime/(node, source, pins, examples), then run in a separate process."""
     function_source = _patched_function(source, signature)
     current = context.CURRENT.get()
     cache = current.gated_code if current is not None else None
-    key = _gate_cache_key(function_source, pins, examples)
+    versions = current.patch_versions if current is not None else None
+    node_key = node_id or step
+    key = _gate_cache_key(node_key, function_source, pins, examples)
     name = cache.get(key) if cache is not None else None
     if name is None:
-        name = _gate(step, function_source, pins, examples)
+        attempt = _next_patch_attempt(current, node_key)
+        try:
+            name = _gate(step, function_source, pins, examples)
+        except CodeRejected as rejected:
+            _emit_patch_log(
+                current,
+                level="warning",
+                node_id=node_id,
+                patch_status="rejected",
+                patch_attempt=attempt,
+                message=f"fix #{attempt} rejected: {_reject_reason(str(rejected))}",
+            )
+            raise
         if cache is not None:
             cache[key] = name
+        if versions is not None:
+            versions[key] = attempt
+        count = len(examples)
+        suffix = f" ({count} {'test' if count == 1 else 'tests'} passed)" if count > 0 else ""
+        _emit_patch_log(
+            current,
+            level="info",
+            node_id=node_id,
+            patch_status="accepted",
+            patch_attempt=attempt,
+            message=f"fix #{attempt} accepted{suffix}",
+        )
+        version = attempt
+    else:
+        version = versions.get(key, 1) if versions is not None else 1
+    if record_version:
+        stepio.outputs(patched=True, patch_version=f"fix #{version}")
     return _call_isolated(step, function_source, name, inputs)
 
 
@@ -314,7 +428,7 @@ def _run_patched(
 
 
 class RaisedError(Exception):
-    """Raised by a <<raise>> step (UML RaiseExceptionAction)."""
+    """Raised by a <<raise>> step."""
 
 
 def raised_error(value: Any, type_: str, step: str) -> Exception:
@@ -331,7 +445,7 @@ def raised_error(value: Any, type_: str, step: str) -> Exception:
         category = type_
     elif type_ and type_ != "any":
         error = make_error(type_, message, bases=(RaisedError,), use_builtins=False)
-        attach(error, mbse_type="python", mbse_step=origin)
+        attach(error, mbse_type=category, mbse_step=origin)
         return error
     error = RaisedError(message)
     attach(error, mbse_type=category, mbse_step=origin)

@@ -116,15 +116,18 @@ class ApprovalBroker:
         channels: Sequence[str] | None = None,
         fail_on_timeout: bool = False,
         echo_answer: bool = False,
+        detail: dict[str, Any] | None = None,
     ) -> Any:
         """Asks a person and waits for the answer; returns it (JSON values stay typed, console text is parsed as JSON
         when it parses).
 
         node / name: the asking step's model id and name. The run path comes from the current run.
         timeout: model seconds (scaled by the time scale); None or 0 = setting approvals.timeout, else wait forever.
-        fail_on_timeout: the step's clauses name `timeout`, so expiry raises ApprovalTimeout instead of answering
+        fail_on_timeout: the step is set to fail on a timeout, so expiry raises ApprovalTimeout instead of answering
             `default` (setting approvals.on_timeout = "default" | "fail" overrides).
         echo_answer: the tool gate's form of the MBSE_APPROVAL line (`[approval] <question> -> <answer>`).
+        detail: filled with how it was settled, also when the ask raises: `effective_timeout` (model seconds, or null),
+            `timed_out`, and unless it timed out `answered_by`, `channel` and `waited` (seconds).
         MBSE_APPROVAL answers at once. With no channel able to answer and no timeout, `default` answers at once.
         Raises ApprovalTimeout (see above); cancelling the ask withdraws the request.
         """
@@ -143,8 +146,12 @@ class ApprovalBroker:
             names=names,
         )
 
+        if detail is not None:
+            detail.update(effective_timeout=seconds, timed_out=False)
         preset = rt.config.approval_preset
         if preset is not None:
+            if detail is not None:
+                detail.update(answered_by="MBSE_APPROVAL", channel="env", waited=0.0)
             return self._answer_from_environment(request, parse_answer(preset), echo_answer)
 
         sys.stderr.write(f"[approval] {name}: {question}\n")
@@ -154,6 +161,12 @@ class ApprovalBroker:
         except BaseException:
             self._withdraw_pending(item)
             raise
+        if detail is not None:
+            detail["timed_out"] = outcome["state"] == "expired"
+            if outcome["state"] != "expired":
+                detail.update(
+                    answered_by=outcome.get("by", ""), channel=outcome.get("channel", ""), waited=round(time.monotonic() - item.started, 3)
+                )
         if outcome["state"] == "expired":
             if fail:
                 timeout_label = f"{seconds:g} s" if seconds is not None else "timeout"

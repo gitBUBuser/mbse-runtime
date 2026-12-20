@@ -25,7 +25,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from mbse_runtime import context, mcp, usercode
+from mbse_runtime import context, mcp, stepio, usercode
 from mbse_runtime import keys as keys_mod
 from mbse_runtime.handlers import LoadContext, StepFunction, reads_only
 from mbse_runtime.ir.text import bound_text, uri_filler
@@ -47,7 +47,9 @@ def build_read(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
 
         @reads_only
         async def read_from_server(state: Mapping[str, Any]) -> dict[str, Any]:
-            return keys_mod.write_entry(keys, key, await mcp.mcp_read_resource(server, fill(state)))
+            uri = fill(state)
+            stepio.inputs(server=server, uri=uri)
+            return keys_mod.write_entry(keys, key, await _read(server, uri))
 
         return read_from_server
     capability = _capability(load, source["capability"])
@@ -57,7 +59,9 @@ def build_read(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     @reads_only
     async def read_from_function(state: Mapping[str, Any]) -> dict[str, Any]:
         kwargs = {name: str(value(state)) for name, value in values.items()}
+        stepio.inputs(capability=source["capability"], parameters=kwargs)
         result = await context.call_fn(function, **kwargs)
+        stepio.outputs(text=str(result), size=len(str(result)))
         return keys_mod.write_entry(keys, key, str(result))
 
     return read_from_function
@@ -79,13 +83,21 @@ def build_call(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         server = source["server"]
 
         async def call_on_server(state: Mapping[str, Any]) -> dict[str, Any]:
-            return keys_mod.write_entry(keys, key, await mcp.mcp_call_tool(server, tool, {name: value(state) for name, value in arguments}))
+            given = {name: value(state) for name, value in arguments}
+            stepio.inputs(server=server, tool=tool, arguments=given)
+            result = await mcp.mcp_call_tool(server, tool, given)
+            stepio.outputs(result=result)
+            return keys_mod.write_entry(keys, key, result)
 
         return call_on_server
     spec = capability_tool(_capability(load, source["capability"]), load)
 
     async def call_function(state: Mapping[str, Any]) -> dict[str, Any]:
-        return keys_mod.write_entry(keys, key, str(await spec.ainvoke({name: value(state) for name, value in arguments})))
+        given = {name: value(state) for name, value in arguments}
+        stepio.inputs(capability=source["capability"], tool=tool, arguments=given)
+        result = str(await spec.ainvoke(given))
+        stepio.outputs(result=result)
+        return keys_mod.write_entry(keys, key, result)
 
     return call_function
 
@@ -103,9 +115,11 @@ def build_prompt(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
 
         @reads_only
         async def prompt_from_server(state: Mapping[str, Any]) -> dict[str, Any]:
-            return keys_mod.write_entry(
-                keys, key, await mcp.mcp_get_prompt(server, prompt, {name: str(value(state)) for name, value in arguments})
-            )
+            given = {name: str(value(state)) for name, value in arguments}
+            stepio.inputs(server=server, prompt=prompt, arguments=given)
+            text = await mcp.mcp_get_prompt(server, prompt, given)
+            stepio.outputs(text=text)
+            return keys_mod.write_entry(keys, key, text)
 
         return prompt_from_server
     function = load.code.prompt(_capability(load, source["capability"]))
@@ -113,7 +127,9 @@ def build_prompt(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     @reads_only
     async def prompt_from_function(state: Mapping[str, Any]) -> dict[str, Any]:
         kwargs = {name: str(value(state)) for name, value in arguments}
+        stepio.inputs(capability=source["capability"], prompt=prompt, arguments=kwargs)
         result = await context.call_fn(function, **kwargs)
+        stepio.outputs(text=str(result))
         return keys_mod.write_entry(keys, key, str(result))
 
     return prompt_from_function
@@ -152,12 +168,20 @@ def capability_tool(capability: Mapping[str, Any], load: LoadContext) -> ToolSpe
                 signature=signature,
                 pins=pins,
                 examples=examples,
+                node_id=capability["id"],
             )
 
     return ToolSpec(spec.name, spec.description, spec.parameters, run_body, dict(spec.metadata or {}))
 
 
 # --- helpers ---------------------------------------------------------------------------------------------------------
+
+
+async def _read(server: str, uri: str) -> str:
+    """A resource of an MCP server, reported with its size (`stepio`)."""
+    text = await mcp.mcp_read_resource(server, uri)
+    stepio.outputs(text=text, size=len(text))
+    return text
 
 
 def _nothing(state: Mapping[str, Any]) -> dict[str, Any]:

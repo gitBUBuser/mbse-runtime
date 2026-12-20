@@ -14,6 +14,7 @@ else.
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -26,8 +27,8 @@ from typing import Any, cast
 
 from mbse_runtime import context as run_context
 from mbse_runtime import handlers as handler_registry
-from mbse_runtime import mcp
-from mbse_runtime.graph import END, Activity, Catch, Control, Node, RequirementCheck, Retry, RouteFn, StepFn
+from mbse_runtime import mcp, stepio, usercode
+from mbse_runtime.graph import END, Activity, Catch, Control, Node, PatchBaseline, RequirementCheck, Retry, RouteFn, StepFn
 from mbse_runtime.handlers import LoadContext
 from mbse_runtime.handlers.llm_call import fallbacks as call_fallbacks
 from mbse_runtime.handlers.llm_call import model_choice
@@ -36,7 +37,7 @@ from mbse_runtime.ir import regions as ir_regions
 from mbse_runtime.ir.code import code_provider
 from mbse_runtime.ir.text import PLACEHOLDER
 from mbse_runtime.ir.values import Value, compile_value
-from mbse_runtime.keys import Key, table
+from mbse_runtime.keys import Key, init_order, table
 from mbse_runtime.llm.config import PROVIDER_FAILURES
 from mbse_runtime.program import ActivityPlan, After, Every, FileChanged, Manifest, OnSignal, ResourceChanged, Trigger, Webhook
 from mbse_runtime.requirements import holds, verify_requirement
@@ -143,6 +144,7 @@ def build(
     """Compiles a checked model into a Manifest. `handlers`: kind -> builder (default: the registry)."""
     registry = handlers if handlers is not None else handler_registry.HandlerRegistry()
     model = resolve_values(model, folder)
+    _reject_reserved_names(model)
     root = os.path.dirname(os.path.abspath(folder))  # the folder holding pyproject.toml, mbse.toml and servers/
     code = code_provider(package, scripted)
     built: dict[str, Activity] = {}
@@ -319,6 +321,10 @@ def _activity(activity: Mapping[str, Any], context: LoadContext, registry: Mappi
 
     _check_keys(activity, context.keys)
     _check_frame(activity, context.keys)
+    try:
+        key_order = init_order(activity["keys"])
+    except ValueError as error:
+        raise IrError(f"{where}: {error}") from None
     ir_regions.check_parallel_writes(activity, context.model, context.keys)
     nodes: list[Node | Control] = []
     for node in activity["nodes"]:
@@ -345,6 +351,7 @@ def _activity(activity: Mapping[str, Any], context: LoadContext, registry: Mappi
                 output_key=node.get("key") if kind in OUTPUT_KEY_KINDS else None,
                 reads_only=handler_registry.is_reads_only(function) and not has_expression(node),
                 decision=kind == "router",
+                effect=_effect_of(registry, kind, node, context),
             )
         )
     edges = [(name_of(e["from"], "an edge"), name_of(e["to"], "an edge")) for e in activity["edges"]]
@@ -362,7 +369,90 @@ def _activity(activity: Mapping[str, Any], context: LoadContext, registry: Mappi
         ),
         acts_as_one_step=bool(activity.get("acts_as_one_step", False)),
         answer=activity.get("answer") if activity.get("acts_as_one_step", False) else None,
+        init_order=key_order,
+        baselines=_baselines(activity, context),
     )
+
+
+def _reject_reserved_names(model: Mapping[str, Any]) -> None:
+    """`<name>__baselines` is the drift guard's store entry of activity `<name>`: no activity may take that name."""
+    names = {str(a["name"]) for a in model["activities"]}
+    for name in sorted(names):
+        if f"{name}__baselines" in names:
+            raise IrError(
+                f"activity '{name}__baselines' clashes with '{name}': the suffix '__baselines' is reserved "
+                "for the stale-fix guard of an activity's saved state; rename one of them"
+            )
+
+
+def _baseline_entry(key: str, node_id: str, title: str, raw: str, kind: str) -> PatchBaseline:
+    text = usercode.normalize_code(raw) if kind == "code" else raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return PatchBaseline(key, node_id, title, text, digest, "instructions" if kind == "instructions" else "code")
+
+
+def _plain_key_name(ref: Any, keys: Mapping[str, Key]) -> str | None:
+    if isinstance(ref, Mapping):
+        mapping = cast(Mapping[str, Any], ref)
+        if mapping.get("kind") == "key":
+            key = str(mapping["key"])
+            return key if key in keys else None
+    return None
+
+
+def _record_node_baseline(
+    node: Mapping[str, Any],
+    context: LoadContext,
+    found: dict[str, PatchBaseline],
+    referenced_caps: set[str],
+) -> None:
+    kind = node["kind"]
+    if kind == "code":
+        patch = node.get("patch")
+        if isinstance(patch, Mapping):
+            patch_map = cast(Mapping[str, Any], patch)
+            if (key := _plain_key_name(patch_map.get("value"), context.keys)) is not None:
+                found.setdefault(key, _baseline_entry(key, str(node["id"]), str(node["title"]), str(node.get("source", "")), "code"))
+    elif kind == "agent":
+        agent: Mapping[str, Any] = cast(Mapping[str, Any], node["agent"]) if isinstance(node.get("agent"), Mapping) else {}
+        if (key := _plain_key_name(agent.get("instructions_from"), context.keys)) is not None:
+            instructions_path = agent.get("instructions")
+            raw = context.prompts(str(instructions_path)) if instructions_path else ""
+            found.setdefault(key, _baseline_entry(key, str(node["id"]), str(node["title"]), raw, "instructions"))
+        tools = agent.get("tools")
+        if isinstance(tools, Sequence) and not isinstance(tools, (str, bytes)):
+            for tool_ref in cast(Sequence[Any], tools):
+                if isinstance(tool_ref, Mapping):
+                    ref_map = cast(Mapping[str, Any], tool_ref)
+                    if ref_map.get("kind") == "capability" and "id" in ref_map:
+                        referenced_caps.add(str(ref_map["id"]))
+    elif kind == "call_tool":
+        source = node.get("source")
+        if isinstance(source, Mapping):
+            source_map = cast(Mapping[str, Any], source)
+            if "capability" in source_map:
+                referenced_caps.add(str(source_map["capability"]))
+
+
+def _baselines(activity: Mapping[str, Any], context: LoadContext) -> dict[str, PatchBaseline]:
+    """Model baselines for plain-key code patches and agent instructions bound in this activity."""
+    found: dict[str, PatchBaseline] = {}
+    referenced_caps: set[str] = set()
+    for node in activity["nodes"]:
+        _record_node_baseline(node, context, found, referenced_caps)
+    if referenced_caps:
+        for capability in context.model.get("capabilities") or ():
+            if capability.get("id") not in referenced_caps or capability.get("kind") != "tool":
+                continue
+            patch = capability.get("patch")
+            if isinstance(patch, Mapping):
+                patch_map = cast(Mapping[str, Any], patch)
+                if (key := _plain_key_name(patch_map.get("value"), context.keys)) is not None:
+                    found.setdefault(
+                        key,
+                        _baseline_entry(key, str(capability["id"]), str(capability["name"]), str(capability.get("source", "")), "code"),
+                    )
+    return found
 
 
 FRAME_REFUSED = ("agent", "team")  # their turns are not frames of their own yet: not supported inside a frame
@@ -470,11 +560,29 @@ def _check_keys(activity: Mapping[str, Any], keys: Mapping[str, Key]) -> None:
             )
 
 
+def _effect_of(
+    registry: Mapping[str, HandlerBuilder], kind: str, node: Mapping[str, Any] | None = None, context: LoadContext | None = None
+) -> str | None:
+    """What a step of `kind` does outside the run: the model's declaration on the step, else on the capability a `call_tool`
+    step uses, else the registry's, else the built-in table's."""
+    if node is not None:
+        declared = node.get("effect")
+        if declared is None and context is not None and kind == "call_tool":
+            source = cast("Mapping[str, Any]", node.get("source") or {})
+            capability = next((c for c in context.model["capabilities"] if c["id"] == source.get("capability")), None)
+            declared = capability.get("effect") if capability is not None else None
+        if declared is not None:
+            return str(declared)
+    effect_of = getattr(registry, "effect_of", None)
+    return effect_of(kind) if effect_of is not None else handler_registry.EFFECTS.get(kind)
+
+
 def _routes(activity: Mapping[str, Any], name_of: Callable[[str, str], str], context: LoadContext) -> dict[str, RouteFn]:
     """A route per node with a guarded outgoing edge: the first edge (in drawing order) whose guard holds, else its
     first unguarded edge, else the end."""
     routes: dict[str, RouteFn] = {}
     by_source: dict[str, list[Mapping[str, Any]]] = {}
+    titles = {node["id"]: node["title"] for node in activity["nodes"]}
     for edge in activity["edges"]:
         by_source.setdefault(edge["from"], []).append(edge)
     for source, edges in by_source.items():
@@ -482,19 +590,60 @@ def _routes(activity: Mapping[str, Any], name_of: Callable[[str, str], str], con
             continue
         where = f"{activity['name']}: a guard after {source}"
         guarded = [
-            (compile_value(e["guard"], context.expressions, where=where), name_of(e["to"], "an edge")) for e in edges if "guard" in e
+            (
+                compile_value(e["guard"], context.expressions, where=where),
+                name_of(e["to"], "an edge"),
+                GuardReading(titles.get(e["to"], ""), e["guard"]),
+            )
+            for e in edges
+            if "guard" in e
         ]
         otherwise = next((name_of(e["to"], "an edge") for e in edges if "guard" not in e), END)
-        routes[name_of(source, "an edge")] = _route(guarded, otherwise)
+        label = next((titles.get(e["to"], "") for e in edges if "guard" not in e), "end")
+        routes[name_of(source, "an edge")] = guarded_route(guarded, otherwise, label)
     return routes
 
 
-def _route(guarded: list[tuple[Callable[..., Any], str]], otherwise: str) -> Callable[[Mapping[str, Any]], str]:
+class GuardReading:
+    """What a route reports of one guard (`stepio`): where it leads, its source text and the keys it reads."""
+
+    def __init__(self, to: str, guard: Mapping[str, Any]) -> None:
+        self.to = to
+        self.source = guard.get("source")
+        self.reads: list[str] = _reads_of(guard)
+
+
+def _reads_of(guard: Mapping[str, Any]) -> list[str]:
+    """The keys a guard's ValueRef reads: its `reads` metadata, or the key of a key read."""
+    reads = guard.get("reads")
+    if isinstance(reads, list):
+        return [str(name) for name in cast(list[Any], reads)]
+    return [str(guard["key"])] if guard.get("kind") == "key" else []
+
+
+def guarded_route(
+    guarded: list[tuple[Callable[..., Any], str, GuardReading]], otherwise: str, otherwise_label: str
+) -> Callable[[Mapping[str, Any]], str]:
     def route(state: Mapping[str, Any]) -> str:
-        for guard, target in guarded:
-            if guard(state):
-                return target
-        return otherwise
+        seen: list[dict[str, Any]] | None = [] if stepio.recording() else None
+        chosen = otherwise
+        shown: str | None = None  # None until the route decided (a guard may raise first)
+        try:
+            for guard, target, reading in guarded:
+                held = bool(guard(state))
+                if seen is not None:
+                    seen.append(
+                        {"to": reading.to, "source": reading.source, "held": held, "reads": {key: state.get(key) for key in reading.reads}}
+                    )
+                if held:
+                    chosen, shown = target, reading.to
+                    break
+            else:
+                shown = otherwise_label
+        finally:
+            if seen is not None:  # also when a guard raised: the guards evaluated so far
+                stepio.outputs(route={"chosen": shown, "guards": seen})
+        return chosen
 
     return route
 

@@ -47,7 +47,9 @@ from mbse_runtime.llm.offline import ScriptedClient
 SOURCE = Path(__file__).resolve().parent / "fixtures" / "ir" / "standard_agent" / "standard_agent"
 PROTOCOL = Path(__file__).resolve().parents[1] / "src" / "mbse_runtime" / "protocol" / "PROTOCOL.md"
 PACKAGE = "standard_agent"
-VOLATILE = ("seq", "duration", "request")  # an approval's request id is made up per question
+# an approval's request id is made up per question; `io` (what crossed a step's boundary) is each realization's own report:
+# the agent step's loop reports from what its inner steps fill, the body's steps from their handlers (tests/test_step_io.py)
+VOLATILE = ("seq", "duration", "request", "io")
 
 FIELDS = '{"title": "Bees", "points": ["hum", "dance"]}'
 CALLS = [{"name": "lookup", "args": {"q": "bees"}}, {"name": "lookup", "args": {"q": "hives"}}]
@@ -389,7 +391,8 @@ def same_turn(legacy: Ran, decomposed: Ran) -> None:
     assert decomposed.requests == legacy.requests
     assert decomposed.final == legacy.final
     assert outer(decomposed) == outer(legacy)
-    old, new = inner(legacy), inner(decomposed)
+    old = inner(legacy)
+    new = [e for e in inner(decomposed) if e["type"] != "state"]  # the body reports its local state separately
     assert [(e["type"], e["node"], e["run_path"]) for e in new] == [(e["type"], e["node"], e["run_path"]) for e in old]
     for was, now in zip(old, new, strict=True):
         assert sorted(now) == sorted(was), f"{now['type']} {now['node']}: other fields"
@@ -441,6 +444,16 @@ def test_the_body_sends_the_agent_steps_requests_byte_for_byte_in_a_live_run(tmp
     legacy, decomposed = both(tmp_path, monkeypatch, MODES[name], live=True)
     assert len(decomposed.requests) == len(MODES[name].live)
     same_turn(legacy, decomposed)
+
+
+def test_the_bodys_steps_report_what_crossed_their_boundary_where_the_loop_reports_its_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """`io` is not compared with the loop's (each reports from where it resolves): the body's steps carry their handlers'."""
+    _, decomposed = both(tmp_path, monkeypatch, MODES["tools"], live=False)
+    done = [e for e in decomposed.events if is_inner(e) and e["type"] == "node_finished"]  # not `stripped`: `io` is in them
+    model_call = next(e for e in done if e["node"] == "llm_tools")["io"]
+    assert model_call["effect"] == "read" and model_call["inputs"]["messages"] and "stop_reason" in model_call["outputs"]
+    tool = next(e for e in done if e["node"] == "call_tool")["io"]
+    assert tool["effect"] == "write" and tool["inputs"]["tool"] == "lookup" and tool["outputs"]["approval"] == "free"
 
 
 def test_a_live_model_is_offered_an_mcp_servers_tools_as_offline_stubs_unless_mcp_is_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

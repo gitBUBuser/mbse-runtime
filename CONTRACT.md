@@ -20,7 +20,7 @@ a run; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to set up, test and send a 
    User-facing stderr lines (`[approval] …`, `[webhook] listening …`, `[Gateway] run 1 started`, the fallback switch
    line, requirement lines) stay byte-identical: tools that drive the runtime compare them.
 2. **No LangGraph, no LangChain** import anywhere in the package (`tests/test_shared.py` checks).
-3. **Python 3.10.** No 3.11+ features without a fallback: no `asyncio.TaskGroup`, no `ExceptionGroup` / `except*`,
+3. **Python 3.10.** Do not use Python 3.11+ syntax or standard library additions without a fallback: no `asyncio.TaskGroup`, no `ExceptionGroup` / `except*`,
    no `tomllib` (use `tomli` on 3.10), no `typing.Self`. Start modules with `from __future__ import annotations`.
 4. **Async and never blocking.** Every network or subprocess wait is awaited. The runtime runs a *sync* step function
    in a worker thread with the context copied, so sync nodes never block the loop.

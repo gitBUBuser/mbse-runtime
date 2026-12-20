@@ -189,7 +189,8 @@ class NodeInfo:
     scheduler merges them into the node's own update when it returns: `{**update, **extra}`, through the reducers.
     It is a plain dict on a shared object, which is why a helper in a sync step's worker thread can still add to it.
     `report` holds what the step reports on its `node_finished` when it succeeds, besides its keys (`pipeline.report`:
-    an `llm_call` step's reply text, a `call_tool` step's tool and verdict, ...).
+    an `llm_call` step's reply text, a `call_tool` step's tool and verdict, ...). `io` holds the values the step read
+    and produced (`stepio`), recorded only while something listens to the runtime's events.
     """
 
     name: str
@@ -199,6 +200,7 @@ class NodeInfo:
     extra: dict[str, Any] = field(default_factory=dict)
     output: Any = None  # what the step produced besides its update (an agent's answer); `pipeline.set_output` sets it
     report: dict[str, Any] = field(default_factory=dict)  # `pipeline.report` fills it
+    io: dict[str, dict[str, Any]] | None = None  # what crossed the step's boundary (`stepio`); None = nobody listens
 
 
 @dataclass(frozen=True)

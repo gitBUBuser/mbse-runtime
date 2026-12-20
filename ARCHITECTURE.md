@@ -275,14 +275,35 @@ caught: it interrupts a shutdown that hangs (a sync step still running in its th
   `Activity.scopes` / `around` / `gates` derive where each region is entered and left). `Activity.__post_init__` refuses
   implicit forks, merges, joins and decisions; a `Key` carries its reducer (`last`, `append`, `merge`), `window`,
   `per_run`, `shared`, `read_only` and its `initial` value (computed by `keys.start` when a run, call or frame starts,
-  after the arguments).
+  after the arguments). `Activity.init_order` is the order in which keys with an `initial` are computed (dependencies
+  first; a cycle or an unknown key is an `IrError` at load). `Activity.baselines` maps a persistent key bound to a step's
+  code or an agent's instructions to a `PatchBaseline` (the model's text and its hash), for the stale-fix guard below.
+  `Node.effect` is what a step does outside the run (`pure`, `read`, `write`, `wait`); `handlers.EFFECTS` holds the
+  built-in kinds' answers and `HandlerRegistry.register(kind, builder, effect=...)` an embedder's.
+  **Shared plain key:** when two steps bind the same plain key, only the first step's baseline is tracked (behaviour
+  kept; the model checker warns about it).
 - **`scheduler.py`**: token flow only: tokens, forks, joins (replay in branch order), merges, finals, region
   cancellation, the end of a run. It hands every step to the pipeline, and a flow that crosses a loop's or for_each's
   edge to **`loops.py`** (`Regions`: rounds, items, places, the policies when rounds run out; `Rounds` / `ran_out`, the
   round count the agent's tool loop shares).
-- **`pipeline.py`**: how one step runs, as `LAYERS` (step limit → debug gate → state event → hooks → node_finished /
-  error_caught → catch → route → commit → retry → work → requirements). **A cross-cutting feature is one more layer**:
+- **`pipeline.py`**: how one step runs, as `LAYERS` (step limit, debug gate, state event, hooks, `node_finished` with `io` or
+  `error_caught`, catch, route, commit, retry, work, and requirements). **A cross-cutting feature is one more layer**:
   checkpointing, tracing, cost caps.
+- **`stepio.py`**: what crossed a step's boundary. A step function records the values it read and produced
+  (`stepio.inputs` / `outputs` / `note`); the pipeline adds them as `io` (with `effect`) to `node_finished`, also when the
+  step failed. Values are copied when recorded, scrubbed (connection values, credential-like environment values) and then
+  size-capped; it is the one owner of that scrubbing (`mcp.py` and `usercode.py` reuse it).
+- **`usercode.py`**: patched user code. A patch passes a gate (syntax, imports, the step's examples) and runs in a separate
+  isolated Python process (`-I`, a small allowlisted environment, a timeout); scripted dry runs never execute it. The gate
+  emits `log` events with `patch_status` (`accepted`, `rejected`, `dropped_drift`) and `patch_attempt`, scrubbed and cut
+  to 500 characters; the step's `io` carries `patch_version`. What the patched code printed to stdout is scrubbed and
+  capped the same way (`_scrub_capped`).
+- **Stale-fix guard** (`runner.py`): a persistent key that holds a patched text is saved with the hash of the model text
+  it was patched against, in the store entry `<activity>__baselines` (a name the loader reserves via
+  `_reject_reserved_names`). When the state is loaded, a kept value that differs from the current model text is dropped,
+  and reset to the model text with a `dropped_drift` log, unless its recorded hash equals the current one (a missing hash
+  counts as a mismatch). The hash is recorded for every such key on every save, also while the value still equals the model
+  text.
 - **`context.py`**: one `Frame` record per context (the runtime, run, node, activity, map item, bound models,
   structured usage, the model call in flight, the inner step that runs) in one context variable; `CURRENT`, `RUN`, `NODE`, `ACTIVITY`, ... are `FrameField` views of it.
   **A new per-run capability is one more field**. `RunResources`.
@@ -302,7 +323,8 @@ caught: it interrupts a shutdown that hangs (a sync step still running in its th
 - **The dry run's parts** (it is this runtime offline): `offline.py` (the dry-run answers from `offline.json` and the
   scripted code / LLM / MCP; `compile_line` / `compile_entries` read a step's replies, `Offline.script_for` finds whose
   replies a model call takes), `clock.py` (the virtual clock: waits jump to the next timer), `debug.py` (breakpoints and
-  stepping: the gate in the pipeline), `warm.py` (a warm process that loads programs over the channel). Protocol: `protocol/PROTOCOL.md` section 7.
+  stepping: the gate in the pipeline; a frame's inner steps are held only when Step into enters the frame or an inner
+  breakpoint is set), `warm.py` (a warm process that loads programs over the channel). Protocol: `protocol/PROTOCOL.md` section 7.
 - **`failures.py` / `errors.py`**: error categories, `catches` (clause and retry matching), `StepLimitError`,
   `ParallelWriteError`.
 - **Executors** (`runtime.py`, `context.run_sync`): a runtime owns two `ThreadPoolExecutor`s, created on first use and shut
@@ -398,8 +420,9 @@ branches never see each other's writes before a join.
   as one step; its state, run path, place, model budgets and usage serve the frame. `llm/trace.py` builds the inner
   event shape for frames and for an agent's synthesized turn alike. A model call in a frame takes the acting step's
   `mbse.toml` extras and settings under its own (`LlmLayer.extra_for` / `call_settings`), and a region's warning or
-  failure in a frame names the acting step. `tests/test_standard_agent.py` holds the two shapes to each other: an agent
-  turn written as such an activity against the «agent» step, request for request and event for event.
+  failure in a frame names the acting step. A frame reports a state snapshot at entry and when a round or item begins.
+  Subsequent writes carry the path they changed. `tests/test_standard_agent.py` compares the model requests and step
+  events of a frame written as the agent's body with those of the synthesized agent turn.
 
 ## Where to Look First
 

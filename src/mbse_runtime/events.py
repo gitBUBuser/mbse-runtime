@@ -162,6 +162,12 @@ class EventBus:
         """Whether the IDE is attached (`RuntimeConfig.events_live`): it shows the events and answers questions."""
         return self._rt.config.events_live
 
+    @property
+    def observed(self) -> bool:
+        """Whether anything receives the events (a wire, a sink or a user sink): what a step records only for them is
+        skipped when nobody would see it."""
+        return bool(self._wires or self._sinks or self._user_sinks)
+
     def submit_sync(self, fn: Callable[[], None]) -> None:
         """Runs a synchronous user-sink worker on the runtime's hook executor."""
         self._rt.hook_executor.submit(fn)

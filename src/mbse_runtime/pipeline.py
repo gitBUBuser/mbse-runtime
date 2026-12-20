@@ -16,7 +16,8 @@ Rules the order encodes (checked by the pytest and contract suites):
 - the step limit counts a step before its gate (every step that starts counts 1, a retry never);
 - `node_finished` comes before the `on_node_end` hook, which comes before the step's `state` event;
 - a stop (a budget, Ctrl+C) and a failure nobody catches are reported, then raised; a cancellation reports nothing;
-- a step's `node_finished` carries what it reported (`report`) when it succeeds, after the fields every step has;
+- a step's `node_finished` carries what it reported (`report`) when it succeeds, after the fields every step has, and
+  the values it read and produced (`io`, `stepio`) whether it succeeds or fails;
 - the requirement check sees the step's raw writes and its output (`set_output`), a violation is the attempt's failure
   (a retry or clause naming `requirement-violated` takes it) and nothing of the attempt is committed;
 - a route runs after the step's writes are committed, on the token's new state, and a failing route is a `routing`
@@ -33,7 +34,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from mbse_runtime import context, failures
+from mbse_runtime import context, failures, stepio
 from mbse_runtime.context import NODE, NodeInfo
 from mbse_runtime.handlers import announced
 from mbse_runtime.requirements import holds
@@ -97,13 +98,17 @@ async def step_limit(run: Any, step: Step, inner: Inner) -> None:
 
 
 async def debug_gate(run: Any, step: Step, inner: Inner) -> None:
-    """The debug controller's gate: a step may be held here (a breakpoint, Step); it announces itself once it passed. The
-    steps of a frame (`RunInfo.frame`) have no gate: the acting step passed its own, a breakpoint on an inner step is
-    ignored and Step steps over the frame; they still announce themselves and count as running."""
+    """The debug controller's gate: a step may be held here (a breakpoint, Step); it announces itself once it passed.
+    Inside a frame (`RunInfo.frame`), decisions never hit the gate; other steps pass the gate so Step into and inner
+    breakpoints can enter the frame while Step over and Pause during Play treat the frame as one step."""
     debug = run.rt.debug
     flight = None
-    if debug.active and run.run.frame is None:
-        flight = await debug.gate(run.run.path, run.activity.name, _label(step), step.node.name)
+    is_frame = run.run.frame is not None
+    is_decision = is_frame and _label(step) in run.decisions
+    if debug.active and not is_decision:
+        frame = run.run.frame.fields() if is_frame else None
+        place = context.PLACE.get() if is_frame else None
+        flight = await debug.gate(run.run.path, run.activity.name, _label(step), step.node.name, frame=frame, place=place)
     run._emit("node_started", node=_label(step), **announced(step.node.fn, step.token.state, copy_state=not step.node.reads_only))
     debug.running += 1
     try:
@@ -146,10 +151,10 @@ async def finished_events(run: Any, step: Step, inner: Inner) -> None:
     except asyncio.CancelledError:  # a sibling failed, a region or an activity final cut it, or the run was cancelled
         raise
     except BaseException as error:  # uncaught, or a stop (a budget, Ctrl+C): reported, then raised
-        run._finished(node, [], error, step.started)
+        run._finished(node, [], error, step.started, io=_io(run, step))
         raise
     reported = step.info.report if step.info is not None and step.error is None else None
-    run._finished(node, sorted(step.update), step.error, step.started, after=step.targets, report=reported)
+    run._finished(node, sorted(step.update), step.error, step.started, after=step.targets, report=reported, io=_io(run, step))
     if step.clause is not None and step.error is not None:
         run._emit(
             "error_caught",
@@ -161,6 +166,11 @@ async def finished_events(run: Any, step: Step, inner: Inner) -> None:
             key=step.clause.key or None,
             region=step.clause.region or None,
         )
+
+
+def _io(run: Any, step: Step) -> dict[str, Any] | None:
+    """What the last attempt read and produced, and the step's effect (`stepio`): reported when the step failed too."""
+    return stepio.finish(step.info.io if step.info is not None else None, step.node.effect, run.rt)
 
 
 async def catch(run: Any, step: Step, inner: Inner) -> None:
@@ -245,8 +255,9 @@ async def work(run: Any, step: Step, inner: Inner) -> None:
 
 async def requirements(run: Any, step: Step, inner: Inner) -> None:
     """The <<requirement>>s the step satisfies (`Node.requirements`), after its work and before its writes are committed:
-    each rule is evaluated on `{**state, **update, "output": the step's output}` (`set_output`; None for a code or assign
-    step); a rule that raises does not hold. A violation fails the attempt (`RequirementViolation`; with
+    each rule is evaluated on `{**state, **update, "output": the step's output}` (`set_output`: a code step's
+    return value, an assign step's dict of the keys it assigned; None for a step with no output, e.g. a send-signal step);
+    a rule that raises does not hold. A violation fails the attempt (`RequirementViolation`; with
     MBSE_REQUIREMENTS=warn only a strict check fails), tagged with the step like a failure of its own function."""
     await inner()
     node = step.node

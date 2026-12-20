@@ -26,7 +26,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from mbse_runtime import compose, context, pipeline, typecheck
+from mbse_runtime import compose, context, pipeline, stepio, typecheck
 from mbse_runtime import keys as keys_mod
 from mbse_runtime.handlers import LoadContext, StepFunction
 from mbse_runtime.handlers.llm_call import origin_of
@@ -75,6 +75,7 @@ def step(spec: Mapping[str, Any], load: LoadContext) -> StepFunction:
 
     async def call(state: Mapping[str, Any]) -> dict[str, Any]:
         args = {param: value(state) for param, value in arguments}
+        _record_inputs(args, activities[activity_id], state, options)
         _check_arguments(spec["title"], checks, args)
         given: dict[str, Any] = {}
         if frame_callee:
@@ -83,6 +84,11 @@ def step(spec: Mapping[str, Any], load: LoadContext) -> StepFunction:
         update, final = await compose.call(activities[activity_id], state, args=args, **given, **options)
         if answer is not None:
             pipeline.set_output(final.get(answer))  # the answer the step's requirements check
+        stepio.outputs(results={param: final.get(param) for _key, param, _path in results})
+        if update:
+            stepio.outputs(shared=dict(update))  # what the call changed in the shared keys
+        if answer is not None:
+            stepio.outputs(answer=final.get(answer))
         _check_results(spec["title"], checks, results, final)
         for key, param, path in results:
             value = read_result(spec["title"], key, param, path, final.get(param), "the called activity's value")
@@ -90,6 +96,18 @@ def step(spec: Mapping[str, Any], load: LoadContext) -> StepFunction:
         return update
 
     return call
+
+
+def _record_inputs(args: Mapping[str, Any], callee: Any, state: Mapping[str, Any], options: Mapping[str, Any]) -> None:
+    """What the call hands over (`stepio`): the arguments, the shared keys of the callee it reads, the recursion depth."""
+    if not stepio.recording():
+        return
+    stepio.inputs(arguments=args)
+    shared = {name: state[name] for name, key in callee.keys.items() if key.shared and name in state}
+    if shared:
+        stepio.inputs(shared=shared)
+    if options["max_depth"] > 0:
+        stepio.inputs(depth=int(state.get(compose.DEPTH, 0)) + 1 if options["recursive"] else 0)
 
 
 def _origins(args: list[Mapping[str, Any]], parameters: list[str], outer: Mapping[str, str] | None) -> dict[str, str]:

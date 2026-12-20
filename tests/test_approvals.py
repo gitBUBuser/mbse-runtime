@@ -303,6 +303,34 @@ def test_ide_channel_events_and_answer_node(monkeypatch):
     assert waiting["run_path"] == settled["run_path"] == "Main#1"  # the request's run, wherever it is settled from
 
 
+def test_ide_channel_reports_path_on_approval_settled():
+    from mbse_runtime.approvals.channels import IdeChannel
+    from mbse_runtime.approvals.request import ApprovalRequest
+
+    seen: list[dict[str, Any]] = []
+    remove = current().events.add_sink(seen.append)
+    req = ApprovalRequest(
+        id="req_1",
+        key=("Main#1", "n_approve", 1),
+        node="n_approve",
+        name="Approve",
+        question="Ship?",
+        options=("yes", "no"),
+        strict=True,
+        default=None,
+        expires_at=None,
+        channels=("ide",),
+        token="secret",
+        path="Main#1/items[1]",
+    )
+    try:
+        asyncio.run(IdeChannel(current()).settled(req, {"state": "answered", "answer": "yes", "by": "ide", "channel": "ide"}))
+    finally:
+        remove()
+    settled = next(e for e in seen if e["type"] == "approval_settled")
+    assert settled["path"] == "Main#1/items[1]"
+
+
 def test_audit_events_never_contain_the_token(monkeypatch, tmp_path, caplog):
     chan = Recorder("t")
     install(chan)

@@ -94,17 +94,17 @@ def _size(text: str) -> int:
     return len(text) if len(text) * 4 <= MAX_MESSAGE else len(text.encode("utf-8"))
 
 
-def _cut(value: Any, budget: int) -> Any:
-    """`value` with every part whose JSON is longer than its share of `budget` replaced by a truncation marker."""
+def cut(value: Any, budget: int) -> Any:
+    """`value` (any part of an event) with every part whose JSON is longer than its share of `budget` replaced by a truncation marker."""
     text = _json(value)
     if _size(text) <= budget:
         return value
     if isinstance(value, dict) and value:
         share = max(budget // len(value), PREVIEW * 4)
-        return {key: _cut(item, share) for key, item in value.items()}
+        return {key: cut(item, share) for key, item in value.items()}
     if isinstance(value, list) and value:
         share = max(budget // len(value), PREVIEW * 4)
-        return [_cut(item, share) for item in value]
+        return [cut(item, share) for item in value]
     return {"$truncated": len(text), "preview": text[:PREVIEW]}
 
 
@@ -117,8 +117,8 @@ def encode(event: Mapping[str, Any], limit: int | None = None) -> tuple[str, boo
         return line, False
     fixed = {name: event[name] for name in ("type", "seq", "run_path") if name in event}
     data = {name: value for name, value in event.items() if name not in fixed}
-    cut = {**fixed, **_cut(data, limit - len(_json(fixed)) - 256)}
-    line = _json(cut)
+    shortened = {**fixed, **cut(data, limit - len(_json(fixed)) - 256)}
+    line = _json(shortened)
     if _size(line) > limit:  # many small values: every data field goes
         line = _json({**fixed, **{name: {"$truncated": len(_json(value)), "preview": ""} for name, value in data.items()}})
     return line, True
@@ -274,6 +274,8 @@ def _check_debug(method: str, params: Mapping[str, Any]) -> None:
             raise RpcError(INVALID_PARAMS, "nodes: a list of node ids is required")
     elif method == "focus":
         _text(params, "run_path")
+        if "path" in params and params["path"] is not None and not isinstance(params["path"], str):
+            raise RpcError(INVALID_PARAMS, "path: a string is required")
     elif "run_path" in params and not isinstance(params["run_path"], str):
         raise RpcError(INVALID_PARAMS, "run_path: a string is required")
 
@@ -320,9 +322,9 @@ def _cmd_debug(rt: Runtime, method: str, params: dict[str, Any], seq: int) -> di
     if method == "pause":
         rt.debug.pause()
         return {"seq": seq}
-    if method == "focus":  # switch stepping focus to this held run
+    if method == "focus":  # switch stepping focus to this held run (and optional place path)
         try:
-            return {"node": rt.debug.focus_on(params["run_path"]), "seq": seq}
+            return {"node": rt.debug.focus_on(params["run_path"], params.get("path")), "seq": seq}
         except LookupError as error:
             raise RpcError(INVALID_PARAMS, str(error)) from None
     return {"node": rt.debug.step(into=method == "step_into"), "seq": seq}

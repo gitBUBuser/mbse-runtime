@@ -40,7 +40,7 @@ import json
 from collections.abc import Mapping
 from typing import Any, NamedTuple
 
-from mbse_runtime import context, pipeline
+from mbse_runtime import context, pipeline, stepio
 from mbse_runtime.handlers import LoadContext, StepFunction, reads_only
 from mbse_runtime.handlers.outputs import ir_error, results, write
 from mbse_runtime.ir.text import bound_text
@@ -138,8 +138,10 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         actor_id, actor = (acting.id, acting.title) if acting is not None else (node_id, title)
         frame = context.current_frame()
         passed: str | None = None
+        chosen_model: str | None = None
         if model is not None:
             chosen = (bound_text(model(state)) or "").strip()
+            chosen_model = chosen or None
             choice = model_choice(model_ref, frame.origins if frame is not None else None)
             if choice.passed is not None:
                 passed = chosen or None
@@ -151,6 +153,13 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         offered = list(handles.offered(tools(state), f"{title}: tools").values()) if tools is not None else None
         settings = _settings(title, copy.deepcopy({name: value(state) for name, value in options.items()}), has_tools=bool(offered))
         sent = wire(conversation)
+        stepio.inputs(model=chosen_model if model is not None else _constant_model(model_ref), messages=conversation)
+        if offered is not None:
+            stepio.inputs(tools=[spec.name for spec in offered])
+        if settings:
+            stepio.inputs(options=settings)
+        if schema is not None:
+            stepio.inputs(response_schema=schema)
         # inside a frame the call acts for the step the frame acts as (its title, bound model, mbse.toml, budgets), while
         # its own id stays `node_id`: its own model, fallbacks and dry-run replies
         template = LlmCall(
@@ -168,6 +177,7 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         )
         answer = await engine.call(context.runtime(), template, context=usage_context(conversation), own_model=passed)
         values = _outputs(answer)
+        stepio.outputs(_reported(values, schema is not None))
         if schema is None:
             pipeline.report(
                 text=values["text"], tool_calls=[call["name"] for call in values["tool_calls"]], stop_reason=values["stop_reason"]
@@ -178,6 +188,24 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         return write(title, keys, bound_results, values)
 
     return llm_call
+
+
+def _constant_model(ref: Mapping[str, Any] | None) -> str | None:
+    """The model a step names as a constant (None: none, or one from data)."""
+    value = ref.get("value") if ref is not None and ref.get("kind") == "lit" else None
+    return value.strip() or None if isinstance(value, str) else None
+
+
+def _reported(values: Mapping[str, Any], structured: bool) -> dict[str, Any]:
+    """What the model call produced, as the step reports it: the answer, the tool calls it asked for (name and
+    arguments), why it ended, the model that answered, its usage and reasoning (when it gave any)."""
+    reported: dict[str, Any] = {"fields": values["structured"]} if structured else {"text": values["text"]}
+    if not structured:
+        reported["tool_calls"] = [{"name": call["name"], "args": call["args"]} for call in values["tool_calls"]]
+    reported.update(stop_reason=values["stop_reason"], model_used=values["model_used"], usage=values["usage"])
+    if values["reasoning"] is not None:
+        reported["reasoning"] = values["reasoning"]
+    return reported
 
 
 def _settings(title: str, given: dict[str, Any], *, has_tools: bool) -> dict[str, Any]:

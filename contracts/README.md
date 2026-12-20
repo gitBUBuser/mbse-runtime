@@ -4,7 +4,7 @@ What a run of an activity does, written from the rules below and from `PROTOCOL.
 recorded from a run of any engine.
 
 It lives beside `src/` and is not in the wheel (`pyproject.toml` packages `src/` only; `pythonpath = ["src", "."]` makes it
-importable from the tests). It checks behaviour through the runtime's public surface only: `scheduler.run_activity`, the
+importable from the tests). It checks behavior through the runtime's public API only: `scheduler.run_activity`, the
 events, the end state and the errors. Nothing here reads scheduler internals, so refactors of the engine do not break it.
 
 ## The rules

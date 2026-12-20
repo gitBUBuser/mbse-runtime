@@ -886,6 +886,15 @@
         "patch": {
           "$ref": "#/$defs/CodePatch",
           "description": "A tool whose body is a pinned «code» step taking its code from data: the body's patch (the arguments are its inputs)."
+        },
+        "effect": {
+          "enum": [
+            "pure",
+            "read",
+            "write",
+            "wait"
+          ],
+          "description": "What calling the capability does outside the run, when the model declares it. Written only when declared."
         }
       },
       "required": [
@@ -1875,6 +1884,15 @@
         "patch": {
           "$ref": "#/$defs/CodePatch",
           "description": "Its code from data (pinned steps only)."
+        },
+        "effect": {
+          "enum": [
+            "pure",
+            "read",
+            "write",
+            "wait"
+          ],
+          "description": "What the step does outside the run, when the model declares it (otherwise the kind's own effect applies): pure (only computes), read (reads from outside; safe to repeat), write (can change things outside), wait. Written only when declared."
         }
       },
       "required": [
@@ -2345,6 +2363,15 @@
             ],
             "additionalProperties": false
           }
+        },
+        "effect": {
+          "enum": [
+            "pure",
+            "read",
+            "write",
+            "wait"
+          ],
+          "description": "What the call does outside the run, when the model declares it (otherwise the capability's, then the kind's own effect applies). Written only when declared."
         }
       },
       "required": [

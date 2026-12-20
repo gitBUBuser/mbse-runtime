@@ -44,3 +44,16 @@ The project has no releases yet. This file summarises what the runtime does so f
 - A semantics contract suite (`contracts/`) that states what a run does as rules.
 - An example, `examples/self_healing_import`, that repairs its own Python step and rewrites an agent's instructions
   when a requirement fails, run offline by the tests.
+- Step reports: `node_finished` carries `io` (the values a step read and produced, and its `effect`: pure, read, write or
+  wait), also when the step fails. Values are scrubbed of connection values and credentials, then size-capped. Steps that
+  assign or run code report `set_output`; `raise` reports its category and `error_type`; waits report `until`;
+  `signal_sent` names its step and `Signals.send` returns the number of listeners.
+- Keys: an `initial` value is computed in dependency order (a cycle or unknown key is refused at load); per-run `false`
+  keys persist between runs and `skip_initial` restarts.
+- Debugging: Step into enters a called frame, an inner breakpoint holds there, a paused event names the focused path and
+  frame, and a frame's state snapshot is sent when it is entered.
+- Approvals report their detail and can `fail_on_timeout`.
+- Patched code: `log` events with `patch_status` and `patch_attempt` for accepted and rejected fixes, `patch_version` in
+  the step's `io`, and a stale-fix guard that drops a kept fix when the model text it was made for has changed (also when
+  the fix was never applied and the old model text was kept). An activity may not be named `<other>__baselines`. The
+  isolated process's own printed output is scrubbed and cut like the other patch logs.

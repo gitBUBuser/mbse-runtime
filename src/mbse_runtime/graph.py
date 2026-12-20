@@ -33,6 +33,22 @@ def _empty_routes() -> dict[str, RouteFn]:
 
 
 @dataclass(frozen=True)
+class PatchBaseline:
+    """The model's baseline source or instructions for a key that overrides a step or tool definition."""
+
+    key: str
+    node_id: str
+    title: str
+    text: str
+    sha256: str
+    kind: Literal["code", "instructions"] = "code"
+
+
+def _empty_baselines() -> dict[str, PatchBaseline]:
+    return {}
+
+
+@dataclass(frozen=True)
 class Retry:
     """A step's retry (no jitter): up to `attempts` tries in all; the wait after failed
     try n is interval x backoff^(n-1) model seconds (scaled by MBSE_TIME_SCALE, at most 128 real seconds);
@@ -104,6 +120,9 @@ class Node:
     guard: whether a failure is tagged with this step's kind and title where it is first raised. False for the
         steps the export leaves unguarded (an <<assign>> or a router in a model with exception flows): a
         failure there that leaves a called activity is reported as the calling step's, as the export always did.
+    effect: what the step does outside the run, reported on its `node_finished` (`stepio`): "pure" (only computes),
+        "read" (reads from outside the run; safe to repeat), "write" (can change things outside the run) or "wait"
+        (waits for a person, a signal or time); None = not stated (a composite step, a step written in Python).
     """
 
     name: str
@@ -118,6 +137,7 @@ class Node:
     output_key: str | None = None
     reads_only: bool = False
     decision: bool = False
+    effect: str | None = None
 
     @property
     def label(self) -> str:
@@ -284,6 +304,8 @@ class Activity:
     regions: Sequence[Region] = ()
     acts_as_one_step: bool = False
     answer: str | None = None
+    init_order: tuple[str, ...] = ()
+    baselines: Mapping[str, PatchBaseline] = field(default_factory=_empty_baselines)
 
     by_name: Mapping[str, Node | Control] = field(init=False, repr=False)
     out: Mapping[str, tuple[str, ...]] = field(init=False, repr=False)
@@ -300,6 +322,7 @@ class Activity:
         set_(self, "nodes", nodes)
         set_(self, "entries", entries)
         set_(self, "regions", regions)
+        set_(self, "init_order", tuple(self.init_order))
         prefix = f"«activity» {self.name}: "
 
         by_name = _index_nodes(prefix, nodes)

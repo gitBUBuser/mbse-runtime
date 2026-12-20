@@ -485,7 +485,7 @@ class Regions:
                 update[name] = copy.deepcopy(run.keys[name].default)
         if update:
             run._write(token, region.label, update)
-            run._emit_state(token.state, update, at=seg.where)
+        run._emit_place_entry(token.state, update, at=seg.where)
         run._arrive(token, each.entry, each.source)
 
     def _round(self, loop: _LoopPass, token: Any, number: int) -> None:
@@ -497,10 +497,10 @@ class Regions:
         loop.current = seg
         token.place = (*loop.outer, seg)
         key = region.loop.round_key if region.loop is not None else None
-        if key:
-            update = {key: number}
+        update = {key: number} if key else {}
+        if update:
             run._write(token, region.label, update)
-            run._emit_state(token.state, update, at=place)
+        run._emit_place_entry(token.state, update, at=place)
         run._place(token, loop.head, None)
 
     # --- ending rounds and items -----------------------------------------------------------------------------------------

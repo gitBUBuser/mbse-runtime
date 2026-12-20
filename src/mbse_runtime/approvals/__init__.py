@@ -45,6 +45,7 @@ async def ask(
     channels: Sequence[str] | None = None,
     fail_on_timeout: bool = False,
     echo_answer: bool = False,
+    detail: dict[str, Any] | None = None,
 ) -> Any:
     """Asks a person and waits for the answer (see `ApprovalBroker.ask`): the «approval» step's helper."""
     return await context.runtime().approvals.ask(
@@ -58,6 +59,7 @@ async def ask(
         channels=channels,
         fail_on_timeout=fail_on_timeout,
         echo_answer=echo_answer,
+        detail=detail,
     )
 
 

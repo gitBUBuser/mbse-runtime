@@ -21,11 +21,11 @@ import sys
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from mbse_runtime import context, scheduler
+from mbse_runtime import context, scheduler, usercode
 from mbse_runtime import keys as keys_mod
 from mbse_runtime.context import RunInfo
 from mbse_runtime.errors import AnswerRejected, RunBudgetExceeded
-from mbse_runtime.graph import Activity
+from mbse_runtime.graph import Activity, PatchBaseline
 
 if TYPE_CHECKING:
     from mbse_runtime.runtime import Runtime
@@ -63,6 +63,9 @@ class ActivityRunner:
             rt.debug.set_breakpoints({*rt.debug.breakpoints, *self.breakpoints})
         self.keys = dict(activity.keys)
         self.state: dict[str, Any] = keys_mod.initial(self.keys)
+        self._persisted: set[str] = set()
+        self._baseline_store_key = f"{self.name}__baselines"
+        self._saved_baselines: dict[str, str] = {}
         self.runs = 0
         self.lock = asyncio.Lock()  # runs of one activity share self.state, so they never overlap
         self.done = asyncio.Event()  # set once MBSE_MAX_RUNS runs are done
@@ -72,9 +75,70 @@ class ActivityRunner:
     def node_id(self, name: str) -> str:
         return self._ids.get(name, name)
 
+    def _persistent_baselines(self) -> dict[str, PatchBaseline]:
+        return {
+            name: baseline
+            for name, baseline in self.activity.baselines.items()
+            if (key := self.keys.get(name)) is not None and not key.per_run
+        }
+
+    @staticmethod
+    def _normalize_baseline_value(baseline: PatchBaseline, value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        if baseline.kind == "code":
+            return usercode.normalize_code(value)
+        return value.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+    def _check_baseline_drift(self, kept: Mapping[str, Any]) -> None:
+        baselines = self._persistent_baselines()
+        if not baselines:
+            return
+        saved = self.rt.store.load_activity(self._baseline_store_key)
+        self._saved_baselines = {str(k): str(v) for k, v in saved.items()} if isinstance(saved, Mapping) else {}
+        for name, baseline in baselines.items():
+            if name not in kept:
+                continue
+            normalized = self._normalize_baseline_value(baseline, kept[name])
+            if normalized is None or normalized == baseline.text:
+                continue
+            recorded = self._saved_baselines.get(name)
+            if recorded != baseline.sha256:  # a kept value with no recorded hash is as stale as one with another hash
+                key = self.keys[name]
+                self.state[name] = baseline.text if baseline.text else copy.deepcopy(key.default)
+                self._saved_baselines.pop(name, None)
+                self.rt.events.emit(
+                    "log",
+                    run_path="",
+                    level="warning",
+                    node=baseline.node_id,
+                    patch_status="dropped_drift",
+                    message=f"stale fix dropped for '{baseline.title}': model definition changed",
+                )
+
+    def _save_baselines(self) -> None:
+        baselines = self._persistent_baselines()
+        if not baselines:
+            return
+        current_hashes: dict[str, str] = {}
+        for name, baseline in baselines.items():
+            if name in self.state and self._normalize_baseline_value(baseline, self.state[name]) is not None:
+                current_hashes[name] = baseline.sha256  # always: a value equal to today's text may be old text tomorrow
+        if current_hashes != self._saved_baselines:
+            self.rt.store.save_activity(self._baseline_store_key, current_hashes)
+            self._saved_baselines = current_hashes
+
     def _keep(self) -> None:
-        """Saves the state in the runtime's store (`Runtime.store`): what survives from one run to the next."""
-        self.rt.store.save_activity(self.name, self.state)
+        """Saves the state in the runtime's store (`Runtime.store`): what survives from one run to the next.
+        Omits persistent keys with an initial value that have not completed a run yet so a failed first run cannot
+        leave a placeholder None in the store."""
+        snapshot = {
+            name: value
+            for name, value in self.state.items()
+            if name in self._persisted or (key := self.keys.get(name)) is None or key.per_run or key.initial is None
+        }
+        self.rt.store.save_activity(self.name, snapshot)
+        self._save_baselines()
 
     async def run(
         self,
@@ -95,7 +159,13 @@ class ActivityRunner:
         if self.runs == 1:  # what an earlier process (or runner) left in the store, when the store keeps it
             kept = self.rt.store.load_activity(self.name)
             if kept is not None:
-                self.state = kept
+                self.state = {**self.state, **kept}
+                for name, key in self.keys.items():
+                    if key.per_run:
+                        self.state[name] = copy.deepcopy(key.default)
+                    elif name in kept:
+                        self._persisted.add(name)
+                self._check_baseline_drift(kept)
         elif self.runs > 1:
             for name, key in self.keys.items():
                 if key.per_run and name in self.state:
@@ -136,6 +206,8 @@ class ActivityRunner:
                 kwargs: dict[str, Any] = {"entry": entry, "path": path}
                 if self._run is None:
                     kwargs["info"] = top  # its `cancelled` list reaches run_finished
+                    if self._persisted:
+                        kwargs["skip_initial"] = frozenset(self._persisted)
                 try:
                     result = await run(rt, self.activity, dict(self.state), **kwargs)
                 # A per-run budget ends this run only. self.state keeps its value from before the run, as after any
@@ -164,6 +236,9 @@ class ActivityRunner:
                     await rt.hooks.call("on_run_end", info, dict(self.state), error)
                     raise
                 self.state = dict(result)
+                for name, key in self.keys.items():
+                    if not key.per_run and key.initial is not None:
+                        self._persisted.add(name)
                 self._keep()
                 dropped = {"cancelled": top.cancelled} if top.cancelled else {}
                 rt.events.emit("run_finished", run_path=path, activity=self.name, run=self.runs, state=dict(result), error=None, **dropped)
@@ -285,12 +360,14 @@ class SignalBus:
             listeners.remove(queue)
         self._triggers.discard(id(queue))
 
-    def send(self, signal: str, payload: Any = None) -> None:
-        """Delivers the signal to every trigger and wait listening for it right now. Nothing is buffered: a signal
-        nobody listens for is lost."""
+    def send(self, signal: str, payload: Any = None) -> int:
+        """Delivers the signal to every trigger and wait listening for it right now and returns how many listen. Nothing is
+        buffered: a signal nobody listens for is lost."""
         sys.stderr.write(f"[signal] {signal} {json.dumps(payload, default=str)}\n")
         listeners = self._listeners.get(signal, [])
-        self._rt.events.emit("signal_sent", signal=signal, payload=payload, listeners=len(listeners))
+        node = context.current_node()
+        sender = {"node": node.id} if node is not None else {}
+        self._rt.events.emit("signal_sent", signal=signal, payload=payload, listeners=len(listeners), **sender)
         acting = context.acting()  # inside a frame: the step the frame acts as
         origin = (acting.run_path, acting.node.id or acting.node.name) if acting is not None and context.current_run() is not None else None
         for queue in listeners:
@@ -307,6 +384,7 @@ class SignalBus:
                     queue.put_nowait(payload)
                 except asyncio.QueueFull:
                     log.warning("signal wait queue full for %s; dropping payload", signal)
+        return len(listeners)
 
     async def next(self, signal: str) -> Any:
         """A wait inside a flow: returns the payload of the next time the signal is sent."""
@@ -333,7 +411,11 @@ async def next_signal(signal: str) -> Any:
 
 def fire_signal(rt: Runtime, signal: str) -> Callable[[Any], None]:
     """A FIRE handler that sends `signal` (signal triggers and signal waits)."""
-    return lambda payload: rt.signals.send(signal, payload)
+
+    def fire(payload: Any) -> None:
+        rt.signals.send(signal, payload)
+
+    return fire
 
 
 def fire_approval(rt: Runtime, node_id: str) -> Callable[[Any], None]:

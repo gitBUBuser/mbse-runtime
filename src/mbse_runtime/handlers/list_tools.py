@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from mbse_runtime import pipeline
+from mbse_runtime import pipeline, stepio
 from mbse_runtime.handlers import LoadContext, StepFunction, reads_only
 from mbse_runtime.handlers.outputs import results, write
 from mbse_runtime.handlers.toolset import tool_lister
@@ -30,7 +30,9 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
 
     @reads_only
     async def list_tools(state: Mapping[str, Any]) -> dict[str, Any]:
+        stepio.inputs(tools=node["tools"], mcp_servers=node["mcp_servers"])  # where the step lists from (instance keys only)
         made = handles.mint(await lister() if lister is not None else [], name)
+        stepio.outputs(tools=[{"name": handle["name"], "source": handle["source"]} for handle in made])  # names and origin, no schemas
         pipeline.report(tools=[handle["name"] for handle in made])
         pipeline.set_output(made)
         return write(node["title"], keys, bound, {"tools": made})

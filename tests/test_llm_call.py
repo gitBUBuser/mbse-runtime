@@ -442,3 +442,18 @@ def test_a_model_lists_its_tools_asks_calls_the_tool_and_answers_in_a_scripted_d
         ("n_answer", "Answer", False),
     ]
     assert [problem for event in seen for problem in undescribed(event)] == []
+
+
+def test_a_call_reports_its_messages_options_and_what_the_model_answered(events: list[dict[str, Any]]):
+    current().llm.set_client(Recording(llm.Reply("Bombus")))
+    fn = HANDLERS["llm_call"](llm_call(temperature=lit(0.2)), loader())
+    act = Activity("Main", KEYS, [Node("ask", fn, title="Ask", kind="llm", id="n_ask", effect="read")], entries=("ask",))
+    asyncio.run(scheduler.run_activity(current(), act, {"messages": ASK}))
+    reported = next(e["io"] for e in events if e["type"] == "node_finished")
+    assert reported["effect"] == "read"
+    assert [m["role"] for m in reported["inputs"]["messages"]] == ["system", "user"] and reported["inputs"]["options"] == {
+        "temperature": 0.2
+    }
+    assert (
+        reported["outputs"]["text"] == "Bombus" and reported["outputs"]["tool_calls"] == [] and reported["outputs"]["stop_reason"] == "end"
+    )

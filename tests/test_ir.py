@@ -440,3 +440,13 @@ def test_a_regions_values_are_resolved_like_a_steps(tmp_path: Path):
     resolved = resolve_values(model, str(tmp_path))
     assert resolved["activities"][0]["regions"][0]["loop"]["when_rounds_run_out"] == {"kind": "lit", "value": "return_last"}
     assert model["activities"][0]["regions"][0]["loop"]["when_rounds_run_out"]["kind"] == "prompt_file"  # the caller's model is kept
+
+
+def test_an_activity_named_like_the_stale_fix_store_of_another_is_refused():
+    model = golden_model()
+    other = copy.deepcopy(model["activities"][0])
+    other["name"] = model["activities"][0]["name"] + "__baselines"
+    other["id"] = "act_other"
+    model["activities"].append(other)
+    with pytest.raises(IrError, match="reserved for the stale-fix guard"):
+        build(model, package="milestone_committer", folder=str(GOLDEN_PACKAGE), handlers=STUBS)

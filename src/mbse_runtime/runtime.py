@@ -91,7 +91,13 @@ class Runtime:
         self._tasks: set[asyncio.Future[Any]] = set()  # runs started on the side (`fire` on a timer): cancelled at the end
         self._listed: set[int] = set()  # ids of the runners whose first run listed the overrides (self.runners keeps them)
         self._printed: set[str] = set()  # override lines already on stderr: each once
-        self.gated_code: dict[tuple[str, tuple[str, ...], str], str] = {}  # patched code cache scoped to this runtime
+        self.gated_code: dict[
+            tuple[str, str, tuple[str, ...], str], str
+        ] = {}  # patched code cache scoped to this runtime (node, source, pins, examples)
+        self.patch_attempts: dict[str, int] = {}  # uncached patch gate attempts per node id or step name
+        self.patch_versions: dict[
+            tuple[str, str, tuple[str, ...], str], int
+        ] = {}  # accepted patch number per (node, source, pins, examples)
 
     @property
     def step_executor(self) -> ThreadPoolExecutor:

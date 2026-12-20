@@ -32,7 +32,7 @@ import copy
 from collections.abc import Mapping
 from typing import Any
 
-from mbse_runtime import context, pipeline
+from mbse_runtime import context, pipeline, stepio
 from mbse_runtime.handlers import LoadContext, StepFunction, announces, reads_only
 from mbse_runtime.handlers.outputs import ir_error, results, write
 from mbse_runtime.ir.values import compile_value
@@ -93,7 +93,17 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
             offered = {spec.name: spec}
             asked, call_id = ToolCall("", spec.name, copy.deepcopy({name: value(state) for name, value in arguments})), None
         outcome: dict[str, Any] = {}
-        result = await tool_call.run(context.runtime(), actor, offered, asked, outcome, fail_step=policy == "fail_step")
+        known = offered.get(asked.name)
+        metadata = (known.metadata or {}) if known is not None else {}
+        stepio.inputs(tool=asked.name, arguments=asked.args)
+        for field, value in (("server", metadata.get("mbse_server")), ("tool_id", metadata.get("mbse_tool")), ("call_id", call_id)):
+            if value is not None:
+                stepio.inputs({field: value})  # where the tool is from (an MCP server's instance key, a capability id), the call it answers
+        try:
+            result = await tool_call.run(context.runtime(), actor, offered, asked, outcome, fail_step=policy == "fail_step")
+        finally:
+            # the gate's verdict and the failure the model is told of, also when the step fails
+            stepio.outputs({name: value for name, value in outcome.items() if name in ("approval", "error")})
         ran = tool_call.ran(outcome)
         values = {
             "result": result if ran else None,
@@ -101,6 +111,7 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
             "error": outcome.get("error"),
             "approval": outcome.get("approval"),
         }
+        stepio.outputs(result=result if ran else None, message=values["message"])
         pipeline.report(tool=asked.name, result=str(result), approval=outcome.get("approval"), error=outcome.get("error"))
         pipeline.set_output(values["result"])
         return write(title, keys, bound, values)

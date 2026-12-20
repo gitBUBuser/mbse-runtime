@@ -435,13 +435,26 @@ def test_the_inner_steps_of_a_turn_keep_the_order_of_their_fields(events: list[d
     play(main(agent_config([cap("cap_search")]), {"cap_search": tool_spec("search")}))
     orders = {(e["type"], e["node"]): list(e) for e in inner(events) if e["type"] in ("node_started", "node_finished")}
     head = ["type", "seq", "run_path", "activity", "node", "frame"]
-    tail = ["keys", "error", "duration"]
+    tail = ["keys", "error", "duration", "io"]  # `io`: what crossed the step's boundary, last (the recorder listens)
     assert orders[("node_started", "list_tools")] == head
     assert orders[("node_finished", "list_tools")] == [*head, "tools", *tail]
     assert orders[("node_started", "llm_tools")] == [*head, "round", "rounds"]
     assert orders[("node_finished", "llm_tools")] == [*head, "round", "rounds", "text", "tool_calls", "stop_reason", *tail]
     assert orders[("node_started", "call_tool")] == [*head, "round", "rounds", "item", "tool", "args", "tool_id"]
     assert orders[("node_finished", "call_tool")] == [*head, "round", "rounds", "item", "tool", "approval", "result", *tail]
+
+
+def test_the_inner_steps_of_a_turn_report_what_crossed_their_boundary(events: list[dict[str, Any]]):
+    """`io` of an inner step is built from what it reports (`Trace.step`): the tool call's tool and arguments, what the
+    model gets back and the gate's verdict; the model call's reply."""
+    current().llm.set_client(Scripted(calling(("c1", "search", {"q": "bees"})), llm.Reply("done")))
+    play(main(agent_config([cap("cap_search")]), {"cap_search": tool_spec("search")}))
+    done = {e["node"]: e["io"] for e in reversed(inner(events)) if e["type"] == "node_finished"}  # the first of each kind
+    assert done["list_tools"] == {"outputs": {"tools": ["search"]}, "effect": "read"}
+    assert done["call_tool"]["effect"] == "write"
+    assert done["call_tool"]["inputs"] == {"tool": "search", "arguments": {"q": "bees"}, "tool_id": "cap_search"}
+    assert done["call_tool"]["outputs"]["approval"] == "free" and "result" in done["call_tool"]["outputs"]
+    assert done["llm_tools"]["outputs"]["tool_calls"] == ["search"] and done["llm_tools"]["effect"] == "read"
 
 
 def test_an_activity_called_as_a_tool_runs_below_the_inner_call_tool_step_inside_the_calls_pair(events: list[dict[str, Any]]):

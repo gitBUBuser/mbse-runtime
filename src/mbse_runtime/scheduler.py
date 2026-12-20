@@ -47,12 +47,12 @@ import logging
 import sys
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
-from mbse_runtime import context, failures, loops, pipeline
+from mbse_runtime import context, failures, loops, pipeline, stepio
 from mbse_runtime import keys as keys_mod
 from mbse_runtime.context import PLACE, RUN, NodeInfo, Place, RunInfo
 from mbse_runtime.errors import ParallelWriteError, ReadOnlyKeyError
@@ -65,7 +65,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("mbse_runtime.scheduler")
 
-FRAME_SILENT = ("run_started", "run_finished", "state", "flow")  # what a frame never sends (its steps are inner steps)
+FRAME_SILENT = ("run_started", "run_finished", "flow")  # what a frame never sends (its steps are inner steps)
 
 ACTIVITY: context.FrameField[Activity | None] = context.FrameField("activity")
 """The activity whose run is current (its key table: the reducers a team or call helper writes through)."""
@@ -79,6 +79,7 @@ async def run_activity(
     entry: Sequence[str] | None = None,
     path: str | None = None,
     info: RunInfo | None = None,
+    skip_initial: Collection[str] = (),
 ) -> dict[str, Any]:
     """Runs one run of `activity` on the runtime `rt` and returns its final state (every key of the activity).
 
@@ -96,7 +97,7 @@ async def run_activity(
     if parent is None or path is not None:
         run = info or RunInfo(path=path or f"{activity.name}#1", activity=activity.name)
         try:
-            return await execute(rt, activity, state, run=run, entry=entry, top=True)
+            return await execute(rt, activity, state, run=run, entry=entry, top=True, skip_initial=skip_initial)
         finally:
             await run.resources.aclose()
     run = RunInfo(
@@ -106,7 +107,7 @@ async def run_activity(
         resources=parent.resources,
         calls=parent.calls,
     )
-    return await execute(rt, activity, state, run=run, entry=entry)
+    return await execute(rt, activity, state, run=run, entry=entry, skip_initial=skip_initial)
 
 
 async def execute(
@@ -117,12 +118,13 @@ async def execute(
     run: RunInfo,
     entry: Sequence[str] | None = None,
     top: bool = False,
+    skip_initial: Collection[str] = (),
 ) -> dict[str, Any]:
     """Runs `activity` as the run `run` (set as `RUN` while it runs; its resources are not closed here). The run starts
     at no place: a call from a step inside a region carries that step's place in its run path instead."""
     tokens = (RUN.set(run), ACTIVITY.set(activity), PLACE.set(None))
     try:
-        return await _Run(rt, activity, run, top).go(state, entry)
+        return await _Run(rt, activity, run, top, skip_initial=frozenset(skip_initial)).go(state, entry)
     finally:
         PLACE.reset(tokens[2])
         ACTIVITY.reset(tokens[1])
@@ -153,7 +155,14 @@ call_fn = context.call_fn
 
 
 def node_info(node: Node, state: Mapping[str, Any]) -> NodeInfo:
-    return NodeInfo(name=node.name, title=node.label, id=node.id or node.name, state=MappingProxyType(dict(state)))
+    rt = context.CURRENT.get()
+    return NodeInfo(
+        name=node.name,
+        title=node.label,
+        id=node.id or node.name,
+        state=MappingProxyType(dict(state)),
+        io=stepio.start() if rt is not None and rt.events.observed else None,  # recorded only while someone listens
+    )
 
 
 def normalize_update(node: Node, result: Any, keys: Mapping[str, Key], extra: Mapping[str, Any]) -> dict[str, Any]:
@@ -264,7 +273,7 @@ class _Outcome:
 
 
 class _Run:
-    def __init__(self, rt: Runtime, activity: Activity, run: RunInfo, top: bool) -> None:
+    def __init__(self, rt: Runtime, activity: Activity, run: RunInfo, top: bool, *, skip_initial: frozenset[str] = frozenset()) -> None:
         self.rt = rt
         self.events = rt.events
         self.hooks = rt.hooks
@@ -272,6 +281,7 @@ class _Run:
         self.keys = activity.keys
         self.run = run
         self.top = top
+        self.skip_initial = skip_initial
         self.input: dict[str, Any] = {}
         self.records: list[_Record] = []
         self.frames = 0  # fork firings so far (frame 0 is the entries' virtual fork)
@@ -302,8 +312,8 @@ class _Run:
 
     def _emit_inner(self, kind: str, place: Place | None, data: dict[str, Any]) -> None:
         """An event of a step of a frame: the shape of an inner step (`llm.trace.inner_where`: the place, the frame's
-        activity, the step, the frame it acts in). No `run_*`, `state` or `flow`, no `next` on a finished step, and a
-        router reports nothing."""
+        activity, the step, the frame it acts in). No `run_*` or `flow`, no `next` on a finished step, and a router
+        reports no step events."""
         frame = self.run.frame
         node = data.pop("node", None)
         if frame is None or kind in FRAME_SILENT or (kind in ("node_started", "node_finished") and node in self.decisions):
@@ -331,6 +341,12 @@ class _Run:
     def _emit_state(self, values: Mapping[str, Any], written: Iterable[str], *, at: Place | None = None) -> None:
         self._emit("state", at=at, values={name: values[name] for name in sorted(written) if name in values})
 
+    def _emit_place_entry(self, state: dict[str, Any], written: Collection[str], *, at: Place | None = None) -> None:
+        if self.run.frame is not None:
+            self._emit("state", at=at, values=dict(state), snapshot=True)
+        elif written:
+            self._emit_state(state, written, at=at)
+
     def _id(self, name: str) -> str:
         if name == END:
             return END
@@ -340,15 +356,26 @@ class _Run:
     # one run ----------------------------------------------------------------------------------------------------
 
     async def go(self, state: Mapping[str, Any], entry: Sequence[str] | None) -> dict[str, Any]:
-        values = keys_mod.start(self.keys, input_state(self.keys, state))  # initial values: no event of their own
+        stepio.forget_environment()  # a run reads the environment's credential values afresh
+        values = keys_mod.start(
+            self.keys,
+            input_state(self.keys, state),
+            order=self.activity.init_order,
+            skip=self.skip_initial,
+        )  # initial values: no event of their own
         self.input = copy.deepcopy(values)
         if self.top:
             given = [name for name in state if name in self.keys]
             if given:
                 self._emit_state(values, given)
             return await self._flow(entry)
-        if self.run.frame is not None:  # a frame is no run: nothing opens or closes it, and nothing debugs it
-            return await self._flow(entry)
+        if self.run.frame is not None:
+            self._emit_place_entry(values, ())
+            self.rt.debug.began(self.run.path)
+            try:
+                return await self._flow(entry)
+            finally:
+                self.rt.debug.ended(self.run.path)
         self._emit("run_started", calls=list(self.run.calls), state=values)
         self.rt.debug.began(self.run.path)
         try:
@@ -755,9 +782,10 @@ class _Run:
         started: float,
         after: Sequence[str] = (),
         report: Mapping[str, Any] | None = None,
+        io: Mapping[str, Any] | None = None,
     ) -> None:
         """`node_finished`; `next`: target node ids the flow advances to ("__end__" for its end);
-        then what the step reported (`pipeline.report`), its fields that are set. Inside a frame a step's reported
+        then what the step reported (`pipeline.report`), its fields that are set, and `io` (`stepio`). Inside a frame a step's reported
         `error` is a failure it went on from (a tool failure its model is told of), as an inner step reports it."""
         goes = [self._id(target) for target in dict.fromkeys(after)] or ([END] if error is None else [])
         told = (report or {}).get("error") if self.run.frame is not None else None
@@ -769,6 +797,8 @@ class _Run:
             "next": goes,
         }
         data |= {name: value for name, value in (report or {}).items() if value is not None and name not in data}
+        if io is not None:
+            data["io"] = io
         self._emit("node_finished", **data)
 
     async def _route(self, node: Node, token: _Token) -> list[str]:

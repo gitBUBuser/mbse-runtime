@@ -18,7 +18,7 @@ from typing import Any
 import jsonschema
 import pytest
 from core_support import activity, keys, run
-from ir_support import envelope, run_module, tiny_model, write_package
+from ir_support import capability, envelope, run_module, tiny_model, write_package
 
 from mbse_runtime import Runtime, RuntimeConfig, cli, context, failures, offline, pipeline, usercode
 from mbse_runtime.errors import CodeRejected, RequirementViolation
@@ -373,6 +373,13 @@ def test_a_raise_step_keeps_the_type_message_and_step_of_an_error_dict():
     assert (str(error), error.mbse_type, error.mbse_step) == ("disk", "tool", "Writer")
 
 
+def test_a_raise_step_with_an_exception_class_keeps_the_category_of_its_error_dict():
+    error = raising({"kind": "key", "key": "seen"}, "ValueError")
+    assert isinstance(error, usercode.RaisedError)
+    tagged = vars(error)
+    assert (type(error).__name__, tagged["mbse_type"], tagged["mbse_step"], str(error)) == ("ValueError", "tool", "Writer", "disk")
+
+
 @pytest.mark.parametrize(
     "error_type, category, name",
     [
@@ -552,10 +559,54 @@ def test_the_rule_sees_the_state_the_steps_writes_and_its_output():
     assert scopes[0]["x"] == 5 and scopes[0]["y"] == 2 and scopes[0]["output"] == "answer" and scopes[0]["log"] == ["a"]
 
 
-def test_a_code_or_assign_steps_output_is_none():
+def test_a_step_that_hands_over_no_output_has_none():
     seen = []
     requirement_run(Node("a", stepping({"x": 5}), requirements=(checked(lambda s: seen.append(s["output"]) or True),)))
     assert seen == [None]
+
+
+def output_of(node: dict[str, Any], functions: Any = None, state: dict[str, Any] | None = None) -> Any:
+    """What a rule reads as `output` for the step the handler builds from `node`."""
+    seen: list[Any] = []
+    step = Node("a", step_of(node, functions), requirements=(checked(lambda s: seen.append(s["output"]) or True),))
+    requirement_run(step, state)
+    return seen[0]
+
+
+def test_a_code_steps_output_is_the_value_of_its_one_pin():
+    node = code_node(outputs=[{"pin": "p", "key": "seen"}])
+    assert output_of(node, Functions(f=lambda: {"a": 1})) == {"a": 1}
+
+
+def test_a_code_steps_output_is_a_dict_by_pin_name_for_several_pins():
+    node = code_node(outputs=[{"pin": "p", "key": "x"}, {"pin": "q", "key": "y"}])
+    assert output_of(node, Functions(f=lambda: {"p": 1, "q": 2})) == {"p": 1, "q": 2}
+
+
+def test_a_code_steps_output_in_the_state_form_is_its_update_dict():
+    assert output_of(code_node("state"), Functions(f=lambda state: {"x": 4, "zzz": 1})) == {"x": 4}
+
+
+def test_a_code_step_without_outputs_has_no_output():
+    assert output_of(code_node(), Functions(f=lambda: 5)) is None
+
+
+def test_an_assign_steps_output_is_a_dict_of_the_keys_it_assigned_with_their_last_values():
+
+    def lit(value: Any) -> dict[str, Any]:
+        return {"kind": "lit", "value": value}
+
+    node = envelope(
+        "assign",
+        name="set",
+        title="Set",
+        lines=[
+            {"key": "x", "value": lit(1), "text": "x = 1"},
+            {"key": "y", "value": lit(2), "text": "y = 2"},
+            {"key": "x", "value": lit(3), "text": "x = 3"},
+        ],
+    )
+    assert output_of(node) == {"x": 3, "y": 2}
 
 
 def test_a_violated_requirement_fails_the_step_and_nothing_is_committed(capsys):
@@ -678,6 +729,41 @@ def test_the_loader_fills_a_nodes_requirements_and_handlers_build_from_the_model
         assert manifest.before == ()
     finally:
         purge("ir_req_pkg")
+
+
+def test_a_declared_effect_replaces_the_kinds_own_and_an_undeclared_step_keeps_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    model = two_step_model("ir_eff_pkg")
+    model["activities"][0]["nodes"][1]["effect"] = "read"
+    model["activities"][0]["nodes"][1]["requirements"] = []
+    write_package(tmp_path, "ir_eff_pkg", model, STEPS)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        first, second = ir_load.load("ir_eff_pkg").activities[0].description().nodes
+        assert (first.effect, second.effect) == ("write", "read")
+    finally:
+        purge("ir_eff_pkg")
+
+
+def test_a_call_tool_step_takes_the_effect_declared_on_its_capability(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    node = envelope(
+        "call_tool", id="n1", name="fetch", title="Fetch", source={"capability": "cap_1"}, tool="lookup", arguments=[], key=None
+    )
+    model = tiny_model("ir_cap_eff_pkg", [node], [], ("log",), capabilities=[capability("cap_1", "tool", "lookup", effect="read")])
+    write_package(tmp_path, "ir_cap_eff_pkg", model, {}, capabilities={"lookup": "def lookup():\n    return 1\n"})
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        (step,) = ir_load.load("ir_cap_eff_pkg").activities[0].description().nodes
+        assert step.effect == "read"
+        step_without = dict(node, source={"capability": "cap_1"})
+        model["capabilities"][0].pop("effect")
+        assert (
+            ir_load._effect_of(
+                {}, "call_tool", step_without, LoadContext(package="p", root="", model=model, activity={}, keys=keys(), code=Functions())
+            )
+            == "write"
+        )
+    finally:
+        purge("ir_cap_eff_pkg")
 
 
 def test_block_checks_run_once_before_the_first_run_against_the_blocks_fields_and_the_key_defaults(tmp_path, monkeypatch, capsys):

@@ -109,6 +109,24 @@ def test_a_step_inside_a_loop_or_a_for_each_describes_its_place():
         {"type": "paused", "activity": "Main", "node": "n_tool", "reason": "step", "held": [held], "path": "Main#1/each[1]"},
     ):
         assert undescribed({**event, "seq": 9, "run_path": "Main#1"}) == []
+    assert (
+        undescribed({"type": "paused", "seq": 9, "run_path": "Main#1", "activity": "Main", "node": "n_tool", "reason": "step", "rounds": 0})
+        != []
+    )
+    assert (
+        undescribed(
+            {
+                "type": "paused",
+                "seq": 9,
+                "run_path": "Main#1",
+                "activity": "Main",
+                "node": "n_tool",
+                "reason": "step",
+                "held": [{**held, "rounds": 0}],
+            }
+        )
+        != []
+    )
     call = {"input_tokens": 3, "output_tokens": 2, "cached_tokens": 0, "cost": 0.0}
     usage = {"node": "n_llm", "step": "Model call", "calls": 1, **call, "call": call, "model": "openai/gpt-4o-mini", "context": []}
     assert undescribed({"type": "llm_usage", "seq": 10, "run_path": "Main#1", **usage, "path": "Main#1/loop#2"}) == []

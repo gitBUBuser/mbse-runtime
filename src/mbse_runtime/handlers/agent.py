@@ -32,7 +32,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from mbse_runtime import context, mcp, pipeline
+from mbse_runtime import context, mcp, pipeline, stepio
 from mbse_runtime import keys as keys_mod
 from mbse_runtime.handlers import LoadContext, StepFunction
 from mbse_runtime.handlers.toolset import tool_lister
@@ -83,11 +83,16 @@ def prompt_text(config: Mapping[str, Any], load: LoadContext, *, title: str) -> 
     from_data = compile_value(bound, load.expressions, where=f"{title}: instructions from data") if bound else None
     keys = frozenset(load.keys)
 
+    def _norm(value: str) -> str:
+        return value.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+    norm_raw = _norm(raw)
+
     def text(state: State) -> str:
         data = bound_text(from_data(state)) if from_data is not None else None
-        if data is not None:  # from data: its own text, key tokens only (no blocks), as before
-            return expand(data, state, known=keys)
-        return expand(raw, state, known=keys, blocks=blocks)
+        if data is None or not _norm(data) or _norm(data) == norm_raw:
+            return expand(raw, state, known=keys, blocks=blocks)
+        return expand(data, state, known=keys)
 
     return text
 
@@ -335,6 +340,7 @@ def turn(config: Mapping[str, Any], load: LoadContext, *, title: str, node_id: s
             if response is None and first is not None:
                 response = fields[first]  # what the requirements check
             pipeline.set_output(response)
+            stepio.outputs(fields=fields)
             return {key: keys_mod.wrap_write(keys, key, fields[pin]) for pin, key in writes}
         if response is None:
             async with traced(trace, "llm_text") as finished:
@@ -342,6 +348,7 @@ def turn(config: Mapping[str, Any], load: LoadContext, *, title: str, node_id: s
                 response = reply.text
                 finished.update(text=response, tool_calls=[], stop_reason=reply.ended())  # as an llm_call step reports it
         pipeline.set_output(response)
+        stepio.outputs(answer=response)
         return keys_mod.write_entry(keys, plain_key, response)
 
     return agent

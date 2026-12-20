@@ -611,6 +611,10 @@
         },
         "default": {
           "description": "Expired with then = default: the answer the step takes."
+        },
+        "path": {
+          "type": "string",
+          "description": "A step inside a loop or for_each region: its place (PROTOCOL.md 3.2)."
         }
       }
     },
@@ -817,7 +821,7 @@
       }
     },
     "log": {
-      "description": "Diagnostic or warning log entry (dropped or cut events, ...). With frame: a warning of an inner step of an agent's turn (node, round, rounds; PROTOCOL.md 3.5). Without frame, with region: a loop region's rounds ran out (node warn_rounds, region, round, rounds, and path when the loop is nested; PROTOCOL.md 3.4).",
+      "description": "Diagnostic or warning log entry (dropped or cut events, patch gate and drift outcomes, ...). With frame: a warning of an inner step of an agent's turn (node, round, rounds; PROTOCOL.md 3.5). Without frame, with region: a loop region's rounds ran out (node warn_rounds, region, round, rounds, and path when the loop is nested; PROTOCOL.md 3.4). With patch_status: outcome of a dynamic code or instructions patch check or drift guard (node, optional patch_attempt).",
       "required": [
         "level",
         "message"
@@ -835,7 +839,7 @@
         },
         "node": {
           "type": "string",
-          "description": "With frame: the inner step that warns (warn_rounds); without: warn_rounds, a loop region whose rounds ran out (with region)."
+          "description": "With frame: the inner step that warns (warn_rounds); without: warn_rounds, a loop region whose rounds ran out (with region), or the step id for a patch_status entry."
         },
         "round": {
           "type": "integer",
@@ -854,11 +858,24 @@
         "path": {
           "type": "string",
           "description": "A loop region's warn_rounds warning, when the loop lies inside another loop or for_each region: the loop's place."
+        },
+        "patch_status": {
+          "enum": [
+            "accepted",
+            "rejected",
+            "dropped_drift"
+          ],
+          "description": "Outcome of a dynamic code or instructions patch check or drift guard: accepted, rejected, or dropped_drift."
+        },
+        "patch_attempt": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "For patch_status accepted or rejected: the uncached gate attempt number on the node, from 1."
         }
       }
     },
     "node_finished": {
-      "description": "A step ends: the keys it wrote, its error (null or the message) and its duration in seconds. A step that reports what it did adds it when it succeeds: list_tools (tools), llm_call (text, tool_calls, fields, stop_reason) and call_tool with a tool handle (tool, result, approval). frame: an inner step (PROTOCOL.md 3.5): there is no next; an inner step of an agent's turn that nothing schedules has keys [], an inner step of a frame (an activity that acts as one step) lists the keys it wrote; what it did is in tools, text, tool_calls, fields, result and approval as they apply. path (with round, rounds and item as they apply): a step inside a loop or for_each region (PROTOCOL.md 3.2).",
+      "description": "A step ends: the keys it wrote, its error (null or the message) and its duration in seconds. A step that reports what it did adds it when it succeeds (io: whether it succeeds or fails): list_tools (tools), llm_call (text, tool_calls, fields, stop_reason) and call_tool with a tool handle (tool, result, approval). frame: an inner step (PROTOCOL.md 3.5): there is no next; an inner step of an agent's turn that nothing schedules has keys [], an inner step of a frame (an activity that acts as one step) lists the keys it wrote; what it did is in tools, text, tool_calls, fields, result and approval as they apply. path (with round, rounds and item as they apply): a step inside a loop or for_each region (PROTOCOL.md 3.2).",
       "required": [
         "activity",
         "node",
@@ -970,6 +987,10 @@
         "path": {
           "type": "string",
           "description": "A step inside a loop or for_each region (PROTOCOL.md 3.2): its place, the run path plus one segment per round (<loop>#<k>) and item (<for_each>[<i>]) it is in, e.g. 'Main#1/loop#2/tool_calls[0]'."
+        },
+        "io": {
+          "$ref": "#/$defs/io",
+          "description": "The values the step read and produced, and its effect (PROTOCOL.md 3.4). Not on a control node, a team worker's turn or a step that records nothing."
         }
       }
     },
@@ -1169,6 +1190,25 @@
               "path": {
                 "type": "string",
                 "description": "That step runs inside a loop or for_each region: its place."
+              },
+              "frame": {
+                "$ref": "#/$defs/frame",
+                "description": "An inner step of a frame (PROTOCOL.md 3.5): the step it works for."
+              },
+              "round": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The innermost loop's round, from 1."
+              },
+              "rounds": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The innermost loop's round limit."
+              },
+              "item": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "The innermost for_each's item, from 0."
               }
             },
             "additionalProperties": false
@@ -1177,6 +1217,25 @@
         "path": {
           "type": "string",
           "description": "The step held runs inside a loop or for_each region: its place (PROTOCOL.md 3.2)."
+        },
+        "frame": {
+          "$ref": "#/$defs/frame",
+          "description": "An inner step of a frame (PROTOCOL.md 3.5): the step it works for."
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The innermost loop's round, from 1."
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The innermost loop's round limit."
+        },
+        "item": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The innermost for_each's item, from 0."
         }
       }
     },
@@ -1399,11 +1458,15 @@
         "payload": {},
         "listeners": {
           "type": "integer"
+        },
+        "node": {
+          "type": "string",
+          "description": "The step that sent the signal (its node id). Absent when the signal was sent from code outside a step."
         }
       }
     },
     "state": {
-      "description": "The keys a run wrote, with their new values (after a top-level run's input and after each step that wrote something, and after a join). path, round, rounds, item: written inside a loop or for_each region (a round's round_key, an item's own keys, a step's writes there).",
+      "description": "The keys a run or frame wrote, with their new values. A frame also reports its inputs and initial values before its first step. path, round, rounds, item describe writes inside a loop or for_each region.",
       "required": [
         "activity",
         "values"
@@ -1414,6 +1477,14 @@
         },
         "values": {
           "type": "object"
+        },
+        "frame": {
+          "$ref": "#/$defs/frame",
+          "description": "The frame whose local state changed. The event's run_path is the frame or the place within it."
+        },
+        "snapshot": {
+          "type": "boolean",
+          "description": "True at entry to a frame or a place inside it. The values replace the saved state for that path."
         },
         "path": {
           "type": "string",
@@ -1502,7 +1573,7 @@
       }
     },
     "waiting": {
-      "description": "A step waits: for a signal, or for the answer to a question (expires: epoch seconds, or null). path: the step runs inside a loop or for_each region.",
+      "description": "A step waits: for a signal, for a time (seconds, in model time) or for the answer to a question (expires: epoch seconds, or null). path: the step runs inside a loop or for_each region.",
       "required": [
         "node"
       ],
@@ -1540,6 +1611,15 @@
         "path": {
           "type": "string",
           "description": "A step inside a loop or for_each region: its place (PROTOCOL.md 3.2)."
+        },
+        "seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "A time wait: how long the step waits, in model seconds."
+        },
+        "until": {
+          "type": "number",
+          "description": "A time wait on the virtual clock: when it ends, in model seconds (the unit of an event's clock). Absent in real time."
         }
       },
       "oneOf": [
@@ -1573,6 +1653,16 @@
                 "required": [
                   "calls"
                 ]
+              },
+              {
+                "required": [
+                  "seconds"
+                ]
+              },
+              {
+                "required": [
+                  "until"
+                ]
               }
             ]
           }
@@ -1586,8 +1676,61 @@
             "calls"
           ],
           "not": {
-            "required": [
-              "signal"
+            "anyOf": [
+              {
+                "required": [
+                  "signal"
+                ]
+              },
+              {
+                "required": [
+                  "seconds"
+                ]
+              },
+              {
+                "required": [
+                  "until"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "seconds"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "signal"
+                ]
+              },
+              {
+                "required": [
+                  "question"
+                ]
+              },
+              {
+                "required": [
+                  "request"
+                ]
+              },
+              {
+                "required": [
+                  "options"
+                ]
+              },
+              {
+                "required": [
+                  "expires"
+                ]
+              },
+              {
+                "required": [
+                  "calls"
+                ]
+              }
             ]
           }
         }
@@ -1645,6 +1788,30 @@
         },
         "preview": {
           "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "io": {
+      "description": "What crossed a step's boundary: the values it read (inputs), the values it produced (outputs) and what it does outside the run (effect). Reported when the step fails too (what it had read or produced before), for its last attempt. A value over the cap (64 KiB of JSON; 256 KiB for the whole object) is replaced by {\"$truncated\": n, \"preview\": \"...\"} while its small siblings stay. Environment values, settings values and MCP connection fields are never in it.",
+      "type": "object",
+      "properties": {
+        "inputs": {
+          "type": "object",
+          "description": "name -> the value the step read (resolved, as JSON). The names are each step kind's own (PROTOCOL.md 3.4)."
+        },
+        "outputs": {
+          "type": "object",
+          "description": "name -> the value the step produced, before the key writes. The names are each step kind's own (PROTOCOL.md 3.4)."
+        },
+        "effect": {
+          "enum": [
+            "pure",
+            "read",
+            "write",
+            "wait"
+          ],
+          "description": "What the step does outside the run: it only computes (pure); reads from outside the run, safe to repeat (read); can change things outside the run (write); waits for a person, a signal or time (wait). Absent for a step that runs other steps."
         }
       },
       "additionalProperties": false
