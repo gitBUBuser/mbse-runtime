@@ -18,6 +18,7 @@ import dataclasses
 import json
 import logging
 import sys
+import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -256,11 +257,10 @@ class ActivityRunner:
 
 async def every(runner: ActivityRunner, seconds: float, payload_key: str | None, entry: Sequence[str] | None, trigger: str = "") -> None:
     """Time trigger 'every N': a run now, then one every N seconds (a slow run delays the next tick)."""
-    loop = asyncio.get_running_loop()
     clock = runner.rt.clock
     tick = 0
     while True:
-        started = loop.time()
+        started = time.perf_counter()
         due = clock.now() + seconds
         tick += 1
         if not await runner.run({payload_key: tick} if payload_key else None, entry, trigger):
@@ -268,7 +268,7 @@ async def every(runner: ActivityRunner, seconds: float, payload_key: str | None,
         if clock.virtual:
             await clock.sleep(max(0.0, due - clock.now()))
         else:
-            await asyncio.sleep(max(0.0, clock.scaled(seconds) - (loop.time() - started)))
+            await asyncio.sleep(max(0.0, clock.scaled(seconds) - (time.perf_counter() - started)))
 
 
 async def after(runner: ActivityRunner, seconds: float, payload_key: str | None, entry: Sequence[str] | None, trigger: str = "") -> None:

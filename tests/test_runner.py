@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import types
+from typing import Any
 
 import pytest
 from core_support import IDE, main_with, wire, without_order
@@ -180,19 +182,82 @@ def test_hooks_called(monkeypatch):
 
 def test_every_subtracts_run_time(monkeypatch):
     monkeypatch.setenv("MBSE_TIME_SCALE", "1")
-    monkeypatch.setenv("MBSE_MAX_RUNS", "3")
+    monkeypatch.setenv("MBSE_MAX_RUNS", "4")
+    t0 = time.perf_counter()
+    now = t0
     starts: list[float] = []
+    waits: list[float] = []
+    durations = iter([0.08, 0.08, 0.15, 0.0])
+    original_sleep = asyncio.sleep
+
+    async def fake_sleep(delay: float, *args: object) -> None:
+        nonlocal now
+        waits.append(delay)
+        now += delay
+        await original_sleep(0)
+
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
 
     async def run(rt, act_, state, **kw):
-        starts.append(asyncio.get_running_loop().time())
-        await asyncio.sleep(0.08)
+        nonlocal now
+        starts.append(now - t0)
+        now += next(durations)
+        await original_sleep(0)
         return dict(state)
 
     r = runner.ActivityRunner(current(), "Main", activity(Key("n", 0)), run=run)
     asyncio.run(runner.supervise(r, [runner.every(r, 0.1, None, ())]))
-    assert r.runs == 3
-    gap = starts[1] - starts[0]
-    assert 0.09 <= gap < 0.17  # about 0.1, not 0.18
+    assert r.runs == 4
+    assert waits == pytest.approx([0.02, 0.02, 0.0])
+    assert starts == pytest.approx([0.0, 0.1, 0.2, 0.35])
+
+
+def test_every_ignores_coarse_event_loop_clock_ticks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows Python <3.13 ticks loop.time() every 15.625 ms; crossing a tick edge before run() must not shorten the wait."""
+    monkeypatch.setenv("MBSE_TIME_SCALE", "1")
+    monkeypatch.setenv("MBSE_MAX_RUNS", "3")
+    t0 = time.perf_counter()
+    wall = t0 + 0.0155  # 0.125 ms before a 15.625 ms tick edge
+    coarse = 1000.0
+    starts: list[float] = []
+    waits: list[float] = []
+    original_sleep = asyncio.sleep
+
+    def sync_coarse() -> None:
+        nonlocal coarse
+        coarse = 1000.0 + ((wall - t0) // 0.015625) * 0.015625
+
+    async def fake_sleep(delay: float, *args: object) -> None:
+        nonlocal wall
+        waits.append(delay)
+        wall += delay
+        sync_coarse()
+        await original_sleep(0)
+
+    monkeypatch.setattr(time, "perf_counter", lambda: wall)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    async def run(rt: Any, act_: Any, state: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        nonlocal wall
+        if not starts:
+            wall = t0 + 0.0157  # crosses the 15.625 ms tick edge during pre-run setup
+            sync_coarse()
+        starts.append(wall - t0)
+        wall += 0.0781
+        sync_coarse()
+        await original_sleep(0)
+        return dict(state)
+
+    async def go() -> None:
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: coarse)
+        r = runner.ActivityRunner(current(), "Main", activity(Key("n", 0)), run=run)
+        await runner.supervise(r, [runner.every(r, 0.1, None, ())])
+        assert r.runs == 3
+
+    asyncio.run(go())
+    assert waits == pytest.approx([0.0217, 0.0219])
+    assert starts[1] - starts[0] == pytest.approx(0.0998)
 
 
 def test_every_payload_ticks(monkeypatch):
