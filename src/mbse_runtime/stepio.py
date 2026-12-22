@@ -35,6 +35,7 @@ STEP_CAP = 256 * 1024  # bytes of JSON per step
 HIDDEN = "[hidden]"
 MIN_HIDDEN = 6  # shorter values are not hidden: they would match everywhere
 CREDENTIAL_WORDS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH")
+AUTH_SCHEMES = ("basic", "bearer", "token", "apikey", "api-key", "digest")  # what may stand before a header's credential
 GROUPS = ("inputs", "outputs")
 
 
@@ -127,12 +128,24 @@ def _environment_secrets() -> tuple[str, ...]:
     if not _SECRETS:
         _SECRETS.append(
             tuple(
-                value
+                text
                 for name, value in os.environ.items()
-                if len(value) >= MIN_HIDDEN and any(word in name.upper() for word in CREDENTIAL_WORDS)
+                if any(word in name.upper() for word in CREDENTIAL_WORDS)
+                for text in secret_texts(value)
             )
         )
     return _SECRETS[0]
+
+
+def secret_texts(value: str) -> list[str]:
+    """The texts that give `value`, a secret, away: the whole of it, each of its lines (a key file is often printed line
+    by line) and what follows the name of an authorization scheme (`Bearer <token>`: the token on its own). A text that
+    is too short to be hidden is left out."""
+    found = [value, *(line.strip() for line in value.splitlines())]
+    scheme, _, credential = value.strip().partition(" ")
+    if scheme.lower() in AUTH_SCHEMES:
+        found.append(credential.strip())
+    return [text for text in dict.fromkeys(found) if len(text) >= MIN_HIDDEN]
 
 
 def connection_values(connection: Mapping[str, Any]) -> list[str]:

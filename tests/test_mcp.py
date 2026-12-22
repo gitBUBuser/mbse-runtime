@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import textwrap
+import threading
+import time
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -334,6 +338,144 @@ def test_a_server_that_does_not_start_in_time_fails_as_timeout(tmp_path: Any, mo
     in_run(body)
 
 
+def test_a_caller_that_is_cancelled_while_the_server_starts_leaves_the_start_to_the_next(tmp_path: Any, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MBSE_MCP", "live")
+    starts = tmp_path / "starts.txt"
+    script = tmp_path / "slow.py"
+    script.write_text(
+        f"open({str(starts)!r}, 'a').write('start\\n')\n"
+        "import time\ntime.sleep(0.8)\nfrom mcp.server.fastmcp import FastMCP\nFastMCP('slow').run('stdio')\n",
+        encoding="utf-8",
+    )
+    current().mcp.configure({"slow": {"transport": "stdio", "command": sys.executable, "args": [str(script)]}})
+
+    def started() -> None:
+        deadline = time.time() + 20
+        while time.time() < deadline and not starts.exists():
+            time.sleep(0.02)
+
+    async def body() -> None:
+        srv = current().mcp.server("slow")
+        first, second = asyncio.create_task(srv.ensure()), asyncio.create_task(srv.ensure())
+        await asyncio.to_thread(started)
+        first.cancel()
+        assert await second is not None and starts.read_text().count("start") == 1
+        await srv.close()
+        # and a start nobody waits for any more is stopped at once, not waited for
+        starts.unlink()
+        other = current().mcp.server("slow")
+        only = asyncio.create_task(other.ensure())
+        await asyncio.to_thread(started)
+        only.cancel()
+        await asyncio.gather(only, return_exceptions=True)
+        await asyncio.wait_for(other.close(), 5)
+        assert not [t for t in asyncio.all_tasks() if t.get_name().startswith("mcp-")]
+
+    asyncio.run(body())
+
+
+def test_the_http_client_never_gives_up_before_the_start_and_call_timeouts(monkeypatch: pytest.MonkeyPatch):
+    import mcp.client.sse
+    import mcp.shared._httpx_utils
+
+    seen: list[Any] = []
+
+    def stop(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(mcp.client.sse, "sse_client", stop)
+    monkeypatch.setattr(mcp.shared._httpx_utils, "create_mcp_http_client", stop)
+    limits = {"timeouts": {"start_s": 90, "call_s": 900}}
+    current().mcp.configure({kind: {"transport": kind, "url": "http://127.0.0.1:9/mcp", **limits} for kind in ("sse", "streamable_http")})
+
+    async def body() -> None:
+        for kind in ("sse", "streamable_http"):
+            with pytest.raises(m.McpError, match="stop here"):
+                await current().mcp.server(kind).ensure()
+
+    asyncio.run(body())
+    assert (seen[0]["timeout"], seen[0]["sse_read_timeout"]) == (900, 900)
+    assert (seen[1]["timeout"].connect, seen[1]["timeout"].read) == (900, 900)
+
+
+PAGED = """
+import json, os
+import anyio, mcp.types as t
+from mcp.server.lowlevel import Server
+from mcp.server.stdio import stdio_server
+server = Server("paged")
+schemas = json.loads(os.environ["SCHEMAS"])
+
+@server.list_tools()
+async def list_tools(request: t.ListToolsRequest) -> t.ListToolsResult:
+    at = int((request.params.cursor if request.params else None) or 0)
+    following = str(at + 1) if at + 1 < len(schemas) else os.environ.get("AT_THE_END")
+    return t.ListToolsResult(tools=[t.Tool(name=f"tool{at}", inputSchema=schemas[at])], nextCursor=following)
+
+@server.call_tool(validate_input=False)
+async def call_tool(name, arguments):
+    return [t.TextContent(type="text", text=f"{name} {json.dumps(arguments)}")]
+
+async def main():
+    async with stdio_server() as (read, write):
+        await server.run(read, write, server.create_initialization_options())
+
+anyio.run(main)
+"""
+
+
+def _paged(tmp_path: Any, schemas: list[dict[str, Any]], **env: str) -> dict[str, Any]:
+    script = tmp_path / "paged.py"
+    script.write_text(PAGED, encoding="utf-8")
+    return {"transport": "stdio", "command": sys.executable, "args": [str(script)], "env": {"SCHEMAS": json.dumps(schemas), **env}}
+
+
+@pytest.mark.parametrize("env", [{}, {"AT_THE_END": "1"}], ids=["an end", "a server that starts over"])
+def test_every_page_of_a_tool_listing_is_read(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, env: dict[str, str]
+):
+    monkeypatch.setenv("MBSE_MCP", "live")
+    plain = {"type": "object", "properties": {}}
+    connection = _paged(tmp_path, [plain] * 3, **env)
+    stored = {"tools": [{"name": f"tool{n}", "parameters": plain} for n in range(3)]}
+    current().mcp.configure({"paged": connection, "stored": {**connection, "interface": stored}})
+
+    async def body() -> None:
+        assert {t.name for t in await m.load_mcp_tools(["paged"])} == {"tool0", "tool1", "tool2"}
+        await m.load_mcp_tools(["stored"])
+
+    in_run(body)
+    assert not [r for r in caplog.records if "stored interface" in r.getMessage()]  # nothing differs: no warning
+
+
+def test_a_live_schema_in_its_own_dialect_is_checked_and_one_that_is_no_schema_leaves_the_call_to_the_server(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+):
+    from mbse_runtime.llm import tool_call
+
+    monkeypatch.setenv("MBSE_MCP", "live")
+    pair = {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {"at": {"type": "array", "items": [{"type": "number"}, {"type": "number"}]}},
+    }
+    invalid = {"type": "object", "properties": {"n": {"type": "integer", "required": True}}}
+    current().mcp.configure({"odd": _paged(tmp_path, [pair, invalid])})
+
+    async def body() -> None:
+        offered = {t.name: t for t in await m.load_mcp_tools(["odd"])}
+        for spec in (offered["tool0"], await m.direct_spec("odd", "tool0")):
+            with pytest.raises(Exception, match="is not of type 'number'"):
+                await tool_call.invoke(current(), "step", spec, {"at": ["x", 1]})
+            assert await tool_call.invoke(current(), "step", spec, {"at": [1, 2]}) == 'tool0 {"at": [1, 2]}'
+        for spec in (offered["tool1"], await m.direct_spec("odd", "tool1")):
+            assert spec.metadata["mbse_args"] == "unchecked"
+            assert await tool_call.invoke(current(), "step", spec, {"n": "x"}) == 'tool1 {"n": "x"}'
+
+    in_run(body)
+
+
 def test_unknown_server_and_overrides(monkeypatch):
     monkeypatch.setenv("MBSE_MCP", "live")
     current().mcp.configure({})
@@ -623,6 +765,63 @@ def test_offline_stubs_of_a_stored_interface_carry_its_schema(monkeypatch: pytes
             await m.direct_spec("demo", "other")
 
     asyncio.run(body())
+
+
+CORPUS = json.loads((Path(__file__).parent / "data" / "schema_corpus.json").read_text(encoding="utf-8"))["schemas"]
+
+
+@pytest.mark.parametrize("case", CORPUS, ids=[case["name"] for case in CORPUS])
+def test_which_schemas_can_be_stored(case: dict[str, Any]) -> None:
+    """One corpus for whoever writes a stored interface: what a producer accepts must load here."""
+    from mbse_runtime import interface
+
+    messages = {"invalid": "is not valid JSON Schema", "outside": "refers outside the schema", "nowhere": "names nothing inside"}
+    if (problem := case.get("problem")) is None:
+        interface.check_schema(case["schema"], "tool")
+    else:
+        with pytest.raises(interface.InterfaceError, match=messages[problem]):
+            interface.check_schema(case["schema"], "tool")
+
+
+def test_a_pattern_python_cannot_read_is_left_to_the_server() -> None:
+    from mbse_runtime.toolspec import check_arguments
+
+    schema = {"type": "object", "properties": {"a": {"type": "string", "pattern": "^\\p{L}+$"}, "b": {"type": "string", "pattern": "^x"}}}
+    assert check_arguments({"a": "1"}, schema) == {"a": "1"}
+    for wrong in ({"a": 1}, {"b": "y"}):  # every other rule holds, a pattern both read included
+        with pytest.raises(Exception, match=r"is not of type 'string'|does not match"):
+            check_arguments(wrong, schema)
+
+
+def test_a_schema_never_makes_the_runtime_fetch_an_address_or_open_a_file(tmp_path: Any) -> None:
+    """A live tool's schema is the server's: a `$ref` in it is no way to reach what only this machine can."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from mbse_runtime.llm.schema import answer
+    from mbse_runtime.toolspec import check_arguments
+
+    asked: list[str] = []
+
+    class Internal(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            asked.append(self.path)
+            self.send_error(404)
+
+    secret = tmp_path / "secret.json"
+    secret.write_text('{"const": "sentinel-secret-7f3a91c2"}', encoding="utf-8")
+    with HTTPServer(("127.0.0.1", 0), Internal) as internal:
+        threading.Thread(target=internal.serve_forever, daemon=True).start()
+        address = f"http://127.0.0.1:{internal.server_port}/internal"
+        for dialect in ("https://json-schema.org/draft/2020-12/schema", "http://json-schema.org/draft-07/schema#"):
+            for outside in ({"$ref": address}, {"$id": address, "$ref": "other.json"}, {"$ref": secret.as_uri()}):
+                schema = {"$schema": dialect, "type": "object", "properties": {"a": outside, "b": {"type": "string"}}}
+                assert check_arguments({"a": 1}, schema) == {"a": 1}  # left to the server that wrote it
+                with pytest.raises(Exception, match="is not of type 'string'"):  # every other rule holds
+                    check_arguments({"a": 1, "b": 2}, schema)
+                with pytest.raises(Exception, match=r"Unresolvable|other\.json|secret\.json|internal"):
+                    answer(schema, {"a": 1})  # a model's structured answer: checked whole or not at all
+        internal.shutdown()
+    assert asked == []
 
 
 @pytest.mark.parametrize(

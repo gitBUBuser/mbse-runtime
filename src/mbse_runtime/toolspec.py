@@ -4,8 +4,11 @@ activities called as tools. LLM clients turn `parameters` into the provider's to
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import importlib
+import re
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 
@@ -82,12 +85,68 @@ class ToolSpec:
         return await self.run(args)
 
 
-def check_arguments(args: dict[str, Any] | None, parameters: dict[str, Any]) -> dict[str, Any]:
-    """A model's arguments to a tool, checked against the tool's `parameters` with `jsonschema` (Draft 2020-12, no
-    coercion) - the one check of `@tool` functions and activities called as tools. A mismatch raises
-    `jsonschema.ValidationError`; the tool loop reports it back to the model as the tool's failure. Returns a copy."""
+def check_arguments(args: dict[str, Any] | None, parameters: Mapping[str, Any]) -> dict[str, Any]:
+    """A model's arguments to a tool, checked against the tool's `parameters` with `jsonschema` (in the dialect the schema
+    names, `dialect`; no coercion) - the one check of `@tool` functions, MCP tools and activities called as tools. A
+    mismatch raises `jsonschema.ValidationError`; the tool loop reports it back to the model as the tool's failure. A
+    schema that is no JSON Schema raises `jsonschema.SchemaError`. Returns a copy."""
+    given = dict(args or {})
+    schema = dict(parameters)
+    validator = dialect(schema)
+    validator.check_schema(schema, format_checker=None)
+    best_match = importlib.import_module("jsonschema.exceptions").best_match
+    error: Exception | None = best_match(validator(schema, registry=registry()).iter_errors(given))
+    if error is not None:
+        raise error
+    return given
+
+
+def schema_problem(schema: Mapping[str, Any]) -> str | None:
+    """Why `schema` is not valid JSON Schema in its dialect; None when it is."""
     import jsonschema
 
-    given = dict(args or {})
-    jsonschema.validate(given, parameters, cls=jsonschema.Draft202012Validator)
-    return given
+    try:
+        dialect(schema).check_schema(dict(schema), format_checker=None)
+    except jsonschema.SchemaError as error:
+        return str(error.message)
+    return None
+
+
+def dialect(schema: Mapping[str, Any]) -> Any:
+    """The validator class for the JSON Schema dialect `$schema` names, from draft 4 on. A schema that names none is Draft
+    2020-12, as MCP says; so is one that names a dialect not known here."""
+    validators: Any = importlib.import_module("jsonschema.validators")
+    default = validators.Draft202012Validator
+    found = validators.validator_for(schema, default=default) if isinstance(schema.get("$schema"), str) else default
+    return _lenient(default if found is validators.Draft3Validator else found)
+
+
+def registry() -> Any:
+    """Where a validator finds what a `$ref` names: in the schema itself and in the JSON Schema drafts, nowhere else. A
+    tool's schema is outside data, and `jsonschema` left to its default fetches any address it names, a local file too."""
+    return importlib.import_module("referencing").Registry()
+
+
+_BY_PATTERN = ("pattern", "patternProperties", "additionalProperties", "unevaluatedProperties")  # the rules that match patterns
+_BY_REFERENCE = ("$ref", "$dynamicRef", "$recursiveRef", "unevaluatedItems")  # the rules that follow a reference
+
+
+@lru_cache(maxsize=8)
+def _lenient(validator: Any) -> Any:
+    """`validator` without the rules this host cannot read; the server that wrote them checks them. That is a pattern that is
+    no Python one (JSON Schema patterns are ECMA-262 regular expressions: `\\p{L}` is valid there), and a reference to
+    something outside the schema (`registry`)."""
+    unreadable = (re.error, importlib.import_module("referencing.exceptions").Unresolvable)
+
+    def lenient(rule: Any) -> Any:
+        def check(given: Any, value: Any, instance: Any, schema: Any) -> Iterator[Any]:
+            try:
+                yield from rule(given, value, instance, schema) or ()
+            except unreadable:
+                return
+
+        return check
+
+    validators: Any = importlib.import_module("jsonschema.validators")
+    rules = {name: validator.VALIDATORS[name] for name in (*_BY_PATTERN, *_BY_REFERENCE) if name in validator.VALIDATORS}
+    return validators.extend(validator, {name: lenient(rule) for name, rule in rules.items()})

@@ -8,7 +8,7 @@ raises (category `timeout`) instead of answering the default.
 
 A «call» step may name the step in `covered_by` with the answer it accepts: when the person's answer is that one, the step
 leaves a single-use record (`approvals.coverage`) for its place, which the covered call consumes before it is dispatched
-(llm/gate.py). Any other answer leaves none and clears an earlier one.
+(llm/gate.py). Any other answer leaves none and clears an earlier one; so does the default, which nobody gave.
 """
 
 from __future__ import annotations
@@ -51,14 +51,16 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         asked = question(state)
         stepio.inputs(question=asked, **{name: value for name, value in options.items() if name != "fail_on_timeout"})
         detail: dict[str, Any] = {}
+        given = False
         try:
-            answer = await approvals.ask(node_id, title, asked, **({"detail": detail} if stepio.recording() else {}), **options)
+            answer = await approvals.ask(node_id, title, asked, detail=detail, **options)
         finally:
+            given = detail.pop("defaulted", True) is False  # not said: nobody is known to have answered
+            coverage.clear(node_id)
             stepio.outputs(detail)  # who answered, from where, after how long; also when the question timed out
         stepio.outputs(answer=answer)
-        coverage.clear(node_id)
-        if accepted and isinstance(answer, str) and answer in accepted:
-            coverage.record(node_id)
+        if given and isinstance(answer, str) and answer in accepted:
+            coverage.record(node_id, answer)
         return keys_mod.write_entry(keys, key, answer)
 
     return approval

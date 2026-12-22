@@ -316,10 +316,14 @@ caught: it interrupts a shutdown that hangs (a sync step still running in its th
   loop, `tool_call.py` the one tool call, `gate.py` the tool approvals, `messages.py` messages as data, `handles.py`
   tool handles, `defaults.py` the call defaults, `trace.py` inner step events, `budget.py` the budgets and the
   concurrency limit.
-- **`mcp.py`**: the `McpManager`, sessions (`ServerConnection`: one owner task, `rpc` names the outcome of every call), the one decoded tool reply, a resource watcher's own server, and offline stubs that return the dry run's strings.
+- **`mcp.py`**: the `McpManager`, sessions (`ServerConnection`: one owner task, `rpc` names the outcome of every call), the one
+  listing of a server's tools (all pages, once per run), the one decoded tool reply, a resource watcher's own server, and
+  offline stubs that return the dry run's strings. `launch.py` builds the environment and headers a server is started or
+  reached with, `serverlog.py` cuts what its process prints into lines (bounded, scrubbed), `procguard.py` ends children
+  with the runtime, `interface.py` is a server's stored interface.
 - **`tools.py` / `toolspec.py`**: `@tool` and `ToolSpec`, the one shape of a tool the agent's tool loop calls (a `@tool`
   function, an activity called as a tool, an MCP tool, a scripted one). `toolspec.check_arguments` checks the model's
-  arguments against the tool's JSON Schema.
+  arguments against the tool's JSON Schema, in the dialect the schema names (`toolspec.dialect`).
 - **The dry run's parts** (it is this runtime offline): `offline.py` (the dry-run answers from `offline.json` and the
   scripted code / LLM / MCP; `compile_line` / `compile_entries` read a step's replies, `Offline.script_for` finds whose
   replies a model call takes), `clock.py` (the virtual clock: waits jump to the next timer), `debug.py` (breakpoints and

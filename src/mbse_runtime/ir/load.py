@@ -730,6 +730,8 @@ def _server(key: str, server: Mapping[str, Any], root: str) -> dict[str, Any]:
         connection = {"transport": "stdio", "command": sys.executable, "args": args, "launch_env": mcp.server_environment()}
     else:
         connection = {k: server[k] for k in ("transport", "command", "args", "url") if k in server}
+        if server.get("local_script"):  # started by `mcp.start_local_servers`, on our interpreter too
+            connection["launch_env"] = mcp.server_environment()
     connection.update({k: server[k] for k in ("env", "env_from", "headers_from", "timeouts", "interface") if k in server})
     return connection
 

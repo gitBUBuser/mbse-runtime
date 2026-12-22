@@ -94,8 +94,7 @@ def _build_call(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         return _nothing
     tool = node["tool"]
     title = node["title"]
-    covered_by = (node.get("covered_by") or {}).get("approval")
-    covering = next((n["title"] for a in load.model.get("activities", ()) for n in a.get("nodes", ()) if n["id"] == covered_by), None)
+    covered = _covering(node, load)
     if "server" in source:
         server = source["server"]
 
@@ -103,7 +102,7 @@ def _build_call(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
             given = {name: value(state) for name, value in arguments}
             stepio.inputs(server=server, tool=tool, arguments=given)
             spec = await mcp.direct_spec(server, tool)
-            result = await _gated(title, spec, given, (covered_by, covering))
+            result = await _gated(title, spec, given, covered)
             stepio.outputs(result=result)
             return keys_mod.write_entry(keys, key, result)
 
@@ -115,7 +114,7 @@ def _build_call(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     async def call_function(state: Mapping[str, Any]) -> dict[str, Any]:
         given = {name: value(state) for name, value in arguments}
         stepio.inputs(capability=source["capability"], tool=tool, arguments=given)
-        result = str(await _gated(title, spec, given, (covered_by, covering)))
+        result = str(await _gated(title, spec, given, covered))
         stepio.outputs(result=result)
         return keys_mod.write_entry(keys, key, result)
 
@@ -201,7 +200,17 @@ def capability_tool(capability: Mapping[str, Any], load: LoadContext) -> ToolSpe
 # --- helpers ---------------------------------------------------------------------------------------------------------
 
 
-async def _gated(title: str, spec: ToolSpec, args: dict[str, Any], covered: tuple[str | None, str | None]) -> Any:
+def _covering(node: Mapping[str, Any], load: LoadContext) -> tuple[tuple[str, str], str | None] | None:
+    """The approval step a call names (`covered_by`): its id with the answer the call accepts, and its title."""
+    named = node.get("covered_by")
+    if not named:
+        return None
+    approval = named["approval"]
+    title = next((n["title"] for a in load.model.get("activities", ()) for n in a.get("nodes", ()) if n["id"] == approval), None)
+    return (approval, str(named["accepted"])), title
+
+
+async def _gated(title: str, spec: ToolSpec, args: dict[str, Any], covered: tuple[tuple[str, str], str | None] | None) -> Any:
     """One direct call through the one gate (`llm.tool_call.invoke`), asked as the acting step; the verdict is reported."""
     from mbse_runtime import pipeline
     from mbse_runtime.llm import tool_call
@@ -212,13 +221,18 @@ async def _gated(title: str, spec: ToolSpec, args: dict[str, Any], covered: tupl
         stepio.note(arguments_checked=False)  # a name only: there was no schema to check them against
     try:
         return await tool_call.invoke(
-            context.runtime(), acting.title if acting is not None else title, spec, args, outcome, covered_by=covered[0]
+            context.runtime(),
+            acting.title if acting is not None else title,
+            spec,
+            args,
+            outcome,
+            covered_by=covered[0] if covered else None,
         )
     finally:
         verdict = outcome.get("approval")
         if verdict not in (None, "free"):  # a rule applied: the step says how the call got through (or not)
             stepio.outputs(approval=verdict)
-            pipeline.report(tool=spec.name, approval=verdict, covered_by=covered[1] if verdict == "covered" else None)
+            pipeline.report(tool=spec.name, approval=verdict, covered_by=covered[1] if covered and verdict == "covered" else None)
 
 
 async def _read(server: str, uri: str) -> str:

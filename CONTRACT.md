@@ -17,6 +17,8 @@ a run; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to set up, test and send a 
   opens no connection and reads no server secret (`tests/test_parity.py`).
 - **Resource addresses**: one rule fills a URI template and writes values as text, `text.py`, pinned by
   `tests/data/text_corpus.json`. A producer that previews or checks addresses follows the same corpus.
+- **Tool schemas**: `interface.check_schema` decides which schemas a stored interface may hold, pinned by
+  `tests/data/schema_corpus.json`. A producer that stores interfaces follows the same corpus, so what it accepts loads.
 
 ## Rules
 1. **The contract first.** Behave as `contracts/` says; a change of behaviour changes a case, with its rule named.
@@ -57,7 +59,7 @@ a run; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to set up, test and send a 
 | `approvals/` (broker, channels, console, tokens, audit), `webhooks`, `settings`, `hooks`, `logs` | the approval broker and channels, the HTTP server, `mbse.toml`, `<pkg>/hooks.py`, logging setup |
 | `runner`, `store` | `ActivityRunner`, `every`, `after`, `on_event`, `supervise`, `fire` command handlers (`fire_*`), run events; the state store |
 | `llm/`, `tools` | `LLMClient` + LiteLLM / Echo / Fake clients, the one model call (`engine`), the agent helpers, the tool loop, the one tool call (`tool_call`) and the tool gate, messages as data (`messages`), tool handles (`handles`), structured output, fallbacks, the call defaults (`defaults`), usage and budgets, the `@tool` decorator |
-| `mcp`, `interface`, `fastmcp` | MCP client sessions (one per server per run; a failure names its category and the server: `timeout` for a start or call that runs out of time, `tool` for the rest, `tool` for a direct call's `isError` reply), `load_mcp_tools`, `mcp_read_resource`, `mcp_get_prompt`, `mcp_call_tool`, offline stubs; helpers for generated FastMCP servers; a server's stored `interface` (tools with description and JSON Schemas, prompts, resources: checked against limits by `interface.check`, no schema may refer outside itself) is what a model is offered and what every call's arguments are checked against before the effect, and a live listing that differs gives one log warning per server per run |
+| `mcp`, `launch`, `serverlog`, `procguard`, `interface`, `fastmcp` | what a server is started or reached with (`launch`), its output line by line (`serverlog`), children that end with the runtime (`procguard`); MCP client sessions (one per server per run; a failure names its category and the server: `timeout` for a start or call that runs out of time, `tool` for the rest, `tool` for a direct call's `isError` reply), `load_mcp_tools`, `mcp_read_resource`, `mcp_get_prompt`, `mcp_call_tool`, offline stubs; helpers for generated FastMCP servers; a server's stored `interface` (tools with description and JSON Schemas, prompts, resources: checked against limits by `interface.check`, no schema may refer outside itself) is what a model is offered and what every call's arguments are checked against before the effect, and a live listing that differs gives one log warning per server per run |
 
 ## How the parts meet
 - **The runtime** (`runtime.Runtime`): one per program. It owns `config` (`RuntimeConfig`), `settings`, `events`
@@ -119,7 +121,7 @@ a run; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to set up, test and send a 
 - **Tools** (`toolspec.ToolSpec`): `@tool` functions, MCP tools and activity-tools all become `ToolSpec`s. A
   `list_tools` step lists them as an agent does (`handlers/toolset.py`) and writes them as tool handles: JSON values
   that only the run's `list_tools` steps make (`llm/handles.py`); an `llm_call` or `call_tool` step refuses a handle that
-  none made or that was changed. Every tool call, an agent's or a `call_tool` step's (with a handle or naming its server or capability), goes through `llm/tool_call.py: invoke` - argument check, `before_tool` hook, approval gate (a covered call reports `covered`), the call.
+  none made or that was changed. Every tool call, an agent's or a `call_tool` step's (with a handle or naming its server or capability), goes through `llm/tool_call.py: invoke` - argument check, `before_tool` hook, approval gate (a covered call reports `covered`; only an answer someone gave covers a call, never the question's default), the call.
 - **Model calls** (`llm/engine.py`): every model call goes through `engine.call` (budget, model chain, fallbacks, hooks,
   `llm_usage`). A client implements the two methods of `llm.protocol.LLMClient` with their parameters; the options of
   one call that they have no parameter for (`tool_choice`, `parallel_tool_calls`, `reasoning_effort`, `temperature`,

@@ -51,9 +51,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TextIO
 from urllib.parse import urlparse
 
-from mbse_runtime import context, launch, offline, procguard, stepio
+from mbse_runtime import context, launch, offline, procguard, serverlog, stepio
 from mbse_runtime import interface as stored_interface
-from mbse_runtime.toolspec import ToolErrorReply, ToolNotReviewed, ToolSpec, check_arguments, error_report
+from mbse_runtime.toolspec import ToolErrorReply, ToolNotReviewed, ToolSpec, check_arguments, error_report, schema_problem
 
 if TYPE_CHECKING:
     from mbse_runtime.clock import Clock
@@ -66,6 +66,8 @@ _OVERRIDABLE = ("command", "args", "url", "cwd")  # replaced whole by an mbse.to
 _DEPLOYMENT_TABLES = ("env", "headers", "headers_from")  # merged into the model's by an mbse.toml entry
 EMPTY_ERROR = "MCP tool returned an error with empty content."  # what a model is told of an error reply with no content
 OUTPUT_GRACE = 1.0  # seconds to wait for the last lines of a stdio server that has ended
+HTTP_READ = 300.0  # seconds an HTTP stream may be silent (the SDK's own default); a longer call timeout wins
+MAX_LISTING_PAGES = 1000  # pages of one tool listing: a server that never stops paging is an error, not a hang
 _LEASED: contextvars.ContextVar[Mapping[str, ServerConnection] | None] = contextvars.ContextVar("mbse_mcp_leased", default=None)
 
 
@@ -92,9 +94,13 @@ async def _shown_output(key: str, shown: Callable[[str], str]) -> AsyncGenerator
     source, sink = os.pipe()
 
     def forward() -> None:
-        with os.fdopen(source, encoding="utf-8", errors="replace") as lines:
-            for line in lines:
-                _write_output(key, shown(line.rstrip()))
+        lines = serverlog.Lines(shown)
+        with os.fdopen(source, "rb", buffering=0) as output:
+            while data := output.read(serverlog.CHUNK):
+                for line in lines.feed(data):
+                    _write_output(key, line)
+        for line in lines.end():
+            _write_output(key, line)
 
     reader = threading.Thread(target=forward, name=f"mcp-output-{key}", daemon=True)
     with os.fdopen(sink, "w", encoding="utf-8") as file:
@@ -148,14 +154,17 @@ class McpManager:
 
     def pump_output(self, key: str, process: asyncio.subprocess.Process) -> None:
         """Forwards the child's output (stdout and stderr, merged) to this process's stderr as `[mcp <key>] <line>`, with
-        every value that must not be shown left out."""
+        every value that must not be shown left out (`serverlog`)."""
         self._pumps.append(asyncio.create_task(self._forward(key, process), name=f"mcp-output-{key}"))
 
     async def _forward(self, key: str, process: asyncio.subprocess.Process) -> None:
         stream = process.stdout
-        while stream is not None and (line := await stream.readline()):
-            text = stepio.hide(line.decode("utf-8", "replace").rstrip(), stepio.hidden_values(self._rt))
-            _write_output(key, text)
+        lines = serverlog.Lines(lambda line: stepio.hide(line, stepio.hidden_values(self._rt)))
+        while stream is not None and (data := await stream.read(serverlog.CHUNK)):
+            for line in lines.feed(data):
+                _write_output(key, line)
+        for line in lines.end():
+            _write_output(key, line)
 
     async def stop_local_servers(self) -> None:
         """Stops any local HTTP MCP server processes started by `start_local_servers`."""
@@ -223,10 +232,11 @@ class McpManager:
 
     def hidden_values(self) -> list[str]:
         """What a report of a step never shows (`stepio`): the connection values of every server (command, arguments, URL,
-        working folder, header values, the mbse.toml layer) and every value read from a name. The description's own
-        `env` literals are not secrets and are not hidden."""
-        found = [value for connection in self.connections.values() for value in stepio.connection_values(connection)]
-        return [*found, *(value for value in self._secrets if len(value) >= stepio.MIN_HIDDEN)]
+        working folder, header values, the mbse.toml layer) and every value read from a name, with the parts that give
+        it away (`stepio.secret_texts`). The description's own `env` literals are not secrets and are not hidden. Called
+        from the reader threads of the servers' output too: it reads copies."""
+        found = [value for connection in list(self.connections.values()) for value in stepio.connection_values(connection)]
+        return [*found, *list(self._secrets)]
 
     def connection(self, server: str) -> dict[str, Any]:
         try:
@@ -249,7 +259,7 @@ class McpManager:
             result = launch.build(key, self.connection(key), self._rt.config.env, starts_script=starts_script)
         except launch.LaunchError as error:
             raise McpError(str(error)) from None
-        self._secrets.update(result.secrets)
+        self._secrets.update(text for secret in result.secrets for text in stepio.secret_texts(secret))
         return result
 
     def url_pinned(self, key: str) -> bool:
@@ -344,34 +354,53 @@ class ServerConnection:
         self._lock = asyncio.Lock()
         self._closing = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._ready: asyncio.Future[None] | None = None  # the start under way or done
+        self._start_by = 0.0  # when the start under way has taken too long (the loop's clock)
 
     async def ensure(self) -> Any:
+        """The session, opened by the first caller. A caller that is cancelled while the server starts leaves the start to
+        the next one (one process per session); a start nobody waits for any more is stopped by `close`."""
         async with self._lock:
             if self.session is not None:
                 return self.session
             if self.error is not None:  # not retried within this run
                 raise self._again()
-            if self._launcher is not None:
-                try:
-                    self._started_with = self._launcher()  # a name that is not set fails here, before anything starts
-                except McpError as exc:
-                    self.error = exc
-                    raise self._again() from exc
-            ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-            self._task = asyncio.create_task(self._own(ready), name=f"mcp-{self.key}")
+            ready = self._ready if self._ready is not None else self._start()
             try:
-                await asyncio.wait_for(asyncio.shield(ready), self.start_timeout)
+                await asyncio.wait_for(asyncio.shield(ready), max(0.0, self._start_by - asyncio.get_running_loop().time()))
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
                 self._closing.set()
                 if isinstance(exc, asyncio.TimeoutError):
                     self.error = McpTimeoutError(f"MCP server {self.key!r} failed to start: timed out after {self.start_timeout:g} s")
-                    self._task.cancel()  # the owner unwinds its contexts at once: the child is stopped, not waited for
+                    self._cancel_start()  # the owner unwinds its contexts at once: the child is stopped, not waited for
                 else:
                     self.error = McpError(f"MCP server {self.key!r} failed to start: {self._shown(exc)}")
                 raise self._again() from exc
+            if self.session is None:  # it started and ended before this caller came to it
+                raise self._again()
             return self.session
+
+    def _start(self) -> asyncio.Future[None]:
+        """Starts the owner task; the future says when the session is open (or why it is not)."""
+        if self._launcher is not None:
+            try:
+                self._started_with = self._launcher()  # a name that is not set fails here, before anything starts
+            except McpError as exc:
+                self.error = exc
+                raise self._again() from exc
+        loop = asyncio.get_running_loop()
+        self._ready = ready = loop.create_future()
+        ready.add_done_callback(lambda done: None if done.cancelled() else done.exception())  # its waiter may be cancelled
+        self._start_by = loop.time() + self.start_timeout
+        self._task = asyncio.create_task(self._own(ready), name=f"mcp-{self.key}")
+        return ready
+
+    def _cancel_start(self) -> None:
+        """Stops a start that is still under way."""
+        if self._task is not None and self._ready is not None and not self._ready.done():
+            self._task.cancel()
 
     def _ended(self) -> bool:
         return self._task is not None and self._task.done()
@@ -436,7 +465,7 @@ class ServerConnection:
             if not ready.done():
                 ready.set_exception(exc if isinstance(exc, Exception) else McpError(repr(exc)))
             elif not isinstance(exc, asyncio.CancelledError):
-                log.warning("MCP server %s ended with %r", self.key, exc)
+                log.warning("MCP server %s ended: %s", self.key, self._shown(exc))
         finally:
             self.session = None
             if self.error is None and not self._closing.is_set():
@@ -459,28 +488,39 @@ class ServerConnection:
         if kind == "sse":
             from mcp.client.sse import sse_client
 
-            read, write = await stack.enter_async_context(sse_client(conn["url"], headers=headers))
+            read, write = await stack.enter_async_context(
+                sse_client(conn["url"], headers=headers, timeout=self._patience, sse_read_timeout=max(HTTP_READ, self.call_timeout))
+            )
             return read, write
         if kind in ("streamable_http", "http"):
+            import httpx
             from mcp.client.streamable_http import streamable_http_client
             from mcp.shared._httpx_utils import create_mcp_http_client
 
-            http = await stack.enter_async_context(create_mcp_http_client(headers=headers))
+            waits = httpx.Timeout(self._patience, read=max(HTTP_READ, self.call_timeout))
+            http = await stack.enter_async_context(create_mcp_http_client(headers=headers, timeout=waits))
             read, write, _ = await stack.enter_async_context(streamable_http_client(conn["url"], http_client=http))
             return read, write
         raise McpError(f"MCP server {self.key!r}: unknown transport {kind!r}")
+
+    @property
+    def _patience(self) -> float:
+        """The HTTP client's own limit for connecting and sending: never shorter than the start and call timeouts, so
+        those are what ends a slow start or call, as a `timeout`."""
+        return max(self.start_timeout, self.call_timeout)
 
     async def close(self) -> None:
         self._closing.set()
         task = self._task
         if task is None:
             return
+        self._cancel_start()  # nobody waits for it any more
         try:
             await asyncio.wait_for(asyncio.shield(task), 10)
         except asyncio.TimeoutError:
             task.cancel()
         except (McpError, OSError, RuntimeError) as error:  # the owner logged its own end
-            log.debug("MCP server %s closed after error: %s", self.key, error)
+            log.debug("MCP server %s closed after error: %s", self.key, self._shown(error))
 
 
 class _RunServers:
@@ -625,22 +665,48 @@ async def _call(manager: McpManager, server: str, tool: str, arguments: dict[str
     return reply.text
 
 
+async def _listing(srv: ServerConnection) -> list[Any]:
+    """The tools the live server lists, all pages of them (a listing may come in parts: `nextCursor`), cached with the
+    connection: listed once per run."""
+    if srv.tools is None:
+        await srv.ensure()  # the SDK is imported
+        from mcp.types import PaginatedRequestParams
+
+        tools: list[Any] = []
+        cursor: str | None = None
+        seen: set[str] = set()
+        for _ in range(MAX_LISTING_PAGES):
+            params = PaginatedRequestParams(cursor=cursor) if cursor else None
+            page = await srv.rpc(lambda session, params=params: session.list_tools(params=params))
+            tools.extend(page.tools)
+            cursor = page.nextCursor
+            if not cursor or cursor in seen:  # the last page, or a server that starts over
+                break
+            seen.add(cursor)
+        else:
+            raise McpError(f"MCP server {srv.key!r}: its tool listing has more than {MAX_LISTING_PAGES} pages")
+        srv.tools = tools
+    return srv.tools
+
+
 def _spec(manager: McpManager, server: str, tool: Any) -> ToolSpec:
     parameters = dict(tool.inputSchema or {"type": "object", "properties": {}})
+    checkable = schema_problem(parameters) is None
 
     async def run(args: dict[str, Any]) -> str:
-        checked = check_arguments(args, parameters)
-        return await _call(manager, server, tool.name, checked)
+        return await _call(manager, server, tool.name, check_arguments(args, parameters) if checkable else args)
 
     annotations = tool.annotations.model_dump() if getattr(tool, "annotations", None) is not None else {}
     # a server's own annotations never overwrite what the runtime tags a tool with (`mbse_server`, `mbse_tool`, ...)
-    given = {name: value for name, value in annotations.items() if not name.startswith("mbse_")}
+    metadata = {name: value for name, value in annotations.items() if not name.startswith("mbse_")}
+    if not checkable:  # the server's schema is no JSON Schema: nothing here can check a call, the server does
+        metadata["mbse_args"] = "unchecked"
     return ToolSpec(
         name=tool.name,
         description=tool.description or "",
         parameters=parameters,
         run=run,
-        metadata={**given, "mbse_server": server},
+        metadata={**metadata, "mbse_server": server},
     )
 
 
@@ -656,14 +722,13 @@ async def load_mcp_tools(server_names: list[str]) -> list[ToolSpec]:
     specs: list[ToolSpec] = []
     for name in server_names:
         async with manager.use(name) as srv:
-            if srv.tools is None:  # cached per run
-                srv.tools = list((await srv.rpc(lambda session: session.list_tools())).tools)
+            listed = await _listing(srv)
             stored = manager.stored(name)
             if stored is None:
-                specs.extend(_spec(manager, name, tool) for tool in srv.tools)
+                specs.extend(_spec(manager, name, tool) for tool in listed)
                 continue
             # the stored interface is what a model is offered; the live listing only feeds the drift warning
-            manager.note_drift(name, stored, {t.name: t.inputSchema for t in srv.tools})
+            manager.note_drift(name, stored, {t.name: t.inputSchema for t in listed})
             specs.extend(_stored_spec(manager, name, stored, tool) for tool in stored.tools)
     return specs
 
@@ -729,7 +794,8 @@ async def direct_spec(server: str, tool: str) -> ToolSpec:
     the stored description and schema (the tool must be in it: `ToolNotReviewed` before anything runs), offline or live.
     Without one: the schema from the server's listing (live: listed once per run and cached with the connection), else a
     name only, which says its arguments cannot be checked (`metadata["mbse_args"] == "unchecked"`: a stub run, a server
-    that does not list the tool or whose listing failed). Running it is `mcp_call_tool`."""
+    that does not list the tool, lists it with a schema that is no JSON Schema, or whose listing failed). Running it is
+    `mcp_call_tool`."""
     manager = context.runtime().mcp
     stored = manager.stored(server)
     parameters: dict[str, Any] | None
@@ -757,25 +823,25 @@ async def _compare_listing(manager: McpManager, server: str, stored: stored_inte
     be listed is not a difference: the call itself will say what is wrong."""
     try:
         async with manager.use(server) as srv:
-            if srv.tools is None:  # cached per run
-                srv.tools = list((await srv.rpc(lambda session: session.list_tools())).tools)
-            listed = {t.name: t.inputSchema for t in srv.tools}
+            listed = {t.name: t.inputSchema for t in await _listing(srv)}
     except McpError:
         return
     manager.note_drift(server, stored, listed)
 
 
 async def _listed_schema(manager: McpManager, server: str, tool: str) -> dict[str, Any] | None:
-    """The input schema the live server lists for `tool`; None when it lists none, or listing failed (the call still goes)."""
+    """The input schema the live server lists for `tool`; None when it lists none, when it is no JSON Schema or when
+    listing failed (the call still goes)."""
     try:
         async with manager.use(server) as srv:
-            if srv.tools is None:  # cached per run
-                srv.tools = list((await srv.rpc(lambda session: session.list_tools())).tools)
-            listed = list(srv.tools)
+            listed = list(await _listing(srv))
     except McpError:
         return None
     found = next((t for t in listed if t.name == tool), None)
-    return dict(found.inputSchema or {"type": "object", "properties": {}}) if found is not None else None
+    if found is None:
+        return None
+    parameters = dict(found.inputSchema or {"type": "object", "properties": {}})
+    return parameters if schema_problem(parameters) is None else None
 
 
 async def mcp_get_prompt(server: str, name: str, arguments: dict[str, str]) -> str:

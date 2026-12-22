@@ -33,10 +33,14 @@
 # answer_base = "https://agent.example.com"  # public base of the answer link; default: this machine's local server
 
 # [mcp.servers.files]                        # overrides one MCP server of the model, by its key
-# command = "python"
+# command = "python"                         # a server that is started: another command, arguments, working folder
 # args = ["servers/files.py"]
-# url = "http://localhost:8000/mcp"          # instead of command: a streamable-HTTP server
-# env = { ROOT = "/data" }
+# cwd = "/srv/files"
+# url = "http://localhost:8000/mcp"          # a server that is reached by its URL: another address
+# env = { ROOT = "/data" }                   # variables it is started with, added to the model's
+# env_from = ["FILES_TOKEN"]                 # names of variables whose values it gets from this environment
+# headers_from = { Authorization = "FILES_AUTH" }   # header = the variable that holds its whole value
+# timeouts = { start_s = 60, call_s = 60 }   # seconds to wait for its start and for one call
 
 [log]
 # level = "INFO"                             # DEBUG, INFO, WARNING (default) or ERROR

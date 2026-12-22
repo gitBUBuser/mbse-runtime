@@ -103,12 +103,13 @@ async def invoke(
     args: dict[str, Any],
     outcome: dict[str, Any] | None = None,
     *,
-    covered_by: str | None = None,
+    covered_by: tuple[str, str] | None = None,
 ) -> Any:
     """The one call of a tool: its arguments checked (`toolspec.check_arguments`; a tool that says its arguments cannot
     be checked is not), the `before_tool` hook once, the gate, then the tool once. `outcome` gets the gate's verdict
     (`approval`). Raises `ToolBlocked` or `ToolDenied` when the hook or a person stopped the call (nothing ran), the
-    tool's own failure otherwise. `covered_by`: the id of the «approval» step the calling step names (llm/gate.py)."""
+    tool's own failure otherwise. `covered_by`: the «approval» step the calling step names, by its id, and the answer it
+    accepts (llm/gate.py)."""
     outcome = {} if outcome is None else outcome
     metadata = spec.metadata or {}
     server = metadata.get("mbse_server")

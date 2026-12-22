@@ -57,6 +57,7 @@ class _Pending:
         self.notifiers: list[asyncio.Task[Any]] = []
         self.started = time.monotonic()
         self.settled = False
+        self.defaulted = False  # nobody could answer: the default did
 
 
 class ApprovalBroker:
@@ -127,7 +128,8 @@ class ApprovalBroker:
             `default` (setting approvals.on_timeout = "default" | "fail" overrides).
         echo_answer: the tool gate's form of the MBSE_APPROVAL line (`[approval] <question> -> <answer>`).
         detail: filled with how it was settled, also when the ask raises: `effective_timeout` (model seconds, or null),
-            `timed_out`, and unless it timed out `answered_by`, `channel` and `waited` (seconds).
+            `timed_out`, unless it timed out `answered_by`, `channel` and `waited` (seconds), and `defaulted`: whether the
+            answer is the default because nobody gave one (a timeout, no channel, an MBSE_APPROVAL that is no option).
         MBSE_APPROVAL answers at once. With no channel able to answer and no timeout, `default` answers at once.
         Raises ApprovalTimeout (see above); cancelling the ask withdraws the request.
         """
@@ -147,12 +149,13 @@ class ApprovalBroker:
         )
 
         if detail is not None:
-            detail.update(effective_timeout=seconds, timed_out=False)
+            detail.update(effective_timeout=seconds, timed_out=False, defaulted=False)
         preset = rt.config.approval_preset
         if preset is not None:
+            answer, is_option = self._answer_from_environment(request, parse_answer(preset), echo_answer)
             if detail is not None:
-                detail.update(answered_by="MBSE_APPROVAL", channel="env", waited=0.0)
-            return self._answer_from_environment(request, parse_answer(preset), echo_answer)
+                detail.update(answered_by="MBSE_APPROVAL", channel="env", waited=0.0, defaulted=not is_option)
+            return answer
 
         sys.stderr.write(f"[approval] {name}: {question}\n")
         item = self._register_pending(request, names, fail)
@@ -163,6 +166,7 @@ class ApprovalBroker:
             raise
         if detail is not None:
             detail["timed_out"] = outcome["state"] == "expired"
+            detail["defaulted"] = item.defaulted or outcome["state"] == "expired"
             if outcome["state"] != "expired":
                 detail.update(
                     answered_by=outcome.get("by", ""), channel=outcome.get("channel", ""), waited=round(time.monotonic() - item.started, 3)
@@ -281,8 +285,9 @@ class ApprovalBroker:
         for task in item.tasks:
             task.cancel()
 
-    def _answer_from_environment(self, request: ApprovalRequest, value: Any, echo_answer: bool) -> Any:
-        """MBSE_APPROVAL answers every request at once, printing the same line the console prompt would."""
+    def _answer_from_environment(self, request: ApprovalRequest, value: Any, echo_answer: bool) -> tuple[Any, bool]:
+        """MBSE_APPROVAL answers every request at once, printing the same line the console prompt would. Returns the answer
+        and whether it is MBSE_APPROVAL's (False: that is not one of the options, so the default answered)."""
         self._audit.record(
             "approval_requested",
             request,
@@ -304,7 +309,7 @@ class ApprovalBroker:
         else:
             sys.stderr.write(f"[approval] {request.name}: {request.question}\n")
         self._audit.record("approval_answered", request, answer=value, by="MBSE_APPROVAL", channel="env", waited=0.0)
-        return value
+        return value, ok
 
     # --- answering -----------------------------------------------------------------------------------------------
 
@@ -405,6 +410,7 @@ class ApprovalBroker:
             sys.stderr.write("[approval] no console to ask on - answered None (set MBSE_APPROVAL)\n")
         else:
             sys.stderr.write(f"[approval] no console to ask on - answered {request.default!r}, the default (set MBSE_APPROVAL)\n")
+        item.defaulted = True
         self._settle(item, {"state": "answered", "answer": request.default, "by": "", "channel": "default"})
 
     def _expire(self, item: _Pending) -> None:

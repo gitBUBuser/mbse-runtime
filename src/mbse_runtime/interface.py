@@ -17,6 +17,9 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
+from urllib.parse import unquote
+
+from mbse_runtime.toolspec import schema_problem
 
 MAX_TOOLS = 1000
 MAX_PROMPTS = 500
@@ -29,6 +32,8 @@ MAX_SCHEMA_CHARS = 64 * 1024
 MAX_SCHEMA_DEPTH = 32
 MAX_TOTAL_CHARS = 4 * 1024 * 1024
 _REFERENCES = ("$ref", "$dynamicRef", "$recursiveRef")
+_DATA = ("enum", "const", "default", "examples", "example")  # keywords whose value is data, not a schema
+_BY_NAME = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies")  # {name: schema}
 _NAMED = 5  # names a drift warning lists per kind
 
 
@@ -49,12 +54,18 @@ def _depth(value: Any, level: int = 1) -> int:
 
 
 def _references(value: Any) -> Iterator[tuple[str, Any]]:
-    """Every `$ref`-like keyword in a schema with its value."""
+    """Every `$ref`-like keyword in a schema with its value: not a property that has such a name, nor text in data."""
     if isinstance(value, Mapping):
         for name, item in value.items():
+            if name in _DATA:
+                continue
             if name in _REFERENCES:
                 yield name, item
-            yield from _references(item)
+            elif name in _BY_NAME and isinstance(item, Mapping):
+                for schema in item.values():
+                    yield from _references(schema)
+            else:
+                yield from _references(item)
     elif isinstance(value, list):
         for item in value:
             yield from _references(item)
@@ -67,7 +78,7 @@ def _resolves(schema: Any, pointer: str) -> bool:
     if not pointer.startswith("#/"):
         return False
     node = schema
-    for raw in pointer[2:].split("/"):
+    for raw in unquote(pointer[2:]).split("/"):
         part = raw.replace("~1", "/").replace("~0", "~")
         if isinstance(node, Mapping) and part in node:
             node = node[part]
@@ -91,12 +102,8 @@ def check_schema(schema: Any, where: str) -> None:
             raise InterfaceError(f"{where}: {keyword} refers outside the schema (only references starting with # are allowed)")
         if not _resolves(schema, target):
             raise InterfaceError(f"{where}: {keyword} {target!r} names nothing inside the schema")
-    import jsonschema
-
-    try:
-        jsonschema.Draft202012Validator.check_schema(dict(schema))
-    except jsonschema.SchemaError as error:
-        raise InterfaceError(f"{where}: the schema is not valid JSON Schema: {error.message}") from None
+    if (problem := schema_problem(schema)) is not None:
+        raise InterfaceError(f"{where}: the schema is not valid JSON Schema: {problem}")
 
 
 def check(key: str, spec: Mapping[str, Any]) -> None:
@@ -148,7 +155,9 @@ class Interface:
         return str(self.tools[tool].get("description") or "")
 
     def annotations(self, tool: str) -> dict[str, Any]:
-        return dict(self.tools[tool].get("annotations") or {})
+        """The tool's annotations; a name the runtime tags a tool with (`mbse_server`, ...) is never one of them."""
+        given = self.tools[tool].get("annotations") or {}
+        return {name: value for name, value in given.items() if not name.startswith("mbse_")}
 
     def drift(self, listed: Mapping[str, Any]) -> str | None:
         """The one warning a live listing earns: tools the interface does not have (not offered), stored tools the server

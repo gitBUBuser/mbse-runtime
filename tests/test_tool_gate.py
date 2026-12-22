@@ -244,6 +244,8 @@ def with_answers(monkeypatch: pytest.MonkeyPatch, *answers: Any) -> tuple[list[d
 
     async def ask(*args: Any, **kwargs: Any) -> Any:
         asked_for.append({**dict(zip(("node", "name", "question"), args, strict=False)), **kwargs})
+        if "detail" in kwargs:
+            kwargs["detail"]["defaulted"] = not given  # with no answer left, the default answers
         return given.pop(0) if given else "deny"
 
     monkeypatch.setattr(current().approvals, "ask", ask)
@@ -280,18 +282,45 @@ def test_a_record_belongs_to_its_place_and_its_answer(monkeypatch: pytest.Monkey
     from mbse_runtime.context import PLACE, Place
 
     with in_run():
-        coverage.record("n_ask")
-        assert coverage.take("n_ask") and not coverage.take("n_ask")  # single use
+        coverage.record("n_ask", "yes")
+        assert not coverage.take("n_ask", "yes, all")  # a call that accepts another answer is not covered by this one
+        assert coverage.take("n_ask", "yes") and not coverage.take("n_ask", "yes")  # single use
         token = PLACE.set(Place(("loop#1",)))
         try:
-            coverage.record("n_ask")
+            coverage.record("n_ask", "yes")
             PLACE.set(Place(("loop#2",)))  # a new loop turn is another place: nothing covers it
-            assert not coverage.take("n_ask")
+            assert not coverage.take("n_ask", "yes")
             PLACE.set(Place(("loop#1",)))
             coverage.clear("n_ask")  # another answer at the same place withdraws it
-            assert not coverage.take("n_ask")
+            assert not coverage.take("n_ask", "yes")
         finally:
             PLACE.reset(token)
+
+
+@pytest.mark.parametrize(
+    ("timeout", "preset", "ran"),
+    [
+        (0.05, None, 0),  # time is up: the default answers
+        (None, None, 0),  # no channel can answer: the default answers
+        (None, "maybe", 0),  # MBSE_APPROVAL is not one of the options: the default answers
+        (None, "allow-once", 1),  # MBSE_APPROVAL is an answer someone gave
+    ],
+)
+def test_a_default_that_equals_the_accepted_answer_covers_nothing(
+    monkeypatch: pytest.MonkeyPatch, timeout: float | None, preset: str | None, ran: int
+):
+    if preset is not None:
+        monkeypatch.setenv("MBSE_APPROVAL", preset)
+    current().llm.configure_gate(tool_approvals={"cap_tool": ("always", (), "")})
+    steps = covered_steps("first")
+    steps[0].update(default={"value": "allow-once"}, options=["allow-once", "deny"], timeout=timeout)
+    code = FakeCode()
+    if ran:
+        play_steps(steps, {"session": "s"}, COVER_KEYS, code)
+    else:  # the call asks for itself, and nobody answers that either
+        with pytest.raises(ToolDenied):
+            play_steps(steps, {"session": "s"}, COVER_KEYS, code)
+    assert len(code.calls) == ran
 
 
 def test_a_denied_call_is_not_retried_and_an_allow_always_survives_a_failed_attempt(monkeypatch: pytest.MonkeyPatch):

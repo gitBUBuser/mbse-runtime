@@ -16,7 +16,7 @@ import sys
 log = logging.getLogger("mbse_runtime.procguard")
 
 SUPPORTED = sys.platform == "win32"
-"""Whether a child survives a killed runtime on this host: no (False) means orderly teardown only."""
+"""Whether this host ends a guarded child when the runtime is killed. False: only an orderly teardown stops it."""
 
 if sys.platform == "win32":
     from ctypes import wintypes

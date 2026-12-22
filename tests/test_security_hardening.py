@@ -324,8 +324,8 @@ def test_mcp_rpc_timeout_and_argument_validation(monkeypatch: pytest.MonkeyPatch
         )
 
         class FakeSession:
-            async def list_tools(self) -> Any:
-                return SimpleNamespace(tools=[tool])
+            async def list_tools(self, *, params: Any = None) -> Any:
+                return SimpleNamespace(tools=[tool], nextCursor=None)
 
             async def call_tool(self, _name: str, _args: dict[str, Any]) -> Any:
                 await asyncio.sleep(5)

@@ -150,8 +150,10 @@ class FakeAsk:
         self.answer = answer
         self.calls: list[tuple[str, str, str, dict[str, Any]]] = []
 
-    async def __call__(self, node_id: str, name: str, question: str, **kwargs: Any) -> Any:
+    async def __call__(self, node_id: str, name: str, question: str, *, detail: dict[str, Any] | None = None, **kwargs: Any) -> Any:
         self.calls.append((node_id, name, question, kwargs))
+        if detail is not None:
+            detail["defaulted"] = False
         return self.answer
 
 
@@ -537,7 +539,8 @@ def test_mcp_connections_are_built_for_the_runtimes_own_interpreter(monkeypatch)
     assert Path(workspace["args"][0]) == Path(manifest.root) / "servers" / "workspace_server.py"
     # the script imports mbse_runtime.fastmcp: it must find the runtime that started it
     assert Path(workspace["launch_env"]["PYTHONPATH"].split(os.pathsep)[0]) == Path(mcp.__file__).parent.parent
-    assert manifest.mcp["sensor"] == {"transport": "sse", "url": "http://127.0.0.1:8931/sse"}
+    # so does the script of a package server that is reached by its URL: the runtime starts it too
+    assert manifest.mcp["sensor"] == {"transport": "sse", "url": "http://127.0.0.1:8931/sse", "launch_env": workspace["launch_env"]}
     assert manifest.mcp["ext"] == {"transport": "stdio", "command": "npx", "args": ["-y", "pkg"]}
     assert manifest.mcp["remote"] == {"transport": "streamable_http", "url": "https://x/mcp"}
     assert len(manifest.before) == 1  # the SSE server with a local script

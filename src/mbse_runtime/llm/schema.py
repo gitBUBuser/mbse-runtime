@@ -17,6 +17,8 @@ import copy
 from collections.abc import Mapping
 from typing import Any
 
+from mbse_runtime.toolspec import registry
+
 _EMPTY = {"string": "", "integer": 0, "number": 0.0, "boolean": False, "array": [], "null": None}
 
 
@@ -120,7 +122,7 @@ def answer(schema: Mapping[str, Any], value: Any) -> dict[str, Any]:
     """A model's answer as the agent's fields: checked against `schema`, defaults filled in, unknown fields dropped."""
     import jsonschema
 
-    jsonschema.validate(value, schema, cls=jsonschema.Draft202012Validator)
+    jsonschema.validate(value, schema, cls=jsonschema.Draft202012Validator, registry=registry())
     if not isinstance(value, dict):
         raise jsonschema.ValidationError(f"{value!r} is not an object")
     return _filled(value, schema, schema)

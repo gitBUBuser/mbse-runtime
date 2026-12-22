@@ -91,13 +91,13 @@ async def tool_verdict(
     server: str | None = None,
     *,
     tool_id: str | None = None,
-    covered_by: str | None = None,
+    covered_by: tuple[str, str] | None = None,
 ) -> str:
     """How the gate decided a call (`tool_gate`'s arguments): "free" (no rule), "allowlist" (a glob matches),
     "remembered" (allowed always before), "once" or "always" (a person allowed it), "covered" (the approval step the call
     names answered it), "denied" (a person did not, or the question's default did). The tool loop reports it on the call's
     `node_finished` (`approval`)."""
-    covered = covered_by is not None and coverage.take(covered_by)
+    covered = covered_by is not None and coverage.take(*covered_by)
     tables = rt.llm.tables
     if tool_id:  # a capability: by its id, wherever it is served from
         server = None

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import os
 import socket
 import subprocess
@@ -15,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from mbse_runtime import Runtime, launch, procguard, stepio
+from mbse_runtime import Runtime, launch, procguard, serverlog, stepio
 from mbse_runtime import mcp as m
 from mbse_runtime.context import runtime as current
 
@@ -435,6 +436,89 @@ def test_a_local_child_gets_only_the_built_environment_and_its_output_is_forward
     err = "".join(seen) + capsys.readouterr().err
     assert SENTINEL not in err  # the child was given it, the forwarded line hides it
     assert "[mcp sensor] listener says [hidden] ambient=-" in err  # the ambient variable did not reach the child
+
+
+def test_a_package_server_reached_over_http_finds_the_runtime(rt: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Its script imports `mbse_runtime.fastmcp`, also where the runtime is only on the path of the process that starts it."""
+    load: Any = importlib.import_module("mbse_runtime.ir.load")
+    server = {"transport": "sse", "url": "http://127.0.0.1:9/sse", "local_script": "servers/feed.py", "env": {"LEVEL": "1"}}
+    rt.mcp.configure({"feed": load._server("feed", server, str(tmp_path))})
+    started = rt.mcp.resolve("feed", starts_script=True)
+    assert Path(started.env["PYTHONPATH"].split(os.pathsep)[0]) == Path(m.__file__).parent.parent
+    assert started.env["LEVEL"] == "1"
+
+
+def test_output_is_cut_into_lines_and_a_long_line_neither_stops_nor_fills_the_reader():
+    lines = serverlog.Lines(lambda line: line.replace(SENTINEL, "[hidden]"))
+    assert lines.feed(b"one\ntw") == ["one"] and lines.feed(b"o\r\n\n") == ["two", ""]
+    assert lines.feed(b"x" * 10_000_000) == []
+    (long,) = lines.feed(b"\n")
+    assert long == "x" * serverlog.LONG_LINE_SHOWN + serverlog.CUT
+    straddles = "y" * (serverlog.LONG_LINE_SHOWN - 4) + SENTINEL + "z" * serverlog.LINE_LIMIT
+    (cut,) = lines.feed(straddles.encode() + b"\n")
+    assert SENTINEL[:4] not in cut  # a value at the cut is hidden before the line is cut
+    assert lines.feed(b"last") == [] and lines.end() == ["last"] and lines.end() == []
+
+
+@pytest.mark.parametrize("transport", ["stdio", "sse"])
+def test_a_server_that_prints_very_long_lines_keeps_running(
+    rt: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], transport: str
+):
+    monkeypatch.setenv("MBSE_MCP", "live")
+    done = tmp_path / "done.txt"
+    port = free_port()
+    script = tmp_path / "chatty.py"
+    script.write_text(
+        textwrap.dedent(f"""
+        import socket, sys, time
+        listening = socket.create_server(("127.0.0.1", {port}))
+        for _ in range(8):
+            print("x" * 200_000, file=sys.stderr, flush=True)
+        open({str(done)!r}, "w").write("done")
+        time.sleep(60)
+        """),
+        encoding="utf-8",
+    )
+    connection = stdio(script) if transport == "stdio" else {"transport": "sse", "url": f"http://127.0.0.1:{port}/sse"}
+    rt.mcp.configure({"chatty": connection})
+
+    def wait() -> bool:
+        deadline = time.time() + 20
+        while time.time() < deadline and not done.exists():
+            time.sleep(0.05)
+        return done.exists()
+
+    async def scenario() -> bool:
+        server = rt.mcp.server("chatty")
+        starting = asyncio.create_task(server.ensure() if transport == "stdio" else m.start_local_servers(rt, {"chatty": str(script)}))
+        try:
+            return await asyncio.to_thread(wait)  # it got past every line: its output is read
+        finally:
+            starting.cancel()
+            await asyncio.gather(starting, return_exceptions=True)
+            await server.close()
+            await rt.mcp.stop_local_servers()
+
+    assert asyncio.run(scenario())
+    assert "[mcp chatty] xxxx" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("value", "printed", "shown"),
+    [
+        (f"Bearer {SENTINEL}", f"invalid token {SENTINEL}", "invalid token [hidden]"),
+        (f"Bearer {SENTINEL}", f"sent 'Bearer {SENTINEL}'", "sent '[hidden]'"),
+        (f"-----BEGIN KEY-----\n{SENTINEL}\n-----END KEY-----\n", f"read {SENTINEL}", "read [hidden]"),
+        ("a plain sentence with words", "words of a plain kind", "words of a plain kind"),  # not cut into words
+    ],
+)
+def test_the_parts_that_give_a_secret_away_are_hidden_too(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch, value: str, printed: str, shown: str
+):
+    monkeypatch.setenv("HOSTED_AUTH", value)
+    rt.mcp.configure({"h": {"transport": "sse", "url": "https://docs.example/sse", "headers_from": {"Authorization": "HOSTED_AUTH"}}})
+    rt.mcp.resolve("h")
+    assert stepio.hide(printed, rt.mcp.hidden_values()) == shown
 
 
 @pytest.mark.skipif(
