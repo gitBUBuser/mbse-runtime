@@ -27,7 +27,7 @@ from typing import Any, cast
 
 from mbse_runtime import context as run_context
 from mbse_runtime import handlers as handler_registry
-from mbse_runtime import mcp, stepio, usercode
+from mbse_runtime import interface, launch, mcp, stepio, usercode
 from mbse_runtime.graph import END, Activity, Catch, Control, Node, PatchBaseline, RequirementCheck, Retry, RouteFn, StepFn
 from mbse_runtime.handlers import LoadContext
 from mbse_runtime.handlers.llm_call import fallbacks as call_fallbacks
@@ -35,7 +35,7 @@ from mbse_runtime.handlers.llm_call import model_choice
 from mbse_runtime.handlers.tool_call import uses_handles
 from mbse_runtime.ir import regions as ir_regions
 from mbse_runtime.ir.code import code_provider
-from mbse_runtime.ir.text import PLACEHOLDER
+from mbse_runtime.ir.text import PLACEHOLDER, value_text
 from mbse_runtime.ir.values import Value, compile_value
 from mbse_runtime.keys import Key, init_order, table
 from mbse_runtime.llm.config import PROVIDER_FAILURES
@@ -145,6 +145,7 @@ def build(
     registry = handlers if handlers is not None else handler_registry.HandlerRegistry()
     model = resolve_values(model, folder)
     _reject_reserved_names(model)
+    _check_coverage(model)
     root = os.path.dirname(os.path.abspath(folder))  # the folder holding pyproject.toml, mbse.toml and servers/
     code = code_provider(package, scripted)
     built: dict[str, Activity] = {}
@@ -171,14 +172,16 @@ def build(
                 triggers=tuple(_trigger(t, activity, context) for t in activity["triggers"]),
             )
         )
+    tables = llm_tables(model)
     return Manifest(
         model["name"],
         tuple(plans),
         root=root,
         hooks=os.path.join(folder, "hooks.py"),
         package=package,
-        llm=llm_tables(model),
-        mcp={key: _server(server, root) for key, server in model["mcp"].items()},
+        llm=tables,
+        gate=None if tables is not None else gate_tables(model),
+        mcp={key: _server(key, server, root) for key, server in model["mcp"].items()},
         before=(*_local_servers(model, root), *_block_checks(model, expressions)),
         askers=_askers(model),
         signal_waits=_signal_waits(model),
@@ -703,22 +706,36 @@ def _resource_reader(capability_id: str, context: LoadContext) -> Callable[[Mapp
     params: list[str] = list(properties)
 
     def read(state: Mapping[str, Any]) -> Any:
-        return function(**{p: str(state.get(p, "")) for p in params})
+        return function(**{p: value_text(state.get(p, "")) for p in params})
 
     return read
 
 
-def _server(server: Mapping[str, Any], root: str) -> dict[str, Any]:
-    """An MCP connection for McpManager.configure: a package server runs on the runtime's own interpreter."""
+def _server(key: str, server: Mapping[str, Any], root: str) -> dict[str, Any]:
+    """An MCP connection for McpManager.configure: a package server runs on the runtime's own interpreter. Its launch
+    settings (`env`, `env_from`, `headers_from`, `timeouts`) travel as they are written: names are read only when the
+    server starts (`launch`). Its stored `interface` is checked here and travels with it."""
+    try:
+        launch.check(key, server)
+    except launch.LaunchError as error:
+        raise IrError(str(error)) from None
+    try:
+        interface.check(key, server)
+    except interface.InterfaceError as error:
+        raise IrError(str(error)) from None
+    connection: dict[str, Any]
     if "script" in server:
         # the script imports mbse_runtime.fastmcp: the interpreter is ours, and so is the runtime it must find
         args = [os.path.join(root, server["script"])]
-        return {"transport": "stdio", "command": sys.executable, "args": args, "env": mcp.server_environment()}
-    return {k: server[k] for k in ("transport", "command", "args", "url") if k in server}
+        connection = {"transport": "stdio", "command": sys.executable, "args": args, "launch_env": mcp.server_environment()}
+    else:
+        connection = {k: server[k] for k in ("transport", "command", "args", "url") if k in server}
+    connection.update({k: server[k] for k in ("env", "env_from", "headers_from", "timeouts", "interface") if k in server})
+    return connection
 
 
 def _local_servers(model: Mapping[str, Any], root: str) -> tuple[Callable[[], Any], ...]:
-    """What runs before the first run: the package's custom SSE servers start (MBSE_MCP=live), by `mcp.local_script`."""
+    """What runs before the first run: the package's custom HTTP servers (SSE or Streamable HTTP) start (MBSE_MCP=live), by `mcp.local_script`."""
     scripts = {key: os.path.join(root, server["local_script"]) for key, server in model["mcp"].items() if server.get("local_script")}
     if not scripts:
         return ()
@@ -735,17 +752,18 @@ def _steps(model: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
 
 
 def _askers(model: Mapping[str, Any]) -> tuple[str, ...]:
-    """Node ids whose pending questions the `fire` command can answer: approval steps, agents with a tool or server that asks, and `call_tool`
-    steps with a tool handle when any tool or server of the model asks (the handle is data: any of them may come)."""
+    """Node ids whose pending questions the `fire` command can answer: approval steps, agents with a tool or server that asks,
+    `call_tool` steps with a tool handle when any tool or server of the model asks (the handle is data: any of them may
+    come), and direct `call_tool` steps whose own tool has a rule that asks."""
     asking_tools = {c["id"] for c in model["capabilities"] if c.get("approval")}
     asking_servers = {key for key, s in model["mcp"].items() if s.get("approval") or s.get("tool_approvals")}
     found: list[str] = []
-    frames = _asking_frames(model, asking_tools or asking_servers)
+    frames = _asking_frames(model, bool(asking_tools or asking_servers), model)
     for node_id, _ in _frame_callers(model):
         if node_id in frames:
             found.append(node_id)  # the step an activity that acts as one step with a tool call acts as
     for node in _steps(model):
-        if node["kind"] == "approval" or (node["kind"] == "call_tool" and uses_handles(node) and (asking_tools or asking_servers)):
+        if node["kind"] == "approval" or (node["kind"] == "call_tool" and _asks(node, model, asking_tools, asking_servers)):
             found.append(node["id"])
             continue
         agents = (
@@ -763,13 +781,35 @@ def _askers(model: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _asking_frames(model: Mapping[str, Any], asks: Any) -> set[str]:
-    """The ids of the call steps (and call workers) whose activity acts as one step and reaches a `call_tool` step with
-    a tool handle (directly or through nested frames), when any tool or server of the model asks."""
-    if not asks:
-        return set()
+def _asks(node: Mapping[str, Any], model: Mapping[str, Any], asking_tools: set[str], asking_servers: set[str]) -> bool:
+    """Whether a `call_tool` step can ask a person: the handle form when any tool or server of the model asks; the direct
+    form when its own tool's rule does (a capability's, else the server's per-tool rule, else the server's)."""
+    if uses_handles(node):
+        return bool(asking_tools or asking_servers)
+    source = node.get("source")
+    if source is None:
+        return False
+    if "capability" in source:
+        return source["capability"] in asking_tools
+    server: Mapping[str, Any] = model["mcp"].get(source["server"]) or {}
+    per_tool: Mapping[str, Any] = server.get("tool_approvals") or {}
+    return bool(per_tool.get(node["tool"]) or server.get("approval"))
+
+
+def _asking_frames(model: Mapping[str, Any], asks: bool, whole: Mapping[str, Any]) -> set[str]:
+    """The ids of the call steps (and call workers) whose activity acts as one step and reaches a `call_tool` step that can
+    ask - one with a tool handle when any tool or server of the model asks (`asks`), or a direct one whose own tool does -
+    directly or through nested frames."""
+    asking_tools = {c["id"] for c in model["capabilities"] if c.get("approval")}
+    asking_servers = {key for key, s in model["mcp"].items() if s.get("approval") or s.get("tool_approvals")}
     frames = {a["id"]: a for a in model["activities"] if a.get("acts_as_one_step", False)}
-    asking = {aid for aid, a in frames.items() if any(n["kind"] == "call_tool" and uses_handles(n) for n in a["nodes"])}
+    asking = {
+        aid
+        for aid, a in frames.items()
+        if any(n["kind"] == "call_tool" and _asks(n, whole, asking_tools, asking_servers) for n in a["nodes"])
+    }
+    if not asking:
+        return set()
     while True:
         added = {
             aid
@@ -790,6 +830,21 @@ def _asking_frames(model: Mapping[str, Any], asks: Any) -> set[str]:
     return {found for step in _steps(model) for found in named(step)}
 
 
+def _check_coverage(model: Mapping[str, Any]) -> None:
+    """A `call_tool` step that names an approval step (`covered_by`) names an «approval» step of its own activity, and
+    is the direct form (a tool handle is data: the question cannot be shown to cover it)."""
+    for activity in model["activities"]:
+        kinds = {n["id"]: n["kind"] for n in activity["nodes"]}
+        for node in activity["nodes"]:
+            covered = node.get("covered_by") if node["kind"] == "call_tool" else None
+            if covered is None:
+                continue
+            if uses_handles(node):
+                raise IrError(f"{node['title']}: covered_by belongs to a call_tool step that names its tool, not one with a tool handle")
+            if kinds.get(covered["approval"]) != "approval":
+                raise IrError(f"{node['title']}: covered_by names {covered['approval']!r}, which is no approval step of the activity")
+
+
 def _signal_waits(model: Mapping[str, Any]) -> dict[str, str]:
     return {n["id"]: n["signal"] for n in _steps(model) if n["kind"] == "wait" and n["event"] == "signal"}
 
@@ -800,8 +855,9 @@ def llm_tables(model: Mapping[str, Any]) -> dict[str, Any] | None:
 
     Every table is keyed by id - agents (steps, team leads, agent workers) and `llm_call` steps by node id, with `titles`
     mapping each id to the title mbse.toml names it by; tool approvals and failing tools by capability id; server
-    approvals by server key (a server's id in the IR). The memory keys of the approvals map to whether the key appends.
-    An `llm_call` step's constant model and fallback models are its own, as an agent's are."""
+    approvals by server key (a server's id in the IR); a server's own per-tool approvals and failing tools by server
+    key, then tool name (the same tool name on two servers keeps two rules). The memory keys of the approvals map to
+    whether the key appends. An `llm_call` step's constant model and fallback models are its own, as an agent's are."""
     calls = [node for node in _steps(model) if node["kind"] == "llm_call"]
     handled = any(node["kind"] == "list_tools" or (node["kind"] == "call_tool" and uses_handles(node)) for node in _steps(model))
     if model["default_model"] is None and not calls and not handled:
@@ -815,33 +871,47 @@ def llm_tables(model: Mapping[str, Any]) -> dict[str, Any] | None:
     if fallbacks:
         tables["fallbacks"] = fallbacks
     tables.update(_call_settings(model))
+    tables.update(gate_tables(model) or {})
+    return tables
+
+
+def gate_tables(model: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The tool gate's tables (`LlmLayer.configure_gate`): the rules of the capabilities and servers (`tool_approvals`,
+    `server_approvals`, `server_tool_approvals`), the tools whose failure fails the step, and the approval memory keys
+    (to whether the key appends). None = the model has no rule and no such tool."""
+    tables: dict[str, Any] = {}
     tool_approvals = {c["id"]: _rule(c["approval"]) for c in model["capabilities"] if c.get("approval")}
-    for server in model["mcp"].values():
+    server_tool_approvals: dict[str, dict[str, tuple[str, tuple[str, ...], str]]] = {}
+    for key, server in model["mcp"].items():
         per_tool: Mapping[str, Mapping[str, Any]] = server.get("tool_approvals") or {}
-        for tool_name, rule in per_tool.items():
-            tool_approvals.setdefault(tool_name, _rule(rule))
+        if per_tool:
+            server_tool_approvals[key] = {tool_name: _rule(rule) for tool_name, rule in per_tool.items()}
     server_approvals = {key: _rule(s["approval"]) for key, s in model["mcp"].items() if s.get("approval")}
     if tool_approvals:
         tables["tool_approvals"] = tool_approvals
+    if server_tool_approvals:
+        tables["server_tool_approvals"] = server_tool_approvals
     if server_approvals:
         tables["server_approvals"] = server_approvals
-    failing = tuple(
-        dict.fromkeys(
-            [
-                *(c["id"] for c in model["capabilities"] if c.get("fails_step")),
-                *(tool_name for server in model["mcp"].values() for tool_name in (server.get("failing_tools") or ())),
-            ]
-        )
-    )
+    failing = tuple(c["id"] for c in model["capabilities"] if c.get("fails_step"))
+    server_failing = {key: tuple(dict.fromkeys(s["failing_tools"])) for key, s in model["mcp"].items() if s.get("failing_tools")}
     if failing:
         tables["failing_tools"] = failing
+    if server_failing:
+        tables["server_failing_tools"] = server_failing
     reducers = {k["name"]: k["reducer"] for activity in model["activities"] for k in activity["keys"]}
     memory = {
-        rule[2]: reducers[rule[2]] == "append" for rule in (*tool_approvals.values(), *server_approvals.values()) if rule[2] in reducers
+        rule[2]: reducers[rule[2]] == "append"
+        for rule in (
+            *tool_approvals.values(),
+            *server_approvals.values(),
+            *(rule for rules in server_tool_approvals.values() for rule in rules.values()),
+        )
+        if rule[2] in reducers
     }
     if memory:
         tables["memory_keys"] = memory
-    return tables
+    return tables or None
 
 
 def _models(

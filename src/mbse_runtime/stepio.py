@@ -137,7 +137,8 @@ def _environment_secrets() -> tuple[str, ...]:
 
 def connection_values(connection: Mapping[str, Any]) -> list[str]:
     """The texts of one MCP connection that must not be shown: its command, arguments, URL (and the parts of it that
-    carry a login), working folder, environment and header values."""
+    carry a login), working folder and header values, and the environment and headers of an mbse.toml entry. The
+    description's own `env` literals are not credentials and are not listed."""
     found: list[str] = []
 
     def add(value: Any) -> None:
@@ -152,8 +153,11 @@ def connection_values(connection: Mapping[str, Any]) -> list[str]:
     if isinstance(url, str):
         _url_parts(url, add)
     add(connection.get("cwd"))
-    for table in ("env", "headers"):
-        values = connection.get(table)
+    deployment = connection.get("deployment")
+    tables = [connection.get("headers")]  # header values may be credentials; the description's `env` literals are not
+    if isinstance(deployment, Mapping):  # mbse.toml's layer is the operator's: it may hold credentials
+        tables += [deployment.get("env"), deployment.get("headers")]
+    for values in tables:
         if isinstance(values, Mapping):
             for value in values.values():
                 add(value)

@@ -15,7 +15,8 @@ changed, fails the step.
 The call goes through `llm.tool_call.run`, as in an agent's tool loop: the `before_tool` hook, the approval gate (the
 question names the acting step; "allow always" is remembered in its update) and the tool. A tool that raises is
 reported to the model (`on_failure` "report_to_model", the default) or fails the step ("fail_step"; a tool of
-`failing_tools` fails it either way). An unknown tool, arguments that were not an object, a call the hook blocked or a
+`failing_tools` - an MCP tool by its server's list - fails it either way). A tool's own error result (an MCP `isError` reply)
+is told to the model as the result unless it fails the step, and a failure keeps its own category (`timeout` stays `timeout`). An unknown tool, arguments that were not an object, a call the hook blocked or a
 person denied are always reported: the tool did not run.
 
 Outputs (`results`): `result` (what the tool returned; null when it did not run or failed), `message` (the tool

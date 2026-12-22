@@ -203,7 +203,7 @@ check the model's arguments the same way, `toolspec.check_arguments` (`jsonschem
 coercion); `tools.py` writes a `@tool`'s schema from its type hints itself, so pydantic is not a runtime dependency (a
 pydantic model parameter still works when the user installed it: its `model_json_schema` / `model_validate` are used
 duck-typed). A tool failure, a mismatched argument too, goes back to the model as text, unless the tool is listed in
-`failing_tools`. MCP tools use one session per server per top-level run. An agent turn reports its tool listing, model calls, tool calls and round-exhaustion warning as frame-tagged inner events (`llm/trace.py`, `protocol/PROTOCOL.md` 3.5) without firing node hooks or holding at debug gates; the `llm_usage` of a model call inside one carries that inner step's `frame` and `path`.
+`failing_tools`. MCP tools use one session per server per top-level run. The tool gate and `failing_tools` are looked up per server (`server_tool_approvals`, `server_failing_tools`; a tool with a server never reads the bare-name tables), and the call text the gate allowlists and remembers names the server (`docs_fs/search query=x`). A tool's `isError` reply reaches the tool loop as a `ToolErrorReply`: the model is told its text, and it fails the step only under `fail_step` or the server's `failing_tools`; a direct Call Tool step always fails as `tool`. A timeout is `timeout`, an SDK or transport failure `tool` with the server named, a lost connection retires the server for the run, and a cancellation passes through (`mcp.py`). An agent turn reports its tool listing, model calls, tool calls and round-exhaustion warning as frame-tagged inner events (`llm/trace.py`, `protocol/PROTOCOL.md` 3.5) without firing node hooks or holding at debug gates; the `llm_usage` of a model call inside one carries that inner step's `frame` and `path`.
 
 The same parts are steps of their own, for a model that builds its agent from them:
 
@@ -316,7 +316,7 @@ caught: it interrupts a shutdown that hangs (a sync step still running in its th
   loop, `tool_call.py` the one tool call, `gate.py` the tool approvals, `messages.py` messages as data, `handles.py`
   tool handles, `defaults.py` the call defaults, `trace.py` inner step events, `budget.py` the budgets and the
   concurrency limit.
-- **`mcp.py`**: the `McpManager`, sessions, and offline stubs that return the dry run's strings.
+- **`mcp.py`**: the `McpManager`, sessions (`ServerConnection`: one owner task, `rpc` names the outcome of every call), the one decoded tool reply, a resource watcher's own server, and offline stubs that return the dry run's strings.
 - **`tools.py` / `toolspec.py`**: `@tool` and `ToolSpec`, the one shape of a tool the agent's tool loop calls (a `@tool`
   function, an activity called as a tool, an MCP tool, a scripted one). `toolspec.check_arguments` checks the model's
   arguments against the tool's JSON Schema.

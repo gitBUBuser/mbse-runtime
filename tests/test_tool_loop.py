@@ -189,7 +189,9 @@ def test_a_server_rule_applies_to_the_tools_of_that_server(asks):
 
 def test_a_tools_own_rule_comes_before_its_servers(asks):
     log, answers = asks
-    current().llm.configure(tool_approvals={"run": ("always", (), "")}, server_approvals={"exec": ("unknown", ("run*",), "")})
+    current().llm.configure(
+        server_tool_approvals={"exec": {"run": ("always", (), "")}}, server_approvals={"exec": ("unknown", ("run*",), "")}
+    )
     answers.append("yes")
     run(call_tool(current(), "A", {"run": tool_spec("run", mbse_server="exec")}, "run", {}))
     assert len(log) == 1
@@ -319,3 +321,66 @@ def test_a_team_workers_turn_honours_its_own_settings_and_the_lead_has_none():
     settings = current().llm.call_settings("n_w")
     assert (settings.max_tokens, settings.timeout, settings.strict) == (50, 7.5, True)
     assert current().llm.rounds_for("n_t") == 10 and current().llm.call_settings("n_t").max_tokens == 16000
+
+
+# --- one tool name on two servers: each call follows its own server's rules ------------------------------------------
+
+
+def two_servers(first: str):
+    """The tables of a model with two servers that both expose `run`: `ops` asks before every call and never fails the
+    step, `lab` is free and fails the step; `first` is the server the model lists first."""
+    from mbse_runtime.ir.load import llm_tables
+
+    ops = {"transport": "stdio", "tool_approvals": {"run": {"mode": "always", "allow": [], "memory_key": None}}}
+    lab = {"transport": "stdio", "failing_tools": ["run"]}
+    servers = {"ops": ops, "lab": lab} if first == "ops" else {"lab": lab, "ops": ops}
+    tables = llm_tables({"default_model": "m", "mcp": servers, "capabilities": [], "activities": []})
+    assert tables is not None
+    tables.pop("default_model")
+    current().llm.configure(**tables)
+
+
+@pytest.mark.parametrize("first", ["ops", "lab"])
+def test_one_tool_name_on_two_servers_keeps_two_rules(asks: Any, first: str):
+    log, answers = asks
+    two_servers(first)
+    answers.append("allow once")
+    ops = {"run": tool_spec("run", "ops out", mbse_server="ops")}
+    lab_error = ValueError("lab broke")
+    lab = {"run": tool_spec("run", lab_error, mbse_server="lab")}
+    assert run(call_tool(current(), "A", ops, "run", {})) == "ops out"  # asked once: ops' rule
+    assert len(log) == 1 and log[0]["question"].startswith("A wants to call ops/run")
+    with pytest.raises(ValueError) as failed:  # lab's rule: free, and it fails the step
+        run(call_tool(current(), "A", lab, "run", {}))
+    assert failed.value is lab_error and getattr(failed.value, "mbse_type", None) == "tool"
+    assert len(log) == 1  # lab never asked
+    ops_error = {"run": tool_spec("run", ValueError("ops broke"), mbse_server="ops")}
+    answers.append("allow once")
+    assert run(call_tool(current(), "A", ops_error, "run", {})) == "Tool 'run' failed: ops broke"  # ops does not fail the step
+
+
+def test_a_server_rule_remembers_its_calls_under_the_servers_key(asks: Any):
+    log, answers = asks
+    current().llm.configure(server_tool_approvals={"ops": {"run": ("unknown", (), "approved")}}, memory_keys={"approved": True})
+    answers.append("allow always")
+    with in_run() as node:
+        assert run(gate.tool_gate(current(), "A", "run", {"c": "x"}, "ops")) is True
+        assert node.extra == {"approved": ["ops/run c=x"]}  # the server key is part of what is remembered
+        assert run(gate.tool_gate(current(), "A", "run", {"c": "x"}, "ops")) is True
+    assert len(log) == 1
+    answers.append("deny")
+    with in_run({"approved": ["run c=x"]}):  # a text remembered before the prefix asks once more
+        assert run(gate.tool_gate(current(), "A", "run", {"c": "x"}, "ops")) is False
+    assert len(log) == 2
+
+
+def test_the_call_text_of_a_server_tool_has_the_server_key():
+    assert gate.call_text("search", {"query": "x"}, "docs_fs") == "docs_fs/search query=x"
+    assert gate.call_text("search", {"query": "x"}) == "search query=x"
+
+
+def test_a_tool_with_a_server_never_follows_a_bare_name_rule(asks: Any):
+    log, _ = asks
+    current().llm.configure(tool_approvals={"run": ("always", (), "")})  # a capability's (or older code's) rule by name
+    assert run(call_tool(current(), "A", {"run": tool_spec("run", "out", mbse_server="exec")}, "run", {})) == "out"
+    assert log == []

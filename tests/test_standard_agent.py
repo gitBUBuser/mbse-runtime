@@ -446,6 +446,22 @@ def test_the_body_sends_the_agent_steps_requests_byte_for_byte_in_a_live_run(tmp
     same_turn(legacy, decomposed)
 
 
+@pytest.mark.parametrize("fact", ["request", "result", "tool call", "verdict"])
+def test_the_comparison_fails_when_one_fact_of_the_turn_is_another(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fact: str):
+    legacy, decomposed = both(tmp_path, monkeypatch, MODES["tools"], live=False)
+    same_turn(legacy, decomposed)
+    if fact == "request":
+        decomposed.requests[-1] = decomposed.requests[-1].replace("in a calm tone", "in a loud tone")
+    elif fact == "result":
+        decomposed.final["summary"] += " Or 3."
+    elif fact == "tool call":
+        next(e for e in decomposed.events if e.get("node") == "call_tool")["args"] = {"q": "wasps"}
+    else:
+        next(e for e in decomposed.events if e["type"] == "requirement_checked")["satisfied"] = False
+    with pytest.raises(AssertionError):
+        same_turn(legacy, decomposed)
+
+
 def test_the_bodys_steps_report_what_crossed_their_boundary_where_the_loop_reports_its_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """`io` is not compared with the loop's (each reports from where it resolves): the body's steps carry their handlers'."""
     _, decomposed = both(tmp_path, monkeypatch, MODES["tools"], live=False)

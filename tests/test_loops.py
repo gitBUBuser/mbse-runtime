@@ -516,6 +516,31 @@ def test_a_parallel_body_that_may_write_a_plain_key_is_refused_naming_the_step_a
     assert "region Inner writes 'x'" in refused(ir_activity(step("merge"), step("pass", "n2"), regions=(loop,)))
 
 
+def test_a_direct_call_writes_only_the_memory_key_of_its_own_rule():
+    """An unruled call writes nothing beyond its result key; a ruled one may add to its own rule's memory key only (the
+    handle form and an agent may add to any); a per-tool rule without a key shadows its server's."""
+    model = {
+        **MODEL,
+        "mcp": {
+            "docs": {
+                "approval": {"mode": "always", "allow": [], "memory_key": "approved"},
+                "tool_approvals": {"quiet": {"mode": "always", "allow": []}},
+            },
+            "free": {},
+        },
+    }
+
+    def writes(source: dict[str, Any], tool: str) -> tuple[str, ...]:
+        call = step("call_tool", source=source, tool=tool, key="answer", arguments=[])
+        return ir_regions.WRITES["call_tool"](call, ir_regions.Writing.of(model)) or ()
+
+    assert writes({"capability": "cap_run"}, "x") == ("answer", "approved")
+    assert writes({"server": "docs"}, "search") == ("answer", "approved")
+    assert writes({"server": "docs"}, "quiet") == ("answer",)
+    assert writes({"server": "free"}, "search") == ("answer",)
+    assert writes({"capability": "cap_other"}, "x") == ("answer",)
+
+
 def test_a_parallel_body_whose_writes_the_model_does_not_tell_is_refused():
     assert "a code step in the state form" in refused(ir_activity(step("code", form="state")))
     assert "a team step" in refused(ir_activity(step("team")))

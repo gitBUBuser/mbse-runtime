@@ -246,7 +246,12 @@ def test_a_capability_function_step_reports_what_it_was_given_and_returned():
     }
 
 
-def test_an_mcp_step_reports_the_server_key_the_result_and_what_the_flattening_dropped(monkeypatch: pytest.MonkeyPatch, rt: Runtime):
+@pytest.mark.parametrize("is_error", [False, True])
+def test_an_mcp_step_reports_the_server_key_the_result_and_what_the_flattening_dropped(
+    monkeypatch: pytest.MonkeyPatch, rt: Runtime, is_error: bool
+):
+    from mbse_runtime import mcp
+
     rt.mcp.configure({"docs": {"transport": "stdio", "command": "never-started-command", "args": ["--token", "abcdefghijkl"]}})
     monkeypatch.setenv("MBSE_MCP", "live")
 
@@ -256,15 +261,21 @@ def test_an_mcp_step_reports_the_server_key_the_result_and_what_the_flattening_d
 
     class Result:
         content: ClassVar[list[Block]] = [Block("text", "found"), Block("image")]
-        isError = True
+        isError = is_error
 
     class Session:
         async def call_tool(self, tool: str, arguments: dict[str, Any]) -> Result:
             return Result()
 
+    class Server(mcp.ServerConnection):
+        async def ensure(self) -> Any:
+            return self.session
+
     class Use:
         async def __aenter__(self) -> Any:
-            return type("Server", (), {"session": Session(), "call_timeout": 5.0})()
+            server = Server("docs", {}, 5.0, call_timeout=5.0)
+            server.session = Session()
+            return server
 
         async def __aexit__(self, *exc: object) -> None:
             return None
@@ -281,7 +292,9 @@ def test_an_mcp_step_reports_the_server_key_the_result_and_what_the_flattening_d
     )
     reported = io_of(finish(node, key_names=("out",)))
     assert reported["inputs"] == {"server": "docs", "tool": "search", "arguments": {"q": "bees"}}  # the instance key, no connection field
-    assert reported["outputs"] == {"result": "found\n[image]", "is_error": True, "content_kinds": ["text", "image"], "lossy": True}
+    seen = {"is_error": is_error, "content_kinds": ["text", "image"], "lossy": True, "arguments_checked": False}  # the fake lists no tools
+    # an error reply fails the step (nothing was produced); the facts are reported either way
+    assert reported["outputs"] == (seen if is_error else {"result": "found\n[image]", **seen})
 
 
 # --- routes, failure, caps, secrets ----------------------------------------------------------------------------------

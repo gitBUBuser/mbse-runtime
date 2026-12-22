@@ -934,7 +934,48 @@
         },
         "local_script": {
           "type": "string",
-          "description": "A custom server on SSE that the runtime starts in a live MCP run (servers/<f>.py)."
+          "description": "A custom server on an HTTP transport (SSE or Streamable HTTP) that the runtime starts in a live MCP run (servers/<f>.py), unless mbse.toml sets the server's url (then a listener there is used)."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Environment variables of the server's process: literal values, never secrets, sent as written (stdio and local servers)."
+        },
+        "env_from": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "uniqueItems": true,
+          "description": "Names of environment variables of the runtime whose values the server's process gets; a name that is not set fails the start before anything runs. The name denotes the entire value."
+        },
+        "headers_from": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "description": "Request headers of an HTTP server: header name -> the name of an environment variable that holds the entire header value (for a bearer token, 'Bearer <token>'). Header names compare without case."
+        },
+        "timeouts": {
+          "type": "object",
+          "properties": {
+            "start_s": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "description": "Seconds the server may take to start or connect."
+            },
+            "call_s": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "description": "Seconds a single request to the server may take."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Per server timeouts; an mbse.toml value wins, then these, then MBSE_MCP_START_TIMEOUT / MBSE_MCP_TIMEOUT, then 60."
         },
         "approval": {
           "oneOf": [
@@ -953,6 +994,9 @@
           },
           "description": "Tool names it exposes (offline answers, approvals)."
         },
+        "interface": {
+          "$ref": "#/$defs/McpInterface"
+        },
         "tool_approvals": {
           "type": "object",
           "additionalProperties": {
@@ -970,6 +1014,187 @@
       },
       "required": [
         "transport"
+      ],
+      "additionalProperties": false
+    },
+    "McpInterface": {
+      "type": "object",
+      "description": "What a server offers, as a person reviewed it (the stored result of listing its tools, prompts and resources). With it the model is offered exactly these tools with these descriptions and schemas, and every call's arguments are checked against the stored schema before the call; an empty tools list offers none. Its content is data from outside: size and nesting are limited and a schema may refer only to itself ($ref starting with #).",
+      "properties": {
+        "tools": {
+          "type": "array",
+          "maxItems": 1000,
+          "items": {
+            "$ref": "#/$defs/McpInterfaceTool"
+          }
+        },
+        "prompts": {
+          "type": "array",
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/$defs/McpInterfacePrompt"
+          }
+        },
+        "resources": {
+          "type": "array",
+          "maxItems": 2000,
+          "items": {
+            "$ref": "#/$defs/McpInterfaceResource"
+          }
+        },
+        "resource_templates": {
+          "type": "array",
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/$defs/McpInterfaceTemplate"
+          }
+        }
+      },
+      "required": [
+        "tools"
+      ],
+      "additionalProperties": false
+    },
+    "McpInterfaceTool": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 16384
+        },
+        "parameters": {
+          "type": "object",
+          "description": "The input schema (JSON Schema 2020-12, an object schema)."
+        },
+        "output_schema": {
+          "type": "object",
+          "description": "The output schema the server declares (stored; not used to check results yet)."
+        },
+        "annotations": {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "string"
+            },
+            "readOnlyHint": {
+              "type": "boolean"
+            },
+            "destructiveHint": {
+              "type": "boolean"
+            },
+            "idempotentHint": {
+              "type": "boolean"
+            },
+            "openWorldHint": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "description": "What the server says about the tool. Hints are untrusted: they never relax an approval, an authorization or a retry."
+        }
+      },
+      "required": [
+        "name",
+        "parameters"
+      ],
+      "additionalProperties": false
+    },
+    "McpInterfacePrompt": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 16384
+        },
+        "arguments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "description": {
+                "type": "string",
+                "maxLength": 16384
+              },
+              "required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "McpInterfaceResource": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 16384
+        },
+        "mime_type": {
+          "type": "string",
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "McpInterfaceTemplate": {
+      "type": "object",
+      "properties": {
+        "uri_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 16384
+        },
+        "mime_type": {
+          "type": "string",
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "uri_template"
       ],
       "additionalProperties": false
     },
@@ -2236,6 +2461,26 @@
       ],
       "additionalProperties": false
     },
+    "ApprovalCoverage": {
+      "type": "object",
+      "description": "The «approval» step whose affirmative answer covers a call: the call skips only its own tool-rule question when that step answered it with the accepted text (a single-use record for the same frame and loop turn).",
+      "properties": {
+        "approval": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The id of an approval step of the same activity."
+        },
+        "accepted": {
+          "type": "string",
+          "description": "The answer that covers the call (compared with the answer as text, exactly)."
+        }
+      },
+      "required": [
+        "approval",
+        "accepted"
+      ],
+      "additionalProperties": false
+    },
     "CallToolNode": {
       "type": "object",
       "description": "«call»: calls a tool without an LLM. With a tool handle (call or handle set), one call of a tool a list_tools step offered, as an agent's tool loop makes it: source, tool and key are then null, \"\" and null, and arguments is empty with call (the loader checks the form).",
@@ -2372,6 +2617,10 @@
             "wait"
           ],
           "description": "What the call does outside the run, when the model declares it (otherwise the capability's, then the kind's own effect applies). Written only when declared."
+        },
+        "covered_by": {
+          "$ref": "#/$defs/ApprovalCoverage",
+          "description": "Approved by: an approval step of the activity whose accepted answer covers this call's tool-rule question, once. Only a call that names its tool (not one with a tool handle). Written only when set."
         }
       },
       "required": [

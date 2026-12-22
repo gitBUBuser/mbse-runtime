@@ -35,6 +35,11 @@ def boom() -> str:
     """Always fails."""
     raise ValueError("kaput")
 
+@app.tool()
+def die() -> str:
+    """Ends the server process before it answers."""
+    os._exit(3)
+
 @app.resource("memo://note")
 def note() -> str:
     return open(os.environ["NOTE_FILE"]).read()
@@ -231,11 +236,52 @@ def test_a_models_mcp_tools_go_live_only_under_the_mcp_switch(
 
 
 def test_is_error_result_comes_back_as_text(server):
+    """What a model is told of an `isError` reply: its text, as the tool's result."""
+    from mbse_runtime.llm.tool_call import call_tool
+
     async def body():
-        text = await m.mcp_call_tool("demo", "boom", {})
-        assert "kaput" in text
+        offered = {t.name: t for t in await m.load_mcp_tools(["demo"])}
+        outcome: dict[str, Any] = {}
+        text = await call_tool(current(), "Agent", offered, "boom", {}, outcome)
+        assert "kaput" in text and "failed" not in text and outcome == {"approval": "free"}
 
     in_run(body)
+
+
+def test_the_same_is_error_reply_fails_a_direct_call_as_tool_and_the_server_rule_escalates_it(server: Any):
+    from mbse_runtime.llm.tool_call import call_tool
+
+    async def body():
+        with pytest.raises(m.McpError, match="boom") as direct:
+            await m.mcp_call_tool("demo", "boom", {})
+        assert failures.category(direct.value, "llm") == "tool" and "kaput" in str(direct.value)
+        offered = {t.name: t for t in await m.load_mcp_tools(["demo"])}
+        current().llm.configure(server_failing_tools={"demo": ["boom"]})
+        with pytest.raises(m.McpToolError) as escalated:
+            await call_tool(current(), "Agent", offered, "boom", {})
+        assert (getattr(escalated.value, "mbse_type", None), getattr(escalated.value, "mbse_step", None)) == ("tool", "Agent")
+
+    in_run(body)
+
+
+def test_a_lost_connection_is_named_and_the_next_run_starts_a_fresh_server(server: Any):
+    async def body():
+        with pytest.raises(m.McpError) as first:  # the server ends while it answers
+            await m.mcp_call_tool("demo", "die", {})
+        assert "demo" in str(first.value) and "stopped: connection lost" in str(first.value)
+        assert failures.category(first.value, "llm") == "tool"
+        with pytest.raises(m.McpError, match="stopped: connection lost") as again:  # retired for this run: no new process
+            await m.mcp_read_resource("demo", "memo://note")
+        assert failures.category(again.value, "llm") == "tool"
+
+    in_run(body)
+    assert server.count() == 1
+
+    async def next_run():
+        return await m.mcp_call_tool("demo", "add", {"a": 1, "b": 2})
+
+    assert in_run(next_run) == "3 (call 1)"
+    assert server.count() == 2
 
 
 def test_non_text_blocks_and_empty_errors():
@@ -243,8 +289,8 @@ def test_non_text_blocks_and_empty_errors():
 
     image = types.ImageContent(type="image", data="AAAA", mimeType="image/png")
     text = types.TextContent(type="text", text="hi")
-    assert m._result_text(types.CallToolResult(content=[text, image])) == "hi\n[image image/png]"
-    assert m._result_text(types.CallToolResult(content=[], isError=True)) == "MCP tool returned an error with empty content."
+    assert m.result_text(types.CallToolResult(content=[text, image])) == "hi\n[image image/png]"
+    assert m.result_text(types.CallToolResult(content=[], isError=True)) == "MCP tool returned an error with empty content."
 
 
 def test_prompt_text_shaping(server):
@@ -268,6 +314,22 @@ def test_a_server_that_fails_to_start_raises_once_and_is_not_retried(tmp_path, m
                 await m.mcp_read_resource("bad", "memo://x")
             assert failures.category(info.value, "llm") == "tool"  # a tool failure even under an agent step
             assert "bad" in str(info.value)
+
+    in_run(body)
+
+
+def test_a_server_that_does_not_start_in_time_fails_as_timeout(tmp_path: Any, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MBSE_MCP", "live")
+    monkeypatch.setenv("MBSE_MCP_START_TIMEOUT", "0.5")
+    script = tmp_path / "slow.py"
+    script.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+    current().mcp.configure({"slow": {"transport": "stdio", "command": sys.executable, "args": [str(script)]}})
+
+    async def body():
+        with pytest.raises(m.McpError, match=r"timed out after 0\.5 s") as failed:
+            await m.mcp_read_resource("slow", "memo://x")
+        assert failures.category(failed.value, "llm") == "timeout" and "slow" in str(failed.value)
+        assert not failures.catches(failed.value, "llm", ["tool"])
 
     in_run(body)
 
@@ -360,6 +422,53 @@ def test_resource_trigger_polls_when_subscriptions_are_unsupported(server, monke
     asyncio.run(body())
 
 
+def test_a_polling_watcher_on_stdio_starts_one_process(server: Any, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MBSE_TIME_SCALE", "0.05")
+
+    async def read() -> str:  # what the program's resource trigger reads with
+        return await m.mcp_read_resource("demo", "memo://note")
+
+    async def body():
+        events: asyncio.Queue[str] = asyncio.Queue()
+        task = asyncio.create_task(m.subscribe_resource(current(), "demo", "memo://note", read, events))
+        for i in range(3):  # three changes = at least three polls after the subscription was refused
+            for n in range(400):
+                server.write_note(f"v{i}-{n}")
+                try:
+                    got = await asyncio.wait_for(events.get(), 0.1)
+                except asyncio.TimeoutError:
+                    continue
+                assert got.startswith(f"v{i}-")
+                break
+            else:
+                pytest.fail("the watcher never saw the change")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(body())
+    assert server.count() == 1
+
+
+def test_a_watcher_whose_read_fails_reports_it_once_and_closes_its_server(server: Any, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MBSE_TIME_SCALE", "0.05")
+    reads: list[int] = []
+
+    async def read() -> str:
+        reads.append(1)
+        if len(reads) > 2:
+            raise m.McpError("the read failed")
+        return "same"
+
+    async def body():
+        with pytest.raises(m.McpError, match="the read failed"):
+            await m.subscribe_resource(current(), "demo", "memo://note", read, asyncio.Queue[str]())
+
+    asyncio.run(body())
+    assert len(reads) == 3  # ended at the first failure: no read after it
+    assert server.count() == 1
+
+
 def test_resource_trigger_offline_polls(monkeypatch):
     monkeypatch.delenv("MBSE_MCP", raising=False)
     monkeypatch.setenv("MBSE_TIME_SCALE", "0.05")
@@ -434,3 +543,118 @@ def test_network_transports(tmp_path, monkeypatch, transport, mode, path):
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
+
+# ---------------------------------------------------------------- a stored interface
+
+ADD_SCHEMA = {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["a", "b"]}
+
+
+def _stored(*, with_add: bool = True, schema: dict[str, Any] | None = None) -> dict[str, Any]:
+    tools = [{"name": "add", "description": "Stored add", "parameters": schema or ADD_SCHEMA}] if with_add else []
+    tools.append({"name": "ghost", "description": "Stored only", "parameters": {"type": "object", "properties": {}}})
+    return {"tools": tools if with_add else []}
+
+
+def _configure_stored(server: Any, interface: dict[str, Any]) -> None:
+    connection = dict(current().mcp.connection("demo"))
+    connection["interface"] = interface
+    current().mcp.configure({"demo": connection})
+
+
+def test_a_stored_interface_is_what_a_model_is_offered_and_checks_arguments_before_the_effect(
+    server: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    from mbse_runtime.llm import tool_call
+
+    _configure_stored(server, _stored())
+
+    async def body() -> None:
+        tools = {t.name: t for t in await m.load_mcp_tools(["demo"])}
+        assert list(tools) == ["add", "ghost"]  # the stored tools only: the live boom and die are not offered
+        assert tools["add"].description == "Stored add"
+        assert "mbse_args" not in (tools["add"].metadata or {})
+        for wrong in ({"a": "3", "b": 2}, {"a": 1}):  # no coercion, a required name missing
+            with pytest.raises(Exception, match=r"is not of type 'integer'|required property"):
+                await tool_call.invoke(current(), "step", tools["add"], wrong)
+        # the server saw none of them: its first call is still call 1
+        assert await tool_call.invoke(current(), "step", tools["add"], {"a": 2, "b": 3}) == "5 (call 1)"
+        await m.load_mcp_tools(["demo"])  # compared once per run
+
+    in_run(body)
+    warnings = [r.getMessage() for r in caplog.records if r.name == "mbse_runtime.mcp" and "stored interface" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "boom" in warnings[0] and "ghost" in warnings[0] and "Fetch from server" in warnings[0]
+    assert "a, b" not in warnings[0]  # the schema of add equals the stored one: not reported
+
+
+def test_a_changed_live_schema_is_a_warning_and_the_stored_schema_stays(server: Any, caplog: pytest.LogCaptureFixture) -> None:
+    _configure_stored(server, _stored(schema={"type": "object", "properties": {"a": {"type": "string"}}}))
+    tools = {t.name: t for t in in_run(lambda: m.load_mcp_tools(["demo"]))}
+    assert tools["add"].parameters["properties"] == {"a": {"type": "string"}}
+    message = next(r.getMessage() for r in caplog.records if "stored interface" in r.getMessage() or "differs" in r.getMessage())
+    assert "the schema of add differs from the stored one" in message and "Fetch from server" in message
+
+
+def test_an_empty_stored_tool_list_offers_zero_tools_and_an_unlisted_direct_call_fails_first(server: Any) -> None:
+    _configure_stored(server, {"tools": []})
+    assert in_run(lambda: m.load_mcp_tools(["demo"])) == []
+    with pytest.raises(Exception, match="not in the stored interface of MCP server 'demo'") as raised:
+        in_run(lambda: m.direct_spec("demo", "add"))
+    assert getattr(raised.value, "mbse_category", None) == "tool" and getattr(raised.value, "mbse_retry", True) is False
+
+
+def test_offline_stubs_of_a_stored_interface_carry_its_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mbse_runtime.llm import tool_call
+
+    monkeypatch.delenv("MBSE_MCP", raising=False)
+    monkeypatch.delenv("MBSE_LLM", raising=False)
+    current().mcp.configure({"demo": {"transport": "stdio", "command": "x", "interface": _stored()}})
+
+    async def body() -> None:
+        tools = {t.name: t for t in await m.load_mcp_tools(["demo"])}
+        assert tools["add"].parameters == ADD_SCHEMA and tools["add"].description == "Stored add"
+        with pytest.raises(Exception, match="is not of type 'integer'"):
+            await tool_call.invoke(current(), "step", tools["add"], {"a": "x", "b": 1})
+        assert await tool_call.invoke(current(), "step", tools["add"], {"a": 1, "b": 1}) == "[call add]"
+        direct = await m.direct_spec("demo", "add")
+        assert direct.parameters == ADD_SCHEMA and "mbse_args" not in (direct.metadata or {})
+        with pytest.raises(Exception, match="not in the stored interface"):
+            await m.direct_spec("demo", "other")
+
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize(
+    ("schema", "problem"),
+    [
+        ({"$ref": "https://example.invalid/schema.json"}, "refers outside the schema"),
+        ({"type": "object", "properties": {"a": {"$ref": "other.json#/x"}}}, "refers outside the schema"),
+        ({"type": "object", "properties": {"a": {"$ref": "#/$defs/missing"}}}, "names nothing inside"),
+        ({"type": "object", "properties": {"a": {"type": "no-such-type"}}}, "not valid JSON Schema"),
+        ({"type": "object", "description": "x" * 70_000}, "larger than"),
+    ],
+)
+def test_a_stored_schema_that_leaves_itself_or_breaks_a_limit_is_refused(schema: dict[str, Any], problem: str) -> None:
+    from mbse_runtime import interface
+
+    with pytest.raises(interface.InterfaceError, match=problem):
+        interface.check("demo", {"interface": {"tools": [{"name": "t", "parameters": schema}]}})
+    deep: dict[str, Any] = {"type": "object"}
+    for _ in range(40):
+        deep = {"type": "object", "properties": {"x": deep}}
+    with pytest.raises(interface.InterfaceError, match="nested deeper"):
+        interface.check("demo", {"interface": {"tools": [{"name": "t", "parameters": deep}]}})
+    interface.check(
+        "demo",
+        {
+            "interface": {
+                "tools": [
+                    {
+                        "name": "t",
+                        "parameters": {"type": "object", "$defs": {"a": {"type": "string"}}, "properties": {"x": {"$ref": "#/$defs/a"}}},
+                    }
+                ]
+            }
+        },
+    )

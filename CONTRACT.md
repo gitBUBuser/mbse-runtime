@@ -13,7 +13,10 @@ a run; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to set up, test and send a 
   `tests/fixtures/ir/tool_calls` is a hand-written model of the model-call steps (`list_tools`, `llm_call`, `call_tool`
   with a tool handle).
 - **The IDE channel**: `src/mbse_runtime/protocol/PROTOCOL.md` and `protocol/events.schema.json`.
-- **The dry run** is this runtime offline: `MBSE_CODE=scripted`, the virtual clock, `offline.py`.
+- **The dry run** is this runtime offline: `MBSE_CODE=scripted`, the virtual clock, `offline.py`. It starts no process,
+  opens no connection and reads no server secret (`tests/test_parity.py`).
+- **Resource addresses**: one rule fills a URI template and writes values as text, `text.py`, pinned by
+  `tests/data/text_corpus.json`. A producer that previews or checks addresses follows the same corpus.
 
 ## Rules
 1. **The contract first.** Behave as `contracts/` says; a change of behaviour changes a case, with its rule named.
@@ -36,6 +39,11 @@ a run; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to set up, test and send a 
    pytest-asyncio). No skipped tests in CI. `ruff check .` must pass.
 9. **Schemas change additively.** `ir/schema.json` and `protocol/events.schema.json` gain fields and kinds; they do not
    lose or rename them within a version (CONTRIBUTING.md).
+10. **Local MCP servers end with the run.** On Windows each child is placed in a Job object, so its process tree ends
+    even if the runtime is killed. On other systems there is no such guarantee: children are stopped in an orderly way
+    when the run ends and at interpreter exit, and a hard kill of the runtime can leave one running. A URL that
+    `mbse.toml` sets for such a server and that is not on this machine is a copy hosted elsewhere: the runtime starts
+    nothing and probes nothing for it, and never stops it.
 
 ## The areas
 | Modules | What |
@@ -49,7 +57,7 @@ a run; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to set up, test and send a 
 | `approvals/` (broker, channels, console, tokens, audit), `webhooks`, `settings`, `hooks`, `logs` | the approval broker and channels, the HTTP server, `mbse.toml`, `<pkg>/hooks.py`, logging setup |
 | `runner`, `store` | `ActivityRunner`, `every`, `after`, `on_event`, `supervise`, `fire` command handlers (`fire_*`), run events; the state store |
 | `llm/`, `tools` | `LLMClient` + LiteLLM / Echo / Fake clients, the one model call (`engine`), the agent helpers, the tool loop, the one tool call (`tool_call`) and the tool gate, messages as data (`messages`), tool handles (`handles`), structured output, fallbacks, the call defaults (`defaults`), usage and budgets, the `@tool` decorator |
-| `mcp`, `fastmcp` | MCP client sessions (one per server per run), `load_mcp_tools`, `mcp_read_resource`, `mcp_get_prompt`, `mcp_call_tool`, offline stubs; helpers for generated FastMCP servers |
+| `mcp`, `interface`, `fastmcp` | MCP client sessions (one per server per run; a failure names its category and the server: `timeout` for a start or call that runs out of time, `tool` for the rest, `tool` for a direct call's `isError` reply), `load_mcp_tools`, `mcp_read_resource`, `mcp_get_prompt`, `mcp_call_tool`, offline stubs; helpers for generated FastMCP servers; a server's stored `interface` (tools with description and JSON Schemas, prompts, resources: checked against limits by `interface.check`, no schema may refer outside itself) is what a model is offered and what every call's arguments are checked against before the effect, and a live listing that differs gives one log warning per server per run |
 
 ## How the parts meet
 - **The runtime** (`runtime.Runtime`): one per program. It owns `config` (`RuntimeConfig`), `settings`, `events`
@@ -111,7 +119,7 @@ a run; [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to set up, test and send a 
 - **Tools** (`toolspec.ToolSpec`): `@tool` functions, MCP tools and activity-tools all become `ToolSpec`s. A
   `list_tools` step lists them as an agent does (`handlers/toolset.py`) and writes them as tool handles: JSON values
   that only the run's `list_tools` steps make (`llm/handles.py`); an `llm_call` or `call_tool` step refuses a handle that
-  none made or that was changed. Every tool call, an agent's or a `call_tool` step's, goes through `llm/tool_call.py`.
+  none made or that was changed. Every tool call, an agent's or a `call_tool` step's (with a handle or naming its server or capability), goes through `llm/tool_call.py: invoke` - argument check, `before_tool` hook, approval gate (a covered call reports `covered`), the call.
 - **Model calls** (`llm/engine.py`): every model call goes through `engine.call` (budget, model chain, fallbacks, hooks,
   `llm_usage`). A client implements the two methods of `llm.protocol.LLMClient` with their parameters; the options of
   one call that they have no parameter for (`tool_choice`, `parallel_tool_calls`, `reasoning_effort`, `temperature`,

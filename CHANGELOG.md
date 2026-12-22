@@ -57,3 +57,73 @@ The project has no releases yet. This file summarises what the runtime does so f
   the step's `io`, and a stale-fix guard that drops a kept fix when the model text it was made for has changed (also when
   the fix was never applied and the old model text was kept). An activity may not be named `<other>__baselines`. The
   isolated process's own printed output is scrubbed and cut like the other patch logs.
+- Resource addresses are filled by one rule (`text.py`), in every place that reads one. These change behaviour:
+  - A `{placeholder}` that nothing fills (no binding, an ambiguous alias, or a value that is absent or null when the
+    step runs) now fails the step before any request, as category `tool`, not retried. Until now the text `{name}` was
+    requested. So does a value that would turn a part of the address into "." or "..". An empty string is a value.
+  - A value that is not a string is written as compact JSON (`true`, `null`, `[1,2]`), in addresses, prompt arguments
+    and resource function parameters. A function that parsed the Python form (`True`, `None`) has to change.
+  - A filled value is percent-encoded once, as UTF-8 (`:` and `@` stay readable except in the host part; `/` becomes
+    `%2F`). A server outside the package whose template takes a path now receives `%2F`.
+  - Package servers decode what they receive (`fastmcp.decoded_uri`). Export the client and the server together again:
+    a server hosted from an older export receives encoded values. A function that unquotes its argument itself would
+    decode twice, which matters only for values containing `%`.
+- Dry-run answers per step: a «read», «call» or «getPrompt» step may have lines of its own, which win over those of
+  what it uses; in a for_each region or a mapping team item i starts at line i + 1, and the step reports which answer it
+  took (`scripted_answer`). A server's stub tool answers a model with the line as text, and `!error: server: <text>`
+  rehearses a server's error reply (until now it raised an error class named `server`), with the message a live step
+  shows: the server, the tool and the text.
+- Stored MCP interface: a server in `model.json` may carry an `interface` (its tools with `description`, `parameters` and
+  `output_schema`, annotations, prompts with arguments, resources and resource templates), checked against size, count
+  and nesting limits when the model loads (a schema may only refer inside itself). A server with one offers a model
+  exactly its stored tools, every call (direct, handle or model) has its arguments checked against the stored schema
+  before the effect, a direct call to a tool the interface does not list fails first, and a live listing that differs is a
+  single log warning per server per run. Without one, tools are discovered live as before.
+- MCP outcomes name their category and the server. A tool's `isError` reply fails a direct Call Tool step as `tool` and
+  writes nothing to its key; a model is still told the reply's text (or "MCP tool returned an error with empty content.")
+  and it fails the step only under `on_failure: fail_step` or when the tool's own server lists it in `failing_tools`.
+  A server start or call that outlasts its timeout is `timeout` (it was `tool`): a retry or handler that names only
+  `tool` no longer takes it, so add `timeout` (or use `any`). An SDK or transport failure is a `tool` failure whose
+  message names the server and leaves out its command line, URL and credentials. A connection that is lost under a
+  call retires the server for the rest of that run ("MCP server <key> stopped: connection lost"); the next top-level run
+  starts a fresh one. A stop passes through untouched. An escalated tool failure keeps its own category (`timeout`
+  stays `timeout`).
+- Tool rules are kept per MCP server. `LlmLayer.configure` takes two more optional tables, `server_tool_approvals` (server
+  key -> tool name -> rule) and `server_failing_tools` (server key -> tool names); a tool of a server follows its own
+  server's rules only, so the same tool name on two servers has two rules. `tool_approvals` and `failing_tools` stay
+  for capabilities and for callers without a server. The call text that allowlists and "allow always" memory use now
+  names the server: `docs_fs/search query=x`. A call remembered under its old text (`search query=x`) asks once more;
+  allowlist globs that name the bare tool still match. A server's own annotations can no longer overwrite the `mbse_*`
+  tags the runtime puts on a tool.
+- A resource trigger on a live MCP server keeps one server (one process on stdio) for its whole life, for the
+  subscription and for polling when subscriptions are refused, and it ends with one error when a read fails.
+- One gate for every tool call (`llm/tool_call.py: invoke`): the argument check, the `before_tool` hook, the approval gate
+  and the call run in that order for an agent's tool loop, a `call_tool` step with a handle and a `call_tool` step that
+  names its server or capability. A direct step used to run none of them. A hook that blocks a call, or a person who
+  denies it, raises a `tool` failure (`ToolBlocked`, `ToolDenied`; a retry does not ask again). A package with no model
+  and no agent still gates its direct calls (the approval tables load without a model client). A direct call to a tool
+  with no schema (an offline stub, or a server that does not list it) runs and reports `arguments_checked: false`. A
+  retried step keeps an "allow always" answer given by an earlier attempt, so the retried agent turn no longer asks again.
+- `call_tool` may name an `approval` step of the same activity and the answer that covers it (`covered_by`). When that
+  step is answered with exactly that text, the call's own tool-rule question is skipped once (the hook, the argument check
+  and the allowlist still run); any other answer, a new loop turn, another frame or item, or a second call after the same
+  answer asks as usual. The call's `node_finished` reports `approval: covered` and `covered_by` (the approval step's
+  title). The loader refuses `covered_by` on a call with a handle or on a step that is not an approval of the same activity.
+- A direct call writes the approval memory key of its own rule only (the handle form and agents keep writing every
+  approval memory key), so a parallel body with an unruled direct call has no write conflict on it.
+- MCP launch settings. A server may carry `env` (public literals), `env_from` (names of variables read from the runtime's
+  environment) and `headers_from` (header to name) and `timeouts`; `mbse.toml` can add `env`, `headers` and timeouts per
+  deployment (later layers replace earlier ones, `PYTHONPATH` appends). A missing name fails before connecting, naming
+  the variable and the server. Only what a server uses is read and required: the environment when a process is started,
+  the headers when it is reached over HTTP; a name stored for the other one is never read. Resolved values are hidden from every event and log. The `env` literals of a model are
+  public and are no longer scrubbed; secrets are always names. A local HTTP server now gets its built environment, not
+  the whole process environment, and its start timeout default is 60 s (was 30 s). An invalid `MBSE_MCP_START_TIMEOUT`
+  or `MBSE_MCP_TIMEOUT` is rejected when configuring, naming the variable. A port that is already in use fails the start;
+  a pinned URL that differs from what is listening fails naming the URL. A local server's output, and what a stdio server
+  writes to stderr, appear as `[mcp <key>]` lines without the hidden values. Local servers end with the run: a Windows Job object kills their process tree even when the runtime is killed;
+  on other systems they are stopped in an orderly way at the end of the run and at interpreter exit, so a hard kill of the
+  runtime can leave a child running there.
+- A URL set in `mbse.toml` for a server the package starts itself marks a copy hosted elsewhere. When that URL is not on
+  this machine nothing is started or probed for it (the client's own connection failure names the server), and an
+  `https` URL without a port is probed, where it is on this machine, on port 443 (it was 80). A loopback URL keeps the
+  rule above.

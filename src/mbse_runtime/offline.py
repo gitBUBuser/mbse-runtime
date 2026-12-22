@@ -19,6 +19,16 @@ export writes only when the model has something to put in it:
      "servers": {server key: {"tools": {name: node id | null}, "resources": [[URI template, node id]],
                                  "prompts": {name: node id}}}}
 
+`!error: server: <text>` stands for a server's error reply (an MCP `isError` result): a model is told `text` as the
+result, a direct call fails as a `tool` failure, as live.
+
+A «read», «call» or «getPrompt» step may have lines of its own (`answers` under the step's id). They win over the
+lines of the tool, resource or prompt it uses, which win over the stub. Inside a for_each region item i starts at line
+i + 1 (a further use within the item, a retry too, takes the next line); a team that maps over a list counts as items
+too (its run path ends in "[i]"), so a step in a team worker's activity starts at line i + 1 likewise. The step
+reports which answer it used (`scripted_answer` among its outputs: `from` the node id or "stub", with `line` and
+`of`).
+
 A node's n-th use takes its n-th line, the last one repeating (`Offline.next_line`); the uses are counted per runtime,
 calls and team workers included. A model-call step takes a *turn* per use (`Offline.next_turn`): the replies up to and
 including the first one without tool calls (an `!calls [...] => answer` line is two replies: the calls, the answer); the
@@ -38,23 +48,57 @@ Who uses them:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from mbse_runtime import context
+from mbse_runtime import context, stepio
 from mbse_runtime import text as text_helpers
 from mbse_runtime.failures import CATEGORIES, make_error
-from mbse_runtime.toolspec import ToolSpec
+from mbse_runtime.toolspec import ToolErrorReply, ToolSpec, error_report
 
 if TYPE_CHECKING:
     from mbse_runtime.runtime import Runtime
 
 ERROR_PREFIX = "!error"
 CALLS_PREFIX = "!calls"
+
+# the «read», «call» or «getPrompt» step that is making its one use (`step_script`)
+_STEP: ContextVar[str | None] = ContextVar("mbse_step_script", default=None)
+
+
+@contextlib.contextmanager
+def step_script(node_id: str) -> Generator[None]:
+    """While the step `node_id` runs: its own dry-run lines answer its use, and the step reports which answer it took."""
+    token = _STEP.set(node_id)
+    try:
+        yield
+    finally:
+        _STEP.reset(token)
+
+
+def _scripted_step() -> str | None:
+    """The step `step_script` names, while it is the running node (not while something it runs has steps of its own)."""
+    step = _STEP.get()
+    current = context.current_node()
+    return step if step is not None and current is not None and current.id == step else None
+
+
+def _items() -> tuple[int, ...]:
+    """The for_each items around the running step, outermost first (of its run's path and of its place in the run)."""
+    run = context.current_run()
+    place = context.PLACE.get()
+    segments = (*(run.path.split("/") if run is not None else ()), *(place.segments if place is not None else ()))
+    return tuple(int(found[1]) for found in (_ITEM_SEGMENT.search(s) for s in segments) if found)
+
+
+_ITEM_SEGMENT = re.compile(r"\[(\d+)\]$")
 
 
 # --- answer lines -----------------------------------------------------------------------------------------------
@@ -78,7 +122,8 @@ class ScriptedFailure(Exception):
 
 def failure_of(line: str | None) -> Exception | None:
     """The exception an `!error` line raises (None for any other line): `!error` (the step's own category),
-    `!error: tool` (a category), `!error: ValueError: message` (a Python class, the step's own category)."""
+    `!error: tool` (a category), `!error: server: text` (a server's error reply), `!error: ValueError: message` (a
+    Python class, the step's own category)."""
     if line is None or not line.lstrip().startswith(ERROR_PREFIX):
         return None
     rest = line.lstrip()[len(ERROR_PREFIX) :].lstrip()
@@ -89,6 +134,8 @@ def failure_of(line: str | None) -> Exception | None:
     message = parts[1] if len(parts) > 1 else ""
     if not kind:
         return ScriptedFailure(message or "failed (dry-run answer)")
+    if kind == "server":
+        return _server_reply(message or "server error (dry-run answer)")
     if kind in CATEGORIES and kind != "any":
         bases: tuple[type[Exception], ...] = (ScriptedFailure, TimeoutError) if kind == "timeout" else (ScriptedFailure,)
         cls_name = "ScriptedTimeout" if kind == "timeout" else "ScriptedFailure"
@@ -100,6 +147,13 @@ def failure_of(line: str | None) -> Exception | None:
             attrs={"mbse_category": kind},
         )
     return make_error(kind, message or kind, bases=(ScriptedFailure,), use_builtins=True)
+
+
+def _server_reply(text: str) -> Exception:
+    """The failure a live tool reply marked `isError` raises (`mcp.McpToolError`), so a dry run takes the same paths."""
+    from mbse_runtime.mcp import McpToolError  # here: mcp imports this module
+
+    return make_error("McpToolError", text, bases=(McpToolError, ScriptedFailure), use_builtins=False)
 
 
 @dataclass(frozen=True)
@@ -240,12 +294,14 @@ class Offline:
         self._rt = rt
         self.data = OfflineData()
         self.uses: dict[str, int] = {}
+        self._step_uses: dict[tuple[str, tuple[str, ...], tuple[int, ...]], int] = {}
         self._turns: dict[str, list[tuple[Entry, ...]]] = {}
         self._lock = threading.Lock()  # sync steps and tools use it from worker threads
 
     def configure(self, data: OfflineData) -> None:
         self.data = data
         self.uses = {}
+        self._step_uses = {}
         self._turns = {}
 
     @property
@@ -255,6 +311,11 @@ class Offline:
 
     def next_line(self, node: str | None) -> str | None:
         """The line `node` answers with now, counted as one use (None: it has no answers)."""
+        taken = self._take(node)
+        return taken[0] if taken is not None else None
+
+    def _take(self, node: str | None) -> tuple[str, int, int] | None:
+        """`next_line` with its number (from 1) and the number of lines."""
         if not node:
             return None
         lines = self.data.answers.get(node)
@@ -265,7 +326,23 @@ class Offline:
             self.uses[node] = used + 1
         line = min(used, len(lines) - 1)
         self._rt.events.emit("answered", node=node, line=line + 1, lines=len(lines), uses=used + 1)
-        return lines[line]
+        return lines[line], line + 1, len(lines)
+
+    def _take_step(self, step: str) -> tuple[str, int, int] | None:
+        """The step's own line for this use: counted per step, call chain and for_each items; the innermost item says
+        which line it starts at."""
+        lines = self.data.answers.get(step)
+        if not lines:
+            return None
+        run = context.current_run()
+        items = _items()
+        scope = (step, run.calls if run is not None else (), items)
+        with self._lock:
+            used = self._step_uses.get(scope, 0)
+            self._step_uses[scope] = used + 1
+        index = min(used + (items[-1] if items else 0), len(lines) - 1)
+        self._rt.events.emit("answered", node=step, line=index + 1, lines=len(lines), uses=used + 1)
+        return lines[index], index + 1, len(lines)
 
     def turns(self, node: str) -> list[tuple[Entry, ...]]:
         """The scripted turns of a model-call step: its `llm_calls` replies, else its `answers` lines (empty: none)."""
@@ -317,7 +394,11 @@ class Offline:
         return list(((self.data.servers.get(server) or {}).get("tools") or {}).keys())
 
     def server_resource(self, server: str, uri: str) -> str | None:
-        for template, node in (self.data.servers.get(server) or {}).get("resources") or ():
+        resources = (self.data.servers.get(server) or {}).get("resources") or ()
+        for template, node in resources:
+            if template == uri:  # a resource with that very address wins over a template
+                return node
+        for template, node in resources:
             if text_helpers.uri_pattern(template).fullmatch(uri):
                 return node
         return None
@@ -325,14 +406,25 @@ class Offline:
     def server_prompt(self, server: str, name: str) -> str | None:
         return ((self.data.servers.get(server) or {}).get("prompts") or {}).get(name)
 
-    def answer(self, node: str | None, stub: Any, *, text: bool = False) -> Any:
+    def answer(self, node: str | None, stub: Any, *, text: bool = False, asked: tuple[str, str | None] | None = None) -> Any:
         """A use of `node`: its next line as a value (`text`: as it is, for what a live run gets as text - an MCP
-        result, a resource, a prompt), raised when it is an `!error` line; `stub` when it has none."""
-        line = self.next_line(node)
-        if line is None:
+        result, a resource, a prompt), raised when it is an `!error` line; `stub` when it has none. In a step that uses
+        it directly (`step_script`) the step's own lines come first. `asked`: the server and its tool (None: a resource or
+        a prompt), which a server's error reply names as live."""
+        step = _scripted_step()
+        source, taken = step, self._take_step(step) if step is not None else None
+        if taken is None:
+            source, taken = node, self._take(node)
+        if step is not None:
+            said = {"from": "stub"} if taken is None else {"from": source, "line": taken[1], "of": taken[2]}
+            stepio.note(scripted_answer=said)
+        if taken is None:
             return stub
+        line = taken[0]
         failure = failure_of(line)
         if failure is not None:
+            if asked is not None and isinstance(failure, ToolErrorReply):
+                failure.args = (error_report(asked[0], failure.text, asked[1]),)
             raise failure
         return line if text else parse_payload(line)
 
@@ -416,7 +508,8 @@ def pin_values(line: str, outputs: Sequence[Sequence[Any]] | None) -> Any:
 
 class ScriptedTool(ToolSpec):
     """A tool of a stubbed capability module: answers from its dry-run answers, else `[call <name>]` (an `!error`
-    line raises). A tool whose body is a «code» step runs through `usercode.run_tool_code` around it, which marks a
+    line raises). `text`: a server's tool, whose answer is the line as it is (a live MCP result is text). A tool whose
+    body is a «code» step runs through `usercode.run_tool_code` around it, which marks a
     failure with the body's code and the call's inputs, as for a real one (`handlers.capability.capability_tool`)."""
 
     def __init__(
@@ -426,22 +519,30 @@ class ScriptedTool(ToolSpec):
         metadata: dict[str, Any] | None = None,
         description: str = "",
         parameters: Mapping[str, Any] | None = None,
+        *,
+        text: bool = False,
     ) -> None:
         self.answers = answers
+        self.text = text
 
         async def run(args: dict[str, Any]) -> Any:
             return self._answer()
 
+        tags = dict(metadata or {})
+        if parameters is None and "mbse_server" in tags:
+            tags["mbse_args"] = "unchecked"  # a server's stub tool is a name only: its arguments cannot be checked
         super().__init__(
             name=name,
             description=description,
             run=run,
-            metadata=metadata or {},
+            metadata=tags,
             parameters=dict(parameters) if parameters else {"type": "object", "properties": {}},
         )
 
     def _answer(self) -> Any:
-        return _offline().answer(self.answers, stub_call(self.name))
+        server = (self.metadata or {}).get("mbse_server")
+        asked = (server, self.name) if server is not None else None
+        return _offline().answer(self.answers, stub_call(self.name), text=self.text, asked=asked)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self._answer()
@@ -488,5 +589,6 @@ __all__ = [
     "parse_payload",
     "pin_values",
     "scripted_code",
+    "step_script",
     "turn_of",
 ]

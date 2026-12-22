@@ -5,6 +5,10 @@ The question is the node's text with its `{{key}}` placeholders filled (`ir.text
 key (an append key gets it as one item). `options`, `default`, `timeout` and `channels` are passed to `ask` only when
 the model gives them, `fail_on_timeout` only when the step's "on timeout" setting is "fail", so an expired question
 raises (category `timeout`) instead of answering the default.
+
+A «call» step may name the step in `covered_by` with the answer it accepts: when the person's answer is that one, the step
+leaves a single-use record (`approvals.coverage`) for its place, which the covered call consumes before it is dispatched
+(llm/gate.py). Any other answer leaves none and clears an earlier one.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ from typing import Any
 
 from mbse_runtime import approvals, stepio
 from mbse_runtime import keys as keys_mod
+from mbse_runtime.approvals import coverage
 from mbse_runtime.handlers import LoadContext, StepFunction, reads_only
 from mbse_runtime.ir.text import filler
 
@@ -34,6 +39,12 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         options["fail_on_timeout"] = True
     key = node["key"]
     keys = load.keys
+    accepted = {
+        str(step["covered_by"]["accepted"])
+        for activity in load.model.get("activities", ())
+        for step in activity.get("nodes", ())
+        if step["kind"] == "call_tool" and (step.get("covered_by") or {}).get("approval") == node_id
+    }
 
     @reads_only
     async def approval(state: Mapping[str, Any]) -> dict[str, Any]:
@@ -45,6 +56,9 @@ def build(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         finally:
             stepio.outputs(detail)  # who answered, from where, after how long; also when the question timed out
         stepio.outputs(answer=answer)
+        coverage.clear(node_id)
+        if accepted and isinstance(answer, str) and answer in accepted:
+            coverage.record(node_id)
         return keys_mod.write_entry(keys, key, answer)
 
     return approval

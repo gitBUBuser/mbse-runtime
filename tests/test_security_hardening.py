@@ -96,9 +96,10 @@ def test_ir_wires_mcp_server_tool_approvals_and_failing_tools(tmp_path: pathlib.
     )
     manifest = ir_build(model, package="pkg", folder=str(tmp_path), scripted=True)
     assert manifest.llm is not None
-    assert manifest.llm["tool_approvals"]["danger"] == ("unknown", ("danger x=1",), "mem")
+    assert manifest.llm["server_tool_approvals"] == {"srv1": {"danger": ("unknown", ("danger x=1",), "mem")}}
+    assert "tool_approvals" not in manifest.llm  # a server's tool rule is not a bare-name rule of every server
     assert manifest.llm["memory_keys"] == {"mem": True}
-    assert "flaky" in manifest.llm["failing_tools"]
+    assert manifest.llm["server_failing_tools"] == {"srv1": ("flaky",)}
     assert "a1" in manifest.askers
 
 
@@ -329,9 +330,14 @@ def test_mcp_rpc_timeout_and_argument_validation(monkeypatch: pytest.MonkeyPatch
             async def call_tool(self, _name: str, _args: dict[str, Any]) -> Any:
                 await asyncio.sleep(5)
 
+        class FakeServer(mcp.ServerConnection):
+            async def ensure(self) -> Any:
+                return self.session
+
         class FakeUse:
             def __init__(self) -> None:
-                self.srv = SimpleNamespace(call_timeout=0.05, session=FakeSession(), tools=None)
+                self.srv = FakeServer("srv", {}, 5.0, call_timeout=0.05)
+                self.srv.session = FakeSession()
 
             async def __aenter__(self) -> Any:
                 return self.srv
@@ -345,7 +351,7 @@ def test_mcp_rpc_timeout_and_argument_validation(monkeypatch: pytest.MonkeyPatch
             assert len(specs) == 1
             with pytest.raises(jsonschema.ValidationError):
                 await specs[0].ainvoke({"a": "not-an-int"})
-            with pytest.raises(mcp.McpError, match="timed out"):
+            with pytest.raises(mcp.McpTimeoutError, match="timed out"):
                 await specs[0].ainvoke({"a": 1})
         rt.close()
 

@@ -31,6 +31,12 @@ class ValueRefError(ValueError):
     """A ValueRef that cannot be compiled (an unknown kind or expression) or read (a missing key or path)."""
 
 
+class MissingValueError(ValueRefError):
+    """The value of a key, or of a path into it, is not there."""
+
+    mbse_missing = True
+
+
 def compile_value(ref: Mapping[str, Any], expressions: Any = None, *, where: str = "") -> Value:
     """`ref` as a callable `value(state)`. `expressions`: the package's `expressions` module (or any object whose
     attributes are the expression functions); `where` names the slot in error messages ("Run the approved command:
@@ -98,7 +104,7 @@ def _key(key: str, path: tuple[PathStep, ...], optional: bool, where: str) -> Va
             try:
                 return state[key]
             except KeyError:
-                raise ValueRefError(f"{where or key}: the state has no key {key!r}") from None
+                raise MissingValueError(f"{where or key}: the state has no key {key!r}") from None
 
         return read
 
@@ -107,7 +113,7 @@ def _key(key: str, path: tuple[PathStep, ...], optional: bool, where: str) -> Va
         if value is _MISSING:
             if optional:
                 return None
-            raise ValueRefError(f"{where or key}: {key}{''.join(f'[{step!r}]' for step in path)} is missing")
+            raise MissingValueError(f"{where or key}: {key}{''.join(f'[{step!r}]' for step in path)} is missing")
         return value
 
     return walk

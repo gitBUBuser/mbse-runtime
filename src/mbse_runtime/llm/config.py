@@ -52,6 +52,8 @@ class LlmTables:
     tool_approvals: dict[str, Rule] = field(default_factory=dict)
     server_approvals: dict[str, Rule] = field(default_factory=dict)
     failing_tools: tuple[str, ...] = ()
+    server_tool_approvals: dict[str, dict[str, Rule]] = field(default_factory=dict)
+    server_failing_tools: dict[str, tuple[str, ...]] = field(default_factory=dict)
     memory_keys: dict[str, bool] = field(default_factory=dict)
     agent_extra: dict[str, dict[str, Any]] = field(default_factory=dict)
     agent_rounds: dict[str, int] = field(default_factory=dict)
@@ -113,6 +115,8 @@ class LlmLayer:
         tool_approvals: dict[str, Rule] | None = None,
         server_approvals: dict[str, Rule] | None = None,
         failing_tools: tuple[str, ...] | list[str] | None = None,
+        server_tool_approvals: dict[str, dict[str, Rule]] | None = None,
+        server_failing_tools: dict[str, tuple[str, ...] | list[str]] | None = None,
         memory_keys: dict[str, bool] | None = None,
         agent_extra: dict[str, dict[str, Any]] | None = None,
         max_tool_rounds: int | None = None,
@@ -132,7 +136,12 @@ class LlmLayer:
             "server-error", "timeout" or "any".
         tool_approvals / server_approvals: tool (capability id, or name) / MCP server key -> (mode, allowlist globs,
             memory key).
-        failing_tools: tools (capability ids, or names) whose failure fails the agent's step (tagged category `tool`).
+        failing_tools: tools (capability ids, or names) whose failure fails the agent's step (tagged with its category,
+            `tool` unless it says otherwise, e.g. `timeout`).
+        server_tool_approvals / server_failing_tools: MCP server key -> {tool name -> rule} / the tool names whose failure
+            fails the step. A tool of a server follows these and `server_approvals` only: the same name on another
+            server is another tool. `tool_approvals` / `failing_tools` are the capabilities' (and older generated code's
+            tools without a server).
         memory_keys: state key -> True when it has an append reducer. The "allow always" memory keys of the approvals;
             a key not listed here is not written.
         agent_extra: agent (node id, or name) -> provider options passed to the model call unchanged (e.g.
@@ -148,30 +157,35 @@ class LlmLayer:
             tables.default_model = default_model
         if max_tool_rounds is not None:
             tables.max_tool_rounds = max_tool_rounds
-        if titles:
-            tables.titles.update(titles)
-        if agent_models:
-            tables.agent_models.update(agent_models)
-        if fallbacks:
-            tables.fallbacks.update(fallbacks)
-        if tool_approvals:
-            tables.tool_approvals.update(tool_approvals)
-        if server_approvals:
-            tables.server_approvals.update(server_approvals)
+        merges: list[tuple[dict[str, Any], Mapping[str, Any] | None]] = [
+            (tables.titles, titles),
+            (tables.agent_models, agent_models),
+            (tables.fallbacks, fallbacks),
+            (tables.tool_approvals, tool_approvals),
+            (tables.server_approvals, server_approvals),
+            (tables.memory_keys, memory_keys),
+            (tables.agent_extra, agent_extra),
+            (tables.agent_rounds, agent_rounds),
+            (tables.agent_max_tokens, agent_max_tokens),
+            (tables.agent_timeout, agent_timeout),
+            (tables.agent_strict, agent_strict),
+        ]
+        for table, given in merges:
+            if given:
+                table.update(given)
         if failing_tools:
             tables.failing_tools = tuple(dict.fromkeys([*tables.failing_tools, *failing_tools]))
-        if memory_keys:
-            tables.memory_keys.update(memory_keys)
-        if agent_extra:
-            tables.agent_extra.update(agent_extra)
-        if agent_rounds:
-            tables.agent_rounds.update(agent_rounds)
-        if agent_max_tokens:
-            tables.agent_max_tokens.update(agent_max_tokens)
-        if agent_timeout:
-            tables.agent_timeout.update(agent_timeout)
-        if agent_strict:
-            tables.agent_strict.update(agent_strict)
+        for server, rules in (server_tool_approvals or {}).items():
+            tables.server_tool_approvals.setdefault(server, {}).update(rules)
+        for server, tools in (server_failing_tools or {}).items():
+            tables.server_failing_tools[server] = tuple(dict.fromkeys([*tables.server_failing_tools.get(server, ()), *tools]))
+
+    def configure_gate(self, **tables: Any) -> None:
+        """`configure` for the approval tables alone (tool and server rules, failing tools, memory keys), of a model that
+        has no agent or model call: the tool gate has its rules, and no model is read or started."""
+        before = self.configured
+        self.configure(**tables)
+        self.configured = before
 
     # --- the client ----------------------------------------------------------------------------------------------
 

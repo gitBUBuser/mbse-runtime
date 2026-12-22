@@ -35,8 +35,9 @@ from typing import Any
 from mbse_runtime import context, mcp, pipeline, stepio
 from mbse_runtime import keys as keys_mod
 from mbse_runtime.handlers import LoadContext, StepFunction
+from mbse_runtime.handlers.capability import resource_parameters
 from mbse_runtime.handlers.toolset import tool_lister
-from mbse_runtime.ir.text import URI_PARAMETER, bound_text, expand, uri_filler
+from mbse_runtime.ir.text import bound_text, expand, uri_filler, value_text
 from mbse_runtime.ir.values import compile_value
 from mbse_runtime.llm import agent as llm
 from mbse_runtime.llm.config import bind_model
@@ -117,6 +118,7 @@ class _Part:
     fetch: Callable[[State], Awaitable[str]]
     wrap: Callable[[str], str] = lambda text: text
     remote: bool = False
+    check: Callable[[State], object] = lambda state: None
 
 
 @dataclass
@@ -130,6 +132,8 @@ class _Context:
     async def render(self, state: State) -> tuple[str, Any, str, str, list[dict[str, str]]]:
         """(system, data, request, after, labelled parts) for one turn."""
         ordered = [*self.system, *self.before, *self.after]
+        for part in ordered:
+            part.check(state)  # a placeholder nothing fills fails the turn before anything is read
         remote = [part for part in ordered if part.remote]
         fetched: dict[int, str] = {}
         if len(remote) > 1:  # every MCP fetch first, together, as the generated `asyncio.gather` did
@@ -206,33 +210,34 @@ def _part(
             name = entry.get("name", "")
 
             async def get_prompt(state: State) -> str:
-                return await mcp.mcp_get_prompt(server, name, {p: _text(value, state) for p, value in args.items()})
+                return await mcp.mcp_get_prompt(server, name, {p: value_text(value(state)) for p, value in args.items()})
 
             return _Part(f"«prompt» {name}({shown}){via}", get_prompt, remote=True)
         uri = entry.get("uri", "").strip()
-        fill = uri_filler(uri, args, normalize=_snake)
+        fill = uri_filler(uri, args, keys=_keys_read(entry))
 
         async def read_resource(state: State) -> str:
             return await mcp.mcp_read_resource(server, fill(state))
 
-        return _Part(f"«resource» {uri}" + (f" ({shown})" if shown else "") + via, read_resource, _header(uri), remote=True)
+        label = f"«resource» {uri}" + (f" ({shown})" if shown else "") + via
+        return _Part(label, read_resource, _header(uri), remote=True, check=fill)
     capability = capabilities.get(source.get("capability", ""))
     if capability is None:
         raise ValueError(f"{where}: no capability {source.get('capability')!r} in the model")
-    parameters = list((capability.get("parameters") or {}).get("properties") or {}) or list(args)
     if kind == "prompt":
+        parameters = list((capability.get("parameters") or {}).get("properties") or {}) or list(args)
         function = load.code.prompt(capability)
         name = entry.get("name") or capability["name"]
         given = entry.get("args") or {}
         shown = ", ".join(f"{p} = {_shown(given.get(p))}" for p in parameters)
         label = f"«prompt» {name}({shown}){_role(entry)}"
         return _Part(label, _local(function, parameters, args))
-    if not (capability.get("parameters") or {}).get("properties") and capability.get("uri"):
-        parameters = list(dict.fromkeys(_snake(m.group(1)) for m in URI_PARAMETER.finditer(capability["uri"])))
+    parameters = resource_parameters(capability, capability.get("uri") or "") or list(args)
     function = load.code.resource(capability)
     uri = (entry.get("uri") or capability.get("uri") or "").strip()
     label = f"«resource» {uri}" + (f" ({shown})" if shown else "") + _role(entry)
-    return _Part(label, _local(function, parameters, args), _header(uri))
+    check = uri_filler(uri, args, keys=_keys_read(entry))
+    return _Part(label, _local(function, parameters, args), _header(uri), check=check)
 
 
 def _constant(text: str) -> Callable[[State], Awaitable[str]]:
@@ -257,34 +262,18 @@ def _local(
     """The user's resource / prompt function (sync on the step executor, or async awaited), each parameter as text."""
 
     async def run(state: State) -> str:
-        values = {p: _text(args[p], state) if p in args else "" for p in parameters}
+        values = {p: value_text(args[p](state)) if p in args else "" for p in parameters}
         return str(await context.call_fn(function, **values))
 
     return run
-
-
-def _text(value: Callable[[State], Any], state: State) -> str:
-    return str(value(state))
 
 
 def _header(uri: str) -> Callable[[str], str]:
     return lambda text: f"# Resource {uri}\n" + text
 
 
-def _snake(name: str) -> str:
-    """Convert camelCase and separator-delimited names to snake_case."""
-    out: list[str] = []
-    separated = True
-    for i, c in enumerate(name):
-        if c.isascii() and c.isalnum():
-            if c.isupper() and i > 0 and name[i - 1].islower() and not separated:
-                out.append("_")
-            out.append(c.lower())
-            separated = False
-        elif not separated:
-            out.append("_")
-            separated = True
-    return "".join(out).strip("_")
+def _keys_read(entry: Mapping[str, Any]) -> dict[str, str]:
+    return {name: ref["key"] for name, ref in (entry.get("args") or {}).items() if ref.get("kind") == "key"}
 
 
 def _shown(ref: Mapping[str, Any] | None) -> str:

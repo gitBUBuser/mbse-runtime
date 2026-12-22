@@ -7,11 +7,11 @@ wired and the step writes nothing. The result goes to the step's key when it has
 item); without a key the call still happens and its result is dropped.
 
 Argument rules, as the generated code had them:
-- read: a `{name}` of the URI template is replaced by `str(value)` for each bound name; an unbound `{name}` stays as
-  written in a server URI, while a capability's parameters are all passed (`str(value)`; an unbound one is
-  `str(state.get(name, ""))`);
-- call: the arguments are the raw values, no `str`;
-- prompt: every argument is `str(value)`.
+- read: the URI template is filled by the one rule of `text` (a `{name}` nothing fills fails the step before any
+  request); a capability's parameters are all passed as text (`text.value_text`; an unbound one that is not a
+  placeholder takes the state key of its name);
+- call: the arguments are the raw values;
+- prompt: every argument is `text.value_text(value)`.
 
 A «call» step with a tool handle (`call` or `handle` set) is the other form of `call_tool`: `handlers.tool_call`.
 
@@ -22,18 +22,24 @@ inputs and its code may come from data (the tool-repair loop).
 
 from __future__ import annotations
 
+import functools
+import inspect
 from collections.abc import Mapping
 from typing import Any
 
-from mbse_runtime import context, mcp, stepio, usercode
+from mbse_runtime import context, mcp, offline, stepio, usercode
 from mbse_runtime import keys as keys_mod
 from mbse_runtime.handlers import LoadContext, StepFunction, reads_only
-from mbse_runtime.ir.text import bound_text, uri_filler
+from mbse_runtime.ir.text import bound_text, placeholders_of, resolve, snake, uri_filler, value_text
 from mbse_runtime.ir.values import Value, compile_value
 from mbse_runtime.toolspec import ToolSpec
 
 
 def build_read(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
+    return _with_script(node, _build_read(node, load))
+
+
+def _build_read(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     where = node["title"]
     bindings = {name: compile_value(ref, load.expressions, where=f"{where}: {name}") for name, ref in node["bindings"].items()}
     key = node["key"]
@@ -41,9 +47,10 @@ def build_read(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     source = node["source"]
     if source is None:
         return _nothing
+    keys_read = {name: ref["key"] for name, ref in node["bindings"].items() if ref.get("kind") == "key"}
     if "server" in source:
         server = source["server"]
-        fill = uri_filler(node["uri"], bindings)
+        fill = uri_filler(node["uri"], bindings, keys=keys_read)
 
         @reads_only
         async def read_from_server(state: Mapping[str, Any]) -> dict[str, Any]:
@@ -54,11 +61,15 @@ def build_read(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
         return read_from_server
     capability = _capability(load, source["capability"])
     function = load.code.resource(capability)
-    values = {name: bindings.get(name) or _state_text(name) for name in _parameters(capability)}
+    parameters = resource_parameters(capability, node["uri"])
+    in_uri = set(resolve(placeholders_of(node["uri"]), parameters).values())
+    values = {name: bindings.get(name) or _state_value(name, None if name in in_uri else "") for name in parameters}
+    check = uri_filler(node["uri"], values, keys=keys_read)
 
     @reads_only
     async def read_from_function(state: Mapping[str, Any]) -> dict[str, Any]:
-        kwargs = {name: str(value(state)) for name, value in values.items()}
+        check(state)  # every placeholder has a value, else the function is not called
+        kwargs = {name: value_text(value(state)) for name, value in values.items()}
         stepio.inputs(capability=source["capability"], parameters=kwargs)
         result = await context.call_fn(function, **kwargs)
         stepio.outputs(text=str(result), size=len(str(result)))
@@ -70,8 +81,11 @@ def build_read(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
 def build_call(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     from mbse_runtime.handlers import tool_call
 
-    if tool_call.uses_handles(node):
-        return tool_call.build(node, load)
+    build = tool_call.build if tool_call.uses_handles(node) else _build_call
+    return _with_script(node, build(node, load))
+
+
+def _build_call(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     arguments = _arguments(node, load)
     key = node["key"]
     keys = load.keys
@@ -79,23 +93,29 @@ def build_call(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     if source is None:
         return _nothing
     tool = node["tool"]
+    title = node["title"]
+    covered_by = (node.get("covered_by") or {}).get("approval")
+    covering = next((n["title"] for a in load.model.get("activities", ()) for n in a.get("nodes", ()) if n["id"] == covered_by), None)
     if "server" in source:
         server = source["server"]
 
         async def call_on_server(state: Mapping[str, Any]) -> dict[str, Any]:
             given = {name: value(state) for name, value in arguments}
             stepio.inputs(server=server, tool=tool, arguments=given)
-            result = await mcp.mcp_call_tool(server, tool, given)
+            spec = await mcp.direct_spec(server, tool)
+            result = await _gated(title, spec, given, (covered_by, covering))
             stepio.outputs(result=result)
             return keys_mod.write_entry(keys, key, result)
 
         return call_on_server
-    spec = capability_tool(_capability(load, source["capability"]), load)
+    capability = _capability(load, source["capability"])
+    spec = capability_tool(capability, load)
+    spec.metadata = {**(spec.metadata or {}), "mbse_tool": capability["id"]}  # its approval rule's key
 
     async def call_function(state: Mapping[str, Any]) -> dict[str, Any]:
         given = {name: value(state) for name, value in arguments}
         stepio.inputs(capability=source["capability"], tool=tool, arguments=given)
-        result = str(await spec.ainvoke(given))
+        result = str(await _gated(title, spec, given, (covered_by, covering)))
         stepio.outputs(result=result)
         return keys_mod.write_entry(keys, key, result)
 
@@ -103,6 +123,10 @@ def build_call(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
 
 
 def build_prompt(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
+    return _with_script(node, _build_prompt(node, load))
+
+
+def _build_prompt(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
     arguments = _arguments(node, load)
     key = node["key"]
     keys = load.keys
@@ -115,7 +139,7 @@ def build_prompt(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
 
         @reads_only
         async def prompt_from_server(state: Mapping[str, Any]) -> dict[str, Any]:
-            given = {name: str(value(state)) for name, value in arguments}
+            given = {name: value_text(value(state)) for name, value in arguments}
             stepio.inputs(server=server, prompt=prompt, arguments=given)
             text = await mcp.mcp_get_prompt(server, prompt, given)
             stepio.outputs(text=text)
@@ -126,7 +150,7 @@ def build_prompt(node: Mapping[str, Any], load: LoadContext) -> StepFunction:
 
     @reads_only
     async def prompt_from_function(state: Mapping[str, Any]) -> dict[str, Any]:
-        kwargs = {name: str(value(state)) for name, value in arguments}
+        kwargs = {name: value_text(value(state)) for name, value in arguments}
         stepio.inputs(capability=source["capability"], prompt=prompt, arguments=kwargs)
         result = await context.call_fn(function, **kwargs)
         stepio.outputs(text=str(result))
@@ -177,11 +201,45 @@ def capability_tool(capability: Mapping[str, Any], load: LoadContext) -> ToolSpe
 # --- helpers ---------------------------------------------------------------------------------------------------------
 
 
+async def _gated(title: str, spec: ToolSpec, args: dict[str, Any], covered: tuple[str | None, str | None]) -> Any:
+    """One direct call through the one gate (`llm.tool_call.invoke`), asked as the acting step; the verdict is reported."""
+    from mbse_runtime import pipeline
+    from mbse_runtime.llm import tool_call
+
+    acting = context.acting_step()
+    outcome: dict[str, Any] = {}
+    if (spec.metadata or {}).get("mbse_args") == "unchecked":
+        stepio.note(arguments_checked=False)  # a name only: there was no schema to check them against
+    try:
+        return await tool_call.invoke(
+            context.runtime(), acting.title if acting is not None else title, spec, args, outcome, covered_by=covered[0]
+        )
+    finally:
+        verdict = outcome.get("approval")
+        if verdict not in (None, "free"):  # a rule applied: the step says how the call got through (or not)
+            stepio.outputs(approval=verdict)
+            pipeline.report(tool=spec.name, approval=verdict, covered_by=covered[1] if verdict == "covered" else None)
+
+
 async def _read(server: str, uri: str) -> str:
     """A resource of an MCP server, reported with its size (`stepio`)."""
     text = await mcp.mcp_read_resource(server, uri)
     stepio.outputs(text=text, size=len(text))
     return text
+
+
+def _with_script(node: Mapping[str, Any], step: StepFunction) -> StepFunction:
+    """The step function run under `offline.step_script`, so its own dry-run lines answer it (its marks are kept)."""
+    if step is _nothing or "id" not in node:  # (a node built by hand: it has no lines to look for)
+        return step
+
+    @functools.wraps(step)
+    async def scripted(state: Mapping[str, Any]) -> Any:
+        with offline.step_script(node["id"]):
+            result = step(state)
+            return await result if inspect.isawaitable(result) else result
+
+    return scripted
 
 
 def _nothing(state: Mapping[str, Any]) -> dict[str, Any]:
@@ -200,9 +258,11 @@ def _capability(load: LoadContext, capability_id: str) -> Mapping[str, Any]:
     raise ValueError(f"the model has no capability {capability_id!r}")
 
 
-def _parameters(capability: Mapping[str, Any]) -> list[str]:
-    return list((capability.get("parameters") or {}).get("properties", {}))
+def resource_parameters(capability: Mapping[str, Any], uri: str) -> list[str]:
+    """A resource function's parameters: the model's, else one per placeholder of its URI (snake_case)."""
+    listed = list((capability.get("parameters") or {}).get("properties") or {})
+    return listed or list(dict.fromkeys(snake(p) for p in placeholders_of(uri)))
 
 
-def _state_text(name: str) -> Value:
-    return lambda state: state.get(name, "")
+def _state_value(name: str, absent: str | None) -> Value:
+    return lambda state: state.get(name, absent)

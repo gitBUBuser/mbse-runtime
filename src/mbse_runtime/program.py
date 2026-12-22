@@ -157,6 +157,7 @@ class Manifest:
     root: the folder that holds its pyproject.toml and mbse.toml.
     hooks / package: the path of its hooks.py and the package it belongs to.
     llm: the model's LLM tables (`LlmLayer.configure`'s arguments); None = no agents.
+    gate: the tool gate's tables alone (`LlmLayer.configure_gate`), for a model with tool rules and no agent or model call.
     mcp: the model's MCP servers (`McpManager.configure`).
     breakpoints: node names a live run pauses before.
     askers: node ids whose questions a live run can answer via `fire` (approval steps, agents whose tools ask).
@@ -174,6 +175,7 @@ class Manifest:
     hooks: str | None = None
     package: str | None = None
     llm: Mapping[str, Any] | None = None
+    gate: Mapping[str, Any] | None = None
     mcp: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     breakpoints: tuple[str, ...] = ()
     askers: tuple[str, ...] = ()
@@ -291,6 +293,8 @@ def prepare(rt: Runtime, manifest: Manifest) -> None:
     modules are never imported (`ir.load(scripted=True)` does not)."""
     if manifest.llm is not None:
         rt.llm.configure(**dict(manifest.llm))
+    if manifest.gate is not None:
+        rt.llm.configure_gate(**dict(manifest.gate))
     if manifest.mcp:
         rt.mcp.configure(manifest.mcp)
     rt.offline.configure(offline.OfflineData.read(manifest.offline))

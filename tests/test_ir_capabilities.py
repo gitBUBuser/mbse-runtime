@@ -31,6 +31,7 @@ from mbse_runtime.ir import build
 from mbse_runtime.ir.load import schema
 from mbse_runtime.keys import Key, table
 from mbse_runtime.program import After, Every, FileChanged, OnSignal, ResourceChanged, Webhook
+from mbse_runtime.text import UnfilledPlaceholder
 from mbse_runtime.toolspec import ToolSpec
 
 HERE = Path(__file__).resolve().parent
@@ -225,45 +226,60 @@ def test_an_approval_asks_the_real_broker(rt, monkeypatch):
 # --- read / call / get prompt ------------------------------------------------------------------------------------------
 
 
-def read_node(source, uri="sessions://transcripts/{session}/{page}", bindings=None, key_="history"):
+def read_node(source, uri="sessions://transcripts/{session}/{page}", bindings=None, key_: str | None = "history"):
     return node("read_resource", source=source, uri=uri, bindings={"session": key("session")} if bindings is None else bindings, key=key_)
 
 
-def test_a_server_read_fills_bound_placeholders_and_leaves_unbound_ones(fake_mcp):
-    step = HANDLERS["read_resource"](read_node({"server": "sessions"}), context(Key("session"), Key("history")))
-    assert run(step, {"session": "s1"}) == {"history": "read:sessions://transcripts/s1/{page}"}
-    assert fake_mcp.calls == [("read", "sessions", "sessions://transcripts/s1/{page}")]
-
-
-def test_a_value_of_a_binding_is_str_wrapped_and_may_be_any_value(fake_mcp):
+def test_a_server_read_fills_its_placeholders(fake_mcp: FakeMcp) -> None:
     step = HANDLERS["read_resource"](
-        read_node({"server": "s"}, uri="x://{a}/{b}", bindings={"a": lit(3), "b": key("flag")}), context(Key("flag"), Key("history"))
+        read_node({"server": "sessions"}, uri="sessions://transcripts/{session}"), context(Key("session"), Key("history"))
+    )
+    assert run(step, {"session": "s 1"}) == {"history": "read:sessions://transcripts/s%201"}
+    assert fake_mcp.calls == [("read", "sessions", "sessions://transcripts/s%201")]
+
+
+@pytest.mark.parametrize("state", [{"session": "s1"}, {"session": None}], ids=["no line", "no value"])
+def test_a_placeholder_nothing_fills_fails_the_step_before_any_request(fake_mcp: FakeMcp, state: dict[str, Any]) -> None:
+    step = HANDLERS["read_resource"](read_node({"server": "sessions"}), context(Key("session"), Key("history")))
+    with pytest.raises(UnfilledPlaceholder, match="nothing fills"):
+        run(step, state)
+    assert fake_mcp.calls == []
+
+
+def test_a_value_of_a_binding_may_be_any_value(fake_mcp: FakeMcp) -> None:
+    step = HANDLERS["read_resource"](
+        read_node({"server": "s"}, uri="x://h/{a}/{b}", bindings={"a": lit(3), "b": key("flag")}), context(Key("flag"), Key("history"))
     )
     run(step, {"flag": True})
-    assert fake_mcp.calls == [("read", "s", "x://3/True")]
+    assert fake_mcp.calls == [("read", "s", "x://h/3/true")]
 
 
-def test_a_read_without_a_key_still_reads(fake_mcp):
-    step = HANDLERS["read_resource"](read_node({"server": "s"}, key_=None), context(Key("session")))
+def test_a_read_without_a_key_still_reads(fake_mcp: FakeMcp) -> None:
+    step = HANDLERS["read_resource"](read_node({"server": "s"}, uri="s://h/{session}", key_=None), context(Key("session")))
     assert run(step, {"session": "s1"}) == {}
     assert len(fake_mcp.calls) == 1
 
 
-def test_a_read_into_an_append_key_gives_one_item(fake_mcp):
-    step = HANDLERS["read_resource"](read_node({"server": "s"}), context(Key("session"), Key("history", [], reducer="append")))
-    assert run(step, {"session": "a"}) == {"history": ["read:sessions://transcripts/a/{page}"]}
+def test_a_read_into_an_append_key_gives_one_item(fake_mcp: FakeMcp) -> None:
+    step = HANDLERS["read_resource"](
+        read_node({"server": "s"}, uri="s://h/{session}"), context(Key("session"), Key("history", [], reducer="append"))
+    )
+    assert run(step, {"session": "a"}) == {"history": ["read:s://h/a"]}
 
 
 def test_a_read_of_a_capability_passes_every_parameter_as_text():
     code = FakeCode()
     step = HANDLERS["read_resource"](
-        read_node({"capability": "cap_resource"}, bindings={"topic": key("n")}), context(Key("n"), Key("lang"), Key("history"), code=code)
+        read_node({"capability": "cap_resource"}, uri="docs://{topic}/{lang}", bindings={"topic": key("n")}),
+        context(Key("n"), Key("lang"), Key("history"), code=code),
     )
     result = run(step, {"n": 7, "lang": "de"})
-    # a bound parameter is str(value); an unbound one is str(state.get(name, ""))
+    # a parameter is its value as text; an unbound one takes the state key of its name
     assert code.calls == [("resource topic", {"topic": "7", "lang": "de"})]
     assert result == {"history": "<topic {'topic': '7', 'lang': 'de'}>"}
-    assert run(step, {"n": 7}) == {"history": "<topic {'topic': '7', 'lang': ''}>"}
+    with pytest.raises(UnfilledPlaceholder, match="lang"):  # it is a placeholder of the URI: the function is not called
+        run(step, {"n": 7})
+    assert len(code.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -439,6 +455,28 @@ def trigger(kind: str, **fields: Any) -> dict[str, Any]:
     return {"kind": kind, "id": f"trg_{kind}", "label": f"T {kind}", "payload_key": None, "entry": None, **fields}
 
 
+@pytest.mark.parametrize(
+    ("interface", "outcome"),
+    [
+        ({"tools": [{"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]}, "loads"),
+        ({"tools": []}, "loads"),  # an empty list is a reviewed server that offers nothing
+        ({"tools": [{"name": "t", "parameters": {"$ref": "https://example.invalid/s.json"}}]}, "refers outside"),
+        ({"tools": [{"name": "t", "parameters": {"type": "object"}}, {"name": "t", "parameters": {"type": "object"}}]}, "twice"),
+    ],
+)
+def test_a_servers_stored_interface_loads_into_its_connection_or_is_refused(
+    monkeypatch: pytest.MonkeyPatch, interface: dict[str, Any], outcome: str
+) -> None:
+    server = {"transport": "streamable_http", "url": "https://docs.example/mcp", "interface": interface}
+    model, test_ir = model_with([], {"docs": server})
+    if outcome == "loads":
+        manifest = build_manifest(monkeypatch, model, test_ir)
+        assert manifest.mcp["docs"]["interface"] == interface
+    else:
+        with pytest.raises(Exception, match=outcome):
+            build_manifest(monkeypatch, model, test_ir)
+
+
 def test_every_kind_of_trigger_loads_with_its_arguments(monkeypatch):
     model, test_ir = model_with(
         [
@@ -498,7 +536,7 @@ def test_mcp_connections_are_built_for_the_runtimes_own_interpreter(monkeypatch)
     assert workspace["command"] == sys.executable
     assert Path(workspace["args"][0]) == Path(manifest.root) / "servers" / "workspace_server.py"
     # the script imports mbse_runtime.fastmcp: it must find the runtime that started it
-    assert Path(workspace["env"]["PYTHONPATH"].split(os.pathsep)[0]) == Path(mcp.__file__).parent.parent
+    assert Path(workspace["launch_env"]["PYTHONPATH"].split(os.pathsep)[0]) == Path(mcp.__file__).parent.parent
     assert manifest.mcp["sensor"] == {"transport": "sse", "url": "http://127.0.0.1:8931/sse"}
     assert manifest.mcp["ext"] == {"transport": "stdio", "command": "npx", "args": ["-y", "pkg"]}
     assert manifest.mcp["remote"] == {"transport": "streamable_http", "url": "https://x/mcp"}
@@ -582,7 +620,8 @@ def test_a_local_sse_server_is_started_and_waited_for(rt, tmp_path, started, mon
             writer.close()
             await writer.wait_closed()
             assert f"[mcp] started {script} at http://127.0.0.1:{port}/sse" in capsys.readouterr().err
-            await mcp.start_local_servers(rt, {"sensor": script})  # already listening: left alone
+            with pytest.raises(mcp.McpError, match=rf"port {port} is already in use"):  # not ours: a listener is no proof
+                await mcp.start_local_servers(rt, {"sensor": script})
             assert len(started) == 1
         finally:
             await rt.mcp.stop_local_servers()
@@ -595,7 +634,7 @@ def test_a_local_sse_server_that_never_listens_is_an_error(rt, tmp_path, started
     port = free_port()
     rt.mcp.configure({"sensor": {"transport": "sse", "url": f"http://127.0.0.1:{port}/sse"}})
     script = sse_script(tmp_path, port, "raise SystemExit(3)\n")
-    with pytest.raises(RuntimeError, match=rf"MCP server .*sensor_server\.py did not start listening on 127\.0\.0\.1:{port}"):
+    with pytest.raises(mcp.McpError, match=rf"MCP server 'sensor' on 127\.0\.0\.1:{port}: the script exited with code 3"):
         asyncio.run(mcp.start_local_servers(rt, {"sensor": script}))
 
 
@@ -737,6 +776,35 @@ def test_the_helper_installs_on_a_real_fastmcp_server():
     assert inspect.iscoroutinefunction(notify)
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+def test_a_decoded_resource_receives_the_text_that_was_filled_in(is_async: bool) -> None:
+    pytest.importorskip("mcp.server.fastmcp")
+    from mcp.server.fastmcp import FastMCP
+    from pydantic import AnyUrl
+
+    from mbse_runtime.fastmcp import decoded_uri
+    from mbse_runtime.text import fill_uri
+
+    server = FastMCP("Docs")
+    if is_async:
+
+        @server.resource("docs://{topic}/p/{page}")
+        @decoded_uri
+        async def read_later(topic: str, page: str) -> str:
+            return f"{topic}|{page}"
+
+    else:
+
+        @server.resource("docs://{topic}/p/{page}")
+        @decoded_uri
+        def read_now(topic: str, page: str) -> str:
+            return f"{topic}|{page}"
+
+    uri = fill_uri("docs://{topic}/p/{page}", {"topic": "a b/c", "page": "50%20 é"})
+    contents = list(asyncio.run(server.read_resource(AnyUrl(uri))))
+    assert [c.content for c in contents] == ["a b/c|50%20 é"]
+
+
 # --- optional keys, as the Personal Agent binds them ---------------------------------------------------------------------
 
 
@@ -759,10 +827,11 @@ def test_an_optional_key_fills_a_uri_and_an_argument_with_what_the_state_has(fak
     )
     assert run(read, {"session": "chat:42:subagent", "history": "before"}) == {"history": "read:sessions://transcripts/chat:42:subagent"}
     assert run(read, {"session": ""}) == {"history": "read:sessions://transcripts/"}
-    assert run(read, {}) == {"history": "read:sessions://transcripts/None"}  # a missing optional key is None, as text
+    with pytest.raises(UnfilledPlaceholder, match="'session' has no value"):  # a missing optional key is no value
+        run(read, {})
     assert run(call, {"elevated": "git status"}) == {"announcements": "called:run_approved"}
     run(call, {})
-    assert fake_mcp.calls[3:] == [
+    assert fake_mcp.calls[2:] == [
         ("call", "approved_exec", "run_approved", {"command": "git status"}),
         ("call", "approved_exec", "run_approved", {"command": None}),
     ]
@@ -958,16 +1027,32 @@ def test_a_tool_that_raises_is_told_to_the_model_or_fails_the_step():
         play_handles(asked(on_failure=lit("retry")), state={"calls": call})
 
 
-def test_a_call_step_without_a_handle_never_reaches_the_hook_or_the_gate(monkeypatch: pytest.MonkeyPatch, fake_ask: FakeAsk):
+def test_a_call_step_without_a_handle_goes_through_the_hook_and_the_gate(monkeypatch: pytest.MonkeyPatch, fake_ask: FakeAsk):
     from llm_support import with_hooks
 
+    from mbse_runtime.toolspec import ToolBlocked, ToolDenied
+
     hooked: list[Any] = []
-    with_hooks(monkeypatch, before_tool=lambda request: hooked.append(request) or False)
+    blocked = [True]
+
+    async def broker_ask(**kwargs: Any) -> Any:  # the gate asks through the runtime's broker
+        return await fake_ask(kwargs["node"], kwargs["name"], kwargs["question"])
+
+    monkeypatch.setattr(current().approvals, "ask", broker_ask)
+    with_hooks(monkeypatch, before_tool=lambda request: hooked.append(request) or not blocked[0])
     current().llm.configure(tool_approvals={"cap_tool": ("always", (), "")})
     code = FakeCode()
     step = HANDLERS["call_tool"](call_node({"capability": "cap_tool"}), context(Key("session"), Key("persisted"), code=code))
+    with pytest.raises(ToolBlocked):  # the hook stops it before any question
+        run(step, {"session": "s"})
+    assert (len(hooked), fake_ask.calls, code.calls) == (1, [], [])
+    blocked[0], fake_ask.answer = False, "deny"
+    with pytest.raises(ToolDenied):  # a person denies it: one question, nothing ran, nothing was written
+        run(step, {"session": "s"})
+    assert (len(hooked), len(fake_ask.calls), code.calls) == (2, 1, [])
+    fake_ask.answer = "allow once"
     assert run(step, {"session": "s"}) == {"persisted": "{'echo': {'session': 's', 'n': 2}}"}
-    assert (hooked, fake_ask.calls) == ([], [])
+    assert (len(hooked), len(fake_ask.calls), len(code.calls)) == (3, 2, 1)
 
 
 def test_the_handle_form_is_checked_when_the_model_loads(monkeypatch: pytest.MonkeyPatch):
@@ -997,3 +1082,90 @@ def test_the_handle_form_is_checked_when_the_model_loads(monkeypatch: pytest.Mon
         model["activities"][0]["nodes"].append(handle_call(handle=key("changed_files")))
         monkeypatch.setitem(test_ir.STUBS, "call_tool", test_ir.stub)
         assert build_manifest(monkeypatch, model, test_ir).askers == askers  # the handle may name any tool that asks
+
+
+# --- the outcomes of a direct MCP call ------------------------------------------------------------------------------
+
+
+class OutcomeSession:
+    """A session whose `call_tool` answers with a reply, raises, or is slow."""
+
+    def __init__(self, reply: Any = None, *, error: BaseException | None = None, delay: float = 0.0) -> None:
+        self.reply, self.error, self.delay = reply, error, delay
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.called = asyncio.Event()
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        self.calls.append((name, arguments))
+        self.called.set()
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.error is not None:
+            raise self.error
+        return self.reply
+
+
+class OutcomeServer(mcp.ServerConnection):
+    async def ensure(self) -> Any:
+        return self.session
+
+    async def close(self) -> None:
+        return None
+
+
+def serve(monkeypatch: pytest.MonkeyPatch, session: OutcomeSession, call_timeout: float = 0.05) -> None:
+    monkeypatch.setenv("MBSE_MCP", "live")
+    connection = {"transport": "stdio", "command": "secret-command-xyz", "args": ["--token", "tok-123456"]}
+    server = OutcomeServer("docs", connection, 5.0, call_timeout=call_timeout)
+    server.session = session
+    monkeypatch.setattr(current().mcp, "server", lambda key, message_handler=None: server)
+
+
+def error_reply(*texts: str) -> Any:
+    from mcp import types
+
+    return types.CallToolResult(content=[types.TextContent(type="text", text=t) for t in texts], isError=True)
+
+
+def server_call(monkeypatch: pytest.MonkeyPatch, session: OutcomeSession, call_timeout: float = 0.05) -> mcp.McpError:
+    """Runs the direct server call step against the session; returns the failure (the step wrote nothing)."""
+    serve(monkeypatch, session, call_timeout)
+    step = HANDLERS["call_tool"](call_node({"server": "docs"}), context(Key("session"), Key("persisted")))
+    with pytest.raises(mcp.McpError) as failed:
+        run(step, {"session": ["a"], "persisted": "stale"})
+    assert len(session.calls) == 1  # no repeated call
+    return failed.value
+
+
+@pytest.mark.parametrize("reply", [error_reply("kaput", "more"), error_reply()], ids=["text", "empty"])
+def test_an_is_error_reply_fails_a_direct_step_as_tool(monkeypatch: pytest.MonkeyPatch, reply: Any):
+    failure = server_call(monkeypatch, OutcomeSession(reply))
+    assert failures.category(failure, "python") == "tool"
+    assert "docs" in str(failure)
+
+
+def test_a_call_that_outlasts_its_timeout_fails_as_timeout_and_no_tool_retry_takes_it(monkeypatch: pytest.MonkeyPatch):
+    failure = server_call(monkeypatch, OutcomeSession(error_reply("late"), delay=5.0))
+    assert failures.category(failure, "python") == "timeout"
+    assert not failures.catches(failure, "python", ["tool"]) and failures.catches(failure, "python", ["timeout"])
+    assert "docs" in str(failure)
+
+
+def test_an_sdk_failure_is_a_scrubbed_tool_failure_naming_the_server(monkeypatch: pytest.MonkeyPatch):
+    failure = server_call(monkeypatch, OutcomeSession(error=RuntimeError("could not run secret-command-xyz --token tok-123456")))
+    assert failures.category(failure, "llm") == "tool"
+    assert "docs" in str(failure) and "secret-command-xyz" not in str(failure) and "tok-123456" not in str(failure)
+
+
+def test_a_stop_during_a_call_is_a_cancellation_not_a_failure(monkeypatch: pytest.MonkeyPatch):
+    session = OutcomeSession(error_reply("late"), delay=5.0)
+    serve(monkeypatch, session, call_timeout=30.0)
+
+    async def body() -> None:
+        task = asyncio.ensure_future(mcp.mcp_call_tool("docs", "append_transcript", {}))
+        await asyncio.wait_for(session.called.wait(), 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(body())

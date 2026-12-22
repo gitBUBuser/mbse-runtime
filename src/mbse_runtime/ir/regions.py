@@ -90,29 +90,56 @@ def parse(
 @dataclass(frozen=True)
 class Writing:
     """What the writes of a step depend on beyond the step itself: `memory`, the "allow always" memory keys of the
-    model's approvals (a step that runs tools through the approval gate may add to any of them), and `shared`, the
-    shared key names of each activity by id (what a call may change)."""
+    model's approvals (a step that runs tools through the approval gate may add to any of them), `capability_memory` and
+    `server_memory`, the one memory key of the rule a direct call's own tool has (a capability's by id; a server's tool by
+    (server key, tool name), else (server key, None)), and `shared`, the shared key names of each activity by id (what a
+    call may change)."""
 
     memory: tuple[str, ...] = ()
     shared: Mapping[str, tuple[str, ...]] = field(default_factory=dict[str, tuple[str, ...]])
+    capability_memory: Mapping[str, str] = field(default_factory=dict[str, str])
+    server_memory: Mapping[tuple[str, str | None], str] = field(default_factory=dict[tuple[str, str | None], str])
 
     @staticmethod
     def of(model: Mapping[str, Any]) -> Writing:
         servers: Mapping[str, Mapping[str, Any]] = model.get("mcp") or {}
         capabilities: Sequence[Mapping[str, Any]] = model.get("capabilities") or ()
         rules: list[Mapping[str, Any]] = [c["approval"] for c in capabilities if c.get("approval")]
-        for server in servers.values():
+        server_memory: dict[tuple[str, str | None], str] = {}
+        for key, server in servers.items():
             if server.get("approval"):
                 rules.append(server["approval"])
+                if server["approval"].get("memory_key"):
+                    server_memory[(key, None)] = str(server["approval"]["memory_key"])
             per_tool: Mapping[str, Mapping[str, Any]] = server.get("tool_approvals") or {}
             rules.extend(per_tool.values())
+            server_memory.update(
+                {(key, name): str(rule.get("memory_key") or "") for name, rule in per_tool.items()}
+            )  # "": its own rule keeps none
+        capability_memory = {str(c["id"]): key for c in capabilities if (key := _memory_key(c.get("approval")))}
         memory = tuple(sorted({str(rule["memory_key"]) for rule in rules if rule.get("memory_key")}))
         activities: Sequence[Mapping[str, Any]] = model.get("activities") or ()
         shared = {str(a["id"]): tuple(str(k["name"]) for k in a["keys"] if k["shared"]) for a in activities}
-        return Writing(memory, shared)
+        return Writing(memory, shared, capability_memory, server_memory)
+
+    def memory_of(self, source: Mapping[str, Any] | None, tool: str) -> tuple[str, ...]:
+        """The memory key a direct call's own rule remembers "allow always" in (none: no rule, or one without a key)."""
+        if source is None:
+            return ()
+        if "capability" in source:
+            found = self.capability_memory.get(str(source["capability"]))
+        else:
+            server = str(source["server"])
+            found = self.server_memory[(server, tool)] if (server, tool) in self.server_memory else self.server_memory.get((server, None))
+        return (found,) if found else ()
 
 
 Writes = Callable[[Mapping[str, Any], Writing], tuple[str, ...] | None]
+
+
+def _memory_key(rule: Mapping[str, Any] | None) -> str:
+    """The key an approval rule remembers "allow always" in ("" when it has none)."""
+    return str(rule.get("memory_key") or "") if rule else ""
 
 
 def _keys_of(entries: Any) -> tuple[str, ...]:
@@ -151,7 +178,9 @@ def _agent(node: Mapping[str, Any], writing: Writing) -> tuple[str, ...]:
 
 
 def _call_tool(node: Mapping[str, Any], writing: Writing) -> tuple[str, ...]:
-    return (*_results(node, writing), *writing.memory) if uses_handles(node) else _key(node, writing)
+    if uses_handles(node):
+        return (*_results(node, writing), *writing.memory)
+    return (*_key(node, writing), *writing.memory_of(node.get("source"), str(node.get("tool", ""))))  # only its own rule's key
 
 
 def _call(node: Mapping[str, Any], writing: Writing) -> tuple[str, ...]:

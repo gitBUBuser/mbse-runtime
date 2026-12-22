@@ -27,6 +27,7 @@ from mbse_runtime.llm import schema as answers
 from mbse_runtime.llm.offline import EchoClient, ScriptedClient
 from mbse_runtime.llm.protocol import Reply, ToolCall
 from mbse_runtime.offline import OfflineData
+from mbse_runtime.text import UnfilledPlaceholder
 
 HERE = Path(__file__).resolve().parent
 GOLDEN = HERE / "fixtures" / "ir" / "milestone_committer"
@@ -241,7 +242,7 @@ def test_mcp_tools_come_after_the_agents_own_tools_and_the_tools_get_the_approva
     )
     seen: list[Any] = []
 
-    async def gate(rt, node_name, tool, args, server=None, *, tool_id=None):
+    async def gate(rt: Any, node_name: Any, tool: Any, args: Any, server: Any = None, *, tool_id: Any = None, covered_by: Any = None):
         seen.append((node_name, tool, server, tool_id))
         return "free"
 
@@ -302,7 +303,11 @@ def test_the_context_splits_at_the_data_and_labels_each_part_by_source(events):
                 "role": "user",
                 "source": {"server": "docs"},
                 "uri": "docs://{topic}/{other}/{brief}",
-                "args": {"topic": {"kind": "expr", "id": "e_3", "source": "topic + '!'"}},
+                "args": {
+                    "topic": {"kind": "expr", "id": "e_3", "source": "topic + '!'"},
+                    "other": {"kind": "lit", "value": "a/b"},
+                    "brief": {"kind": "lit", "value": False},
+                },
             },
             {"kind": "data", "role": "user", "keys": ["topic", "brief"]},
             {"kind": "instructions", "role": "user"},
@@ -312,7 +317,7 @@ def test_the_context_splits_at_the_data_and_labels_each_part_by_source(events):
     ((_, _, _, system, messages, _, _),) = client.calls
     assert system == "Role: Writer\nBackstory: Old hand\n\n# Resource docs://guide/{topic}\nGuide for bees\n\nWrite about bees."
     assert messages[0]["content"] == (
-        "# Resource docs://{topic}/{other}/{brief}\n[read docs://bees!/{other}/{brief}]\n\n"
+        "# Resource docs://{topic}/{other}/{brief}\n[read docs://bees%21/a%2Fb/false]\n\n"
         'Data store:\n{\n  "topic": "bees",\n  "brief": null\n}\n\nWrite about bees.'
     )
     assert read == ["guide(bees)", "review(7, )"]  # an unbound argument is ""
@@ -321,7 +326,7 @@ def test_the_context_splits_at_the_data_and_labels_each_part_by_source(events):
         ("system", "persona"),
         ("system", "«resource» docs://guide/{topic} (topic = topic)"),
         ("system", "instructions"),
-        ("user", "«resource» docs://{topic}/{other}/{brief} (topic = topic + '!') via docs (user)"),
+        ("user", "«resource» docs://{topic}/{other}/{brief} (topic = topic + '!', other = \"a/b\", brief = false) via docs (user)"),
         ("user", "Input data: topic, brief"),
         ("user", "instructions (user)"),
     ]
@@ -357,6 +362,25 @@ def test_several_mcp_fetches_are_gathered_before_any_local_function_and_one_is_f
     assert order == ["start a://1", "end a://1", "local"]
 
 
+def test_a_context_placeholder_nothing_fills_fails_the_turn_before_anything_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = recording()
+    got: list[str] = []
+
+    async def read_resource(server: str, uri: str) -> str:
+        got.append(uri)
+        return "TEXT"
+
+    monkeypatch.setattr("mbse_runtime.mcp.mcp_read_resource", read_resource)
+
+    def part(uri: str, **args: Any) -> dict[str, Any]:
+        return {"kind": "resource", "role": "system", "source": {"server": "docs"}, "uri": uri, "args": args}
+
+    cfg = config(context=[part("docs://h/a"), part("docs://h/{userId}", user_id={"kind": "key", "key": "topic"}), part("docs://h/{page}")])
+    with pytest.raises(UnfilledPlaceholder, match="page"):
+        turn_in_run(step(cfg), {"topic": "u1"})
+    assert got == [] and client.calls == []
+
+
 def test_a_server_prompt_gets_its_arguments_as_text(monkeypatch):
     recording()
     got: list[Any] = []
@@ -378,7 +402,7 @@ def test_a_server_prompt_gets_its_arguments_as_text(monkeypatch):
         ]
     )
     turn_in_run(step(cfg), {"topic": None})
-    assert got == [("docs", "review", {"code": "None", "n": "3"})]
+    assert got == [("docs", "review", {"code": "null", "n": "3"})]
 
 
 @pytest.mark.parametrize(

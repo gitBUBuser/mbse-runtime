@@ -215,7 +215,9 @@ async def retry(run: Any, step: Step, inner: Inner) -> None:
     while True:
         step.attempts += 1
         if step.attempts > 1:
+            remembered = step.info.extra if step.info is not None else {}
             step.info = node_info(node, step.token.state)
+            step.info.extra.update(remembered)  # an "allow always" answered in an earlier attempt is not asked again
         current = NODE.set(step.info)
         try:
             await inner()
@@ -223,6 +225,8 @@ async def retry(run: Any, step: Step, inner: Inner) -> None:
         except Exception as error:
             policy = node.retry
             if policy is None or step.attempts >= policy.attempts or not failures.catches(error, node.kind, policy.on):
+                raise
+            if getattr(error, "mbse_retry", True) is False:  # a denied or blocked call: a retry cannot change that
                 raise
             # the class name only: the message may quote a secret
             log.info("retrying %s after %s (attempt %d)", node.label, type(error).__name__, step.attempts)

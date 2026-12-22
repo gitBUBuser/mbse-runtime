@@ -14,20 +14,36 @@ import re
 from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
-from mbse_runtime.text import URI_PARAMETER, bound_text, fill_uri, uri_filler, uri_pattern
+from mbse_runtime.text import (
+    URI_PARAMETER,
+    UnfilledPlaceholder,
+    bound_text,
+    fill_uri,
+    placeholders_of,
+    resolve,
+    snake,
+    uri_filler,
+    uri_pattern,
+    value_text,
+)
 
 __all__ = [
     "BLOCK_TOKEN",
     "PLACEHOLDER",
     "URI_PARAMETER",
+    "UnfilledPlaceholder",
     "block_references",
     "bound_text",
     "expand",
     "fill_uri",
     "filler",
     "placeholders",
+    "placeholders_of",
+    "resolve",
+    "snake",
     "uri_filler",
     "uri_pattern",
+    "value_text",
 ]
 
 PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")

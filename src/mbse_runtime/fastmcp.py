@@ -7,9 +7,39 @@ Its Python helper text used to be copied into every script by the exporter; it l
 
 from __future__ import annotations
 
+import functools
 import inspect
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import unquote
+
+
+def decoded_uri(function: Callable[..., Any]) -> Callable[..., Any]:
+    """For a resource function whose URI has `{placeholders}`, below its `@mcp.resource(...)` line: each text parameter
+    arrives as the text that was filled in. A client percent-encodes what it puts into the address, and FastMCP hands the
+    part over as it stands."""
+
+    def decoded(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[list[Any], dict[str, Any]]:
+        def plain(value: Any) -> Any:
+            return unquote(value) if isinstance(value, str) else value
+
+        return [plain(value) for value in args], {name: plain(value) for name, value in kwargs.items()}
+
+    if inspect.iscoroutinefunction(function):
+
+        @functools.wraps(function)
+        async def read_later(*args: Any, **kwargs: Any) -> Any:
+            given, named = decoded(args, kwargs)
+            return await function(*given, **named)
+
+        return read_later
+
+    @functools.wraps(function)
+    def read_now(*args: Any, **kwargs: Any) -> Any:
+        given, named = decoded(args, kwargs)
+        return function(*given, **named)
+
+    return read_now
 
 
 def install_subscriptions(mcp: Any, hook: Callable[[], Callable[[str], Any] | None] | None = None) -> Callable[[str], Awaitable[None]]:

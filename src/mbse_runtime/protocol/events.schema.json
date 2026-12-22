@@ -980,9 +980,14 @@
             "once",
             "always",
             "denied",
-            "blocked"
+            "blocked",
+            "covered"
           ],
-          "description": "call_tool: how the call was let through or not: no rule, the allowlist, allowed always before, a person (once, always) or denied by a person; blocked by the before_tool hook. Absent when the call never reached the gate."
+          "description": "call_tool: how the call was let through or not: no rule, the allowlist, allowed always before, a person (once, always) or denied by a person; covered by the approval step the call names (its accepted answer skipped the call's own question); blocked by the before_tool hook. Absent when the call never reached the gate."
+        },
+        "covered_by": {
+          "type": "string",
+          "description": "call_tool: with approval \"covered\", the title of the approval step whose answer covered the call."
         },
         "path": {
           "type": "string",

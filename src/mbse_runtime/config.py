@@ -12,6 +12,7 @@ still reaches the runtime they built.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -96,6 +97,19 @@ class RuntimeConfig:
             return parse(value)
         except ValueError:
             return default
+
+    def _seconds(self, name: str, default: float) -> float:
+        """A number of seconds above zero from the environment; an invalid value is an error naming the variable."""
+        value = self.env(name)
+        if value is None:
+            return default
+        try:
+            seconds = float(value)
+        except ValueError:
+            seconds = math.nan
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError(f"{name} must be a number of seconds above 0, not {value!r}")
+        return seconds
 
     # --- typed values ------------------------------------------------------------------------------------------
 
@@ -187,13 +201,15 @@ class RuntimeConfig:
 
     @property
     def mcp_start_timeout(self) -> float:
-        """MBSE_MCP_START_TIMEOUT: seconds an MCP server may take to start (default 60)."""
-        return float(self._number("MBSE_MCP_START_TIMEOUT", 60.0))
+        """MBSE_MCP_START_TIMEOUT: seconds an MCP server may take to start (default 60). Zero, negative, non-finite and
+        non-numeric values are rejected."""
+        return self._seconds("MBSE_MCP_START_TIMEOUT", 60.0)
 
     @property
     def mcp_call_timeout(self) -> float:
-        """MBSE_MCP_TIMEOUT: seconds a single MCP RPC call may take (default 60)."""
-        return float(self._number("MBSE_MCP_TIMEOUT", 60.0))
+        """MBSE_MCP_TIMEOUT: seconds a single MCP RPC call may take (default 60). Zero, negative, non-finite and
+        non-numeric values are rejected."""
+        return self._seconds("MBSE_MCP_TIMEOUT", 60.0)
 
     @property
     def llm_timeout(self) -> float:

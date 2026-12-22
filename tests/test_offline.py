@@ -13,12 +13,12 @@ from typing import Any
 import pytest
 from ir_support import agent_step, capability, code_step, read_step, tiny_model, write_package
 
-from mbse_runtime import Runtime, RuntimeConfig, offline
-from mbse_runtime.context import NODE, NodeInfo
+from mbse_runtime import Runtime, RuntimeConfig, context, offline, stepio
+from mbse_runtime.context import NODE, PLACE, NodeInfo, Place
 from mbse_runtime.ir.load import load as ir_load
-from mbse_runtime.llm import call_llm, call_llm_structured, call_llm_with_tools
+from mbse_runtime.llm import call_llm, call_llm_structured, call_llm_with_tools, tool_call
 from mbse_runtime.llm.offline import ScriptedClient
-from mbse_runtime.mcp import load_mcp_tools, mcp_call_tool, mcp_get_prompt, mcp_read_resource
+from mbse_runtime.mcp import McpToolError, load_mcp_tools, mcp_call_tool, mcp_get_prompt, mcp_read_resource
 from mbse_runtime.offline import OfflineData, failure_of, parse_payload, pin_values, turn_of
 from mbse_runtime.tools import tool
 
@@ -370,7 +370,7 @@ OFFLINE = {
     "answers": {
         "s1": ['{"score": 7}'],
         "s2": ["!error: tool: the disk is full"],
-        "res": ["notes about bees"],
+        "notes_lines": ["notes about bees"],
         "a1": ['!calls [{"name": "search", "args": {"q": "x"}}] => found it'],
         "tool": ["3 hits"],
     },
@@ -379,7 +379,7 @@ OFFLINE = {
 }
 
 
-def _loaded(root: Path, name: str, offline_json: dict[str, Any], resource: str | None = "res"):
+def _loaded(root: Path, name: str, offline_json: dict[str, Any], resource: str | None = "notes_lines"):
     _package(root, name, {"offline": offline_json, "resource": resource})
     return ir_load(name, scripted=True)
 
@@ -394,7 +394,7 @@ def test_a_scripted_program_imports_none_of_the_user_code(package, monkeypatch):
         asyncio.run(rt.run_program(manifest))
     # the first step gave its score, the Again step failed as its line says: a tool failure
     assert str(failed.value) == "the disk is full"
-    assert rt.offline.uses == {"s1": 1, "res": 1, "a1": 1, "tool": 1, "s2": 1}, rt.offline.uses
+    assert rt.offline.uses == {"s1": 1, "notes_lines": 1, "a1": 1, "tool": 1, "s2": 1}, rt.offline.uses
     assert not any(m.startswith(f"{name}.steps") or m.startswith(f"{name}.capabilities") for m in sys.modules)
 
 
@@ -433,3 +433,90 @@ def test_each_use_of_an_answer_is_an_event(rt):
     for _ in range(3):
         rt.offline.next_line("n1")
     assert [(e["node"], e["line"], e["lines"], e["uses"]) for e in seen] == [("n1", 1, 2, 1), ("n1", 2, 2, 2), ("n1", 2, 2, 3)]
+
+
+def test_a_server_error_line_is_the_reply_a_live_server_marks_as_an_error(rt: Runtime) -> None:
+    failure = failure_of("!error: server: no such ticket: 7")
+
+    assert isinstance(failure, McpToolError)
+    assert type(failure).__name__ == "McpToolError" and getattr(failure, "mbse_category", None) == "tool"
+    assert (failure.text, str(failure)) == ("no such ticket: 7", "no such ticket: 7")
+    plain = failure_of("!error: connection lost")
+    assert not isinstance(plain, McpToolError)
+
+
+def test_a_servers_stub_tool_answers_with_the_line_as_text_and_tells_a_model_its_error(rt: Runtime) -> None:
+    rt.offline.configure(
+        OfflineData.of(
+            {"answers": {"t1": ['{"ok": true}', "!error: server: the disk is full"]}, "servers": {"docs": {"tools": {"lookup": "t1"}}}}
+        )
+    )
+
+    async def go() -> list[Any]:
+        tool = (await load_mcp_tools(["docs"]))[0]
+        return [await tool_call.invoke(rt, "step", tool, {}), await tool_call.call_tool(rt, "step", {"lookup": tool}, "lookup", {})]
+
+    first, second = asyncio.run(go())
+    assert first == '{"ok": true}'
+    assert "the disk is full" in str(second)
+
+    with pytest.raises(McpToolError, match=r"^MCP server 'docs': tool 'lookup' reported an error: the disk is full$") as direct:
+        asyncio.run(mcp_call_tool("docs", "lookup", {}))
+    assert direct.value.text == "the disk is full"  # what a step shows names the server, as live; a model reads the reply
+
+
+def _in_step(step: str, used: str | None, *, place: Place | None = None) -> Any:
+    """One use of `used` by the step `step`, as its handler makes it."""
+    node = NODE.set(NodeInfo(name=step, title=step, id=step, state={}))
+    placed = PLACE.set(place)
+    try:
+        with offline.step_script(step):
+            return context.runtime().offline.answer(used, "stubbed", text=True)
+    finally:
+        PLACE.reset(placed)
+        NODE.reset(node)
+
+
+def test_a_steps_own_lines_win_over_the_primitives_which_win_over_the_stub(rt: Runtime) -> None:
+    rt.offline.configure(OfflineData.of({"answers": {"read": ["one", "two"], "res": ["primitive"]}}))
+
+    assert [_in_step("read", "res") for _ in range(3)] == ["one", "two", "two"]
+    assert _in_step("other", "res") == "primitive"
+    assert _in_step("other", None) == "stubbed"
+
+
+def test_in_a_for_each_item_i_starts_at_line_i_plus_one_and_a_further_use_takes_the_next(rt: Runtime) -> None:
+    rt.offline.configure(OfflineData.of({"answers": {"read": ["a", "b", "c"]}}))
+    second = Place(("each[1]",), item=1)
+
+    assert _in_step("read", None, place=Place(("each[0]",), item=0)) == "a"
+    assert _in_step("read", None, place=second) == "b"
+    assert _in_step("read", None, place=second) == "c"  # a retry, or a later round, within the item
+    assert _in_step("read", None, place=Place(("each[9]",), item=9)) == "c"
+    assert _in_step("read", None, place=Place(("outer[2]", "inner[0]"), item=0)) == "a"  # the innermost item's index
+
+
+def test_a_step_reports_which_answer_it_used(rt: Runtime, monkeypatch: pytest.MonkeyPatch) -> None:
+    said: list[Any] = []
+    monkeypatch.setattr(stepio, "note", lambda **facts: said.append(facts["scripted_answer"]))
+    rt.offline.configure(OfflineData.of({"answers": {"read": ["one"], "res": ["p"]}}))
+
+    _in_step("read", "res")
+    _in_step("other", "res")
+    _in_step("other", None)
+
+    assert said == [{"from": "read", "line": 1, "of": 1}, {"from": "res", "line": 1, "of": 1}, {"from": "stub"}]
+
+
+def test_a_read_step_of_a_package_answers_from_its_own_lines(package: tuple[str, Path]) -> None:
+    name, root = package
+    data = json.loads(json.dumps(OFFLINE))
+    data["answers"]["s2"] = ["5"]
+    data["answers"]["res"] = ["the step's own line"]  # "res" is the read step
+    manifest = _loaded(root, name, data)
+    rt = Runtime(RuntimeConfig(environ={}, code="scripted"))
+
+    states = asyncio.run(rt.run_program(manifest))
+
+    assert states["Main"]["notes"] == "the step's own line"
+    assert "notes_lines" not in rt.offline.uses
